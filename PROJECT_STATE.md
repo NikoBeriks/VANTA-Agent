@@ -1,6 +1,18 @@
 # Giga Harness · состояние проекта
 
-## Реализовано (этап A: расширенное ядро Agent Loop и готовность к проверке GigaChat 4 708B)
+## Реализовано
+
+### Этап 0 (исправление запуска Windows EXE и видимости окна)
+- Новый модуль диагностики запуска [startup.rs](src-tauri/src/startup.rs) + интеграция в [main.rs](src-tauri/src/main.rs):
+  - Ранний `panic::set_hook` и запись всех ошибок запуска в `startup.log` внутри профиля (`%LOCALAPPDATA%\Giga Harness` или `GIGA_HARNESS_PROFILE`).
+  - Нативные Windows `MessageBoxW` при фатальных ошибках инициализации (WebView2, SQLite, блокировка профиля), чтобы релизный `windows_subsystem = "windows"` больше не завершался молча с кодом `101` (отключаются через `GIGA_HARNESS_NO_DIALOG=1` для автотестов).
+  - Межпроцессная метаинформация владельца `desktop.owner.json` (`pid`, `desktop`, `exe`, `workspace`, `hwnd`) и короткое ожидание гонки холодного старта (`1.6s`).
+  - Повторный запуск на том же рабочем столе активирует существующее окно (`ShowWindow` + `SetForegroundWindow`) и завершается с кодом `0`.
+  - Конфликт с фоновым экземпляром из другого рабочего стола (например, изолированный `exebox-*`) диагностируется явным диалогом с предложением завершить фоновый `giga-harness.exe` и открыть окно здесь.
+  - Гарантированное отображение окна внутри рабочей области монитора (`MonitorFromRect` / `GetMonitorInfoW` / `SetWindowPos`, `unminimize`, `show`, `set_focus`) и очистка `desktop.owner.json` при `RunEvent::Exit`.
+- Проверен реальный запуск `src-tauri\target\release\giga-harness.exe` на основном интерактивном рабочем столе `WinSta0\Default` (видимое окно `Rect=(78,78,1454,1017)`, повторный запуск активирует существующее окно `ExitCode=0`, межстоловая блокировка корректно определяется).
+
+### Этап A (расширенное ядро Agent Loop и готовность к проверке GigaChat 4 708B)
 
 - Windows x64 на Rust, Tauri 2 и WebView2. Русский интерфейс, пять тем, пользовательские цвета, локальные фоны, история и настройка панелей.
 - Подключение AI Studio (`api.aistudio.giga.chat/v1`), Developers (`api.giga.chat/v1` + OAuth), а также `Custom` OpenAI-совместимого HTTPS-источника с fallback на пресеты при HTTP 404/405/501, определением возможностей моделей (`supports_tools`, `supports_vision`, `supports_reasoning`) и `model_catalog`.

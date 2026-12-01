@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod startup;
+
 use giga_harness::{
     agent::{self, ConfirmDecision, ConfirmRequest, ContextPreview, Mode},
     checks, computer,
@@ -10,7 +12,6 @@ use giga_harness::{
 use serde::Serialize;
 use std::{
     collections::HashMap,
-    fs::File,
     sync::{Arc, Mutex},
 };
 use tauri::{Emitter, Manager, State};
@@ -22,7 +23,7 @@ use uuid::Uuid;
 struct Desktop {
     store: Store,
     session: Arc<Mutex<Session>>,
-    _instance: Arc<File>,
+    _instance: Arc<Mutex<Option<startup::InstanceGuard>>>,
 }
 #[derive(Default)]
 struct Session {
@@ -472,26 +473,48 @@ fn main() {
     if let Some(code) = checks::helper() {
         std::process::exit(code);
     }
-    tauri::Builder::default()
-        .setup(|app| {
-            let root = store::default_dir()?;
-            std::fs::create_dir_all(&root)?;
-            let instance = store::lease_file(&root.join("desktop.lock"))?;
-            let store = Store::open(root.join("state.sqlite3"))?;
-            if let Some(workspace) = std::env::args()
-                .skip(1)
-                .find_map(|arg| arg.strip_prefix("--workspace=").map(str::to_owned))
-            {
-                Workspace::new(&workspace)?;
+
+    let root = match store::default_dir() {
+        Ok(dir) => dir,
+        Err(err) => {
+            startup::report_fatal("Giga Harness — ошибка запуска", &err);
+            std::process::exit(1);
+        }
+    };
+    startup::init_diagnostics(&root);
+
+    let workspace_arg = std::env::args()
+        .skip(1)
+        .find_map(|arg| arg.strip_prefix("--workspace=").map(str::to_owned));
+
+    let instance_guard = match startup::acquire_instance(&root, workspace_arg.as_deref()) {
+        Ok(startup::InstanceOutcome::Acquired(guard)) => Arc::new(Mutex::new(Some(guard))),
+        Ok(startup::InstanceOutcome::ExistingHandled) => return,
+        Err(err) => {
+            startup::report_fatal("Giga Harness — запуск заблокирован", &err);
+            std::process::exit(1);
+        }
+    };
+
+    let setup_root = root.clone();
+    let setup_guard = instance_guard.clone();
+    let setup_workspace = workspace_arg.clone();
+
+    let exit_guard = instance_guard.clone();
+    let build_result = tauri::Builder::default()
+        .setup(move |app| {
+            let store = Store::open(setup_root.join("state.sqlite3"))?;
+            if let Some(workspace) = setup_workspace.as_deref() {
+                Workspace::new(workspace)?;
                 let (mut settings, _, _) = store.settings()?;
-                settings.workspace = workspace;
+                settings.workspace = workspace.to_owned();
                 store.save_settings(&settings)?;
             }
             store.mark_interrupted()?;
             app.manage(Desktop {
                 store,
                 session: Arc::default(),
-                _instance: Arc::new(instance),
+                _instance: setup_guard.clone(),
             });
             let config = app
                 .config()
@@ -499,9 +522,25 @@ fn main() {
                 .windows
                 .first()
                 .ok_or("Не настроено главное окно")?;
-            tauri::WebviewWindowBuilder::from_config(app, config)?
-                .data_directory(root.join("WebView"))
-                .build()?;
+            let window = tauri::WebviewWindowBuilder::from_config(app, config)?
+                .visible(true)
+                .data_directory(setup_root.join("WebView"))
+                .build()
+                .map_err(|err| {
+                    format!(
+                        "Не удалось создать окно интерфейса WebView2: {err}\n\nПроверьте наличие Microsoft Edge WebView2 Runtime и доступ к папке {}",
+                        setup_root.join("WebView").display()
+                    )
+                })?;
+            if let Some(hwnd) = startup::ensure_window_visible(&window) {
+                if let Ok(mut guard) = setup_guard.lock() {
+                    if let Some(inner) = guard.as_mut() {
+                        inner.set_hwnd(hwnd);
+                    }
+                }
+            }
+            startup::mark_window_ready();
+            startup::log_message("Главное окно создано и показано");
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -526,8 +565,29 @@ fn main() {
             computer_invoke,
             computer_set_value
         ])
-        .run(tauri::generate_context!())
-        .expect("Не удалось запустить Giga Harness");
+        .build(tauri::generate_context!());
+
+    match build_result {
+        Ok(app) => {
+            app.run(move |_app, event| {
+                if let tauri::RunEvent::Exit = event {
+                    if let Ok(mut guard) = exit_guard.lock() {
+                        guard.take();
+                    }
+                }
+            });
+        }
+        Err(err) => {
+            startup::report_fatal(
+                "Giga Harness — ошибка запуска",
+                &format!(
+                    "Не удалось запустить Giga Harness:\n{err}\n\nЖурнал: {}",
+                    root.join("startup.log").display()
+                ),
+            );
+            std::process::exit(1);
+        }
+    }
 }
 
 #[tauri::command]
