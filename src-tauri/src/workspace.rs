@@ -11,6 +11,7 @@ mod git_impl;
 #[path = "workspace/paths.rs"]
 mod paths;
 
+pub use git_impl::GitFileDiff;
 use paths::{read_text, RelativePath};
 
 const MAX_FILE: usize = 128 * 1024;
@@ -420,6 +421,26 @@ impl Workspace {
         let workspace = Self::new(root)?;
         git_impl::inspect(&workspace.inner, action).await
     }
+
+    pub async fn git_branch(root: &str, name: &str) -> Result<String, String> {
+        let workspace = Self::new(root)?;
+        git_impl::create_branch(&workspace.inner, name).await
+    }
+
+    pub async fn git_commit(root: &str, message: &str, paths: &[String]) -> Result<String, String> {
+        let workspace = Self::new(root)?;
+        git_impl::commit(&workspace.inner, message, paths).await
+    }
+
+    pub async fn git_restore(root: &str, path: &str) -> Result<String, String> {
+        let workspace = Self::new(root)?;
+        git_impl::restore_file(&workspace.inner, path).await
+    }
+
+    pub async fn git_diff_files(root: &str) -> Result<Vec<GitFileDiff>, String> {
+        let workspace = Self::new(root)?;
+        git_impl::diff_files(&workspace.inner).await
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -478,7 +499,7 @@ fn write_atomic(path: &Path, text: &str, replace: bool) -> Result<(), String> {
 }
 
 fn push_line(output: &mut String, line: &str) -> bool {
-    if output.len() + line.len() + 1 <= MAX_OUTPUT {
+    if output.len() + line.len() < MAX_OUTPUT {
         output.push_str(line);
         output.push('\n');
         return true;

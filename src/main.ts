@@ -8,8 +8,25 @@ import { initComputer, openComputer } from './computer';
 type Source = 'studio' | 'developers' | 'mock';
 type Mode = 'chat' | 'plan' | 'agent' | 'review' | 'computer';
 type GitView = 'status' | 'diff' | 'log';
+type PermissionProfile = 'read_only' | 'workspace' | 'extended' | 'trusted';
+type ConfirmDecision = 'allow_once' | 'allow_for_run' | { deny: string };
+type ConfirmPayload = { id: string; request: { tool: string; summary: string; risk?: string | null } };
 type Options = { temperature?: number; top_p?: number; max_tokens?: number; streaming: boolean; reasoning_effort?: string };
-type Settings = { source: Source; model: string; workspace: string; theme: string; scope: string; options: Options };
+type Settings = {
+  source: Source;
+  model: string;
+  workspace: string;
+  theme: string;
+  scope: string;
+  options: Options;
+  permission_profile?: PermissionProfile;
+  extra_dirs?: string[];
+  instructions?: string;
+  custom_base_url?: string;
+  max_steps?: number;
+  token_limit?: number;
+  recent_workspaces?: string[];
+};
 type RunEvent = { kind: string; text: string };
 type Run = { id: string; task: string; mode: Mode; status: string; answer: string; tokens?: number; events: RunEvent[]; changed_files?: string[] };
 type Boot = { settings: Settings; runs: Run[]; connected: boolean; models?: string[] };
@@ -27,6 +44,10 @@ const taskField = byId<HTMLTextAreaElement>('task');
 const modeField = byId<HTMLSelectElement>('mode');
 const modelField = byId<HTMLSelectElement>('model');
 const allowChecks = byId<HTMLInputElement>('allow-checks');
+const allowCommands = byId<HTMLInputElement>('allow-commands');
+const allowGitWrite = byId<HTMLInputElement>('allow-git-write');
+const permissionProfileField = byId<HTMLSelectElement>('permission-profile');
+const confirmDialog = byId<HTMLDialogElement>('confirm-dialog');
 const keyField = byId<HTMLInputElement>('api-key');
 const scopeField = byId<HTMLSelectElement>('scope');
 const settingsDialog = byId<HTMLDialogElement>('settings-dialog');
@@ -95,8 +116,14 @@ function renderStatus() {
   byId<HTMLButtonElement>('stop').disabled = starting || cancelling;
   modelField.disabled = !connected || active();
   modeField.disabled = active();
-  byId('allow-checks-wrap').hidden = modeField.value !== 'agent';
-  allowChecks.disabled = active();
+  const isAgent = modeField.value === 'agent';
+  const readonly = settings.permission_profile === 'read_only';
+  byId('allow-checks-wrap').hidden = !isAgent;
+  byId('allow-commands-wrap').hidden = !isAgent;
+  byId('allow-git-wrap').hidden = !isAgent;
+  allowChecks.disabled = active() || readonly;
+  allowCommands.disabled = active() || readonly;
+  allowGitWrite.disabled = active() || readonly;
   const computer = modeField.value === 'computer';
   taskField.disabled = active() || computer;
   taskField.required = !computer;
@@ -313,6 +340,8 @@ function showSettings(section: 'provider' | 'theme') {
   if (!settingsDialog.open) {
     syncProvider(settings.source === 'mock' ? 'studio' : settings.source);
     syncGeneration();
+    permissionProfileField.value = settings.permission_profile ?? 'workspace';
+    permissionProfileField.disabled = active();
     showNotice('provider-message', connected ? 'Подключён ' + sources[settings.source] : '');
     if (onboarding.open) onboarding.close();
     settingsDialog.showModal();
@@ -441,7 +470,15 @@ async function startRun(resumeId?: string) {
   starting = true;
   renderStatus();
   try {
-    const id = await invoke<string>('start_task', { task, mode, allowChecks: mode === 'agent' && allowChecks.checked, ...(resumeId ? { resumeId } : {}) });
+    const id = await invoke<string>('start_task', {
+      task,
+      mode,
+      allowChecks: mode === 'agent' && allowChecks.checked,
+      allowCommands: mode === 'agent' && allowCommands.checked,
+      allowGitWrite: mode === 'agent' && allowGitWrite.checked,
+      confirmInteractive: true,
+      ...(resumeId ? { resumeId } : {}),
+    });
     const run: Run = { id, task, mode, status: 'running', answer: '', events: resumeId ? previous?.events ?? [] : [], changed_files: resumeId ? previous?.changed_files : undefined, tokens: resumeId ? previous?.tokens : undefined };
     runs = [run, ...runs.filter((entry) => entry.id !== id)];
     activeId = id;
@@ -787,6 +824,47 @@ attachmentsField.addEventListener('change', async () => {
   }
 });
 
+let pendingConfirmId: string | undefined;
+
+async function respondConfirm(decision: ConfirmDecision) {
+  const id = pendingConfirmId;
+  pendingConfirmId = undefined;
+  if (confirmDialog.open) confirmDialog.close();
+  if (!id) return;
+  try {
+    await invoke('confirm_action', { requestId: id, decision });
+  } catch (error) {
+    toast(describe(error), true);
+  }
+}
+
+function showConfirmDialog(payload: ConfirmPayload) {
+  pendingConfirmId = payload.id;
+  byId('confirm-tool').textContent = 'Инструмент: ' + payload.request.tool;
+  const risk = byId('confirm-risk');
+  risk.textContent = payload.request.risk ?? '';
+  risk.hidden = !payload.request.risk;
+  byId('confirm-summary').textContent = payload.request.summary;
+  if (!confirmDialog.open) confirmDialog.showModal();
+}
+
+byId('confirm-once').addEventListener('click', () => void respondConfirm('allow_once'));
+byId('confirm-run').addEventListener('click', () => void respondConfirm('allow_for_run'));
+byId('confirm-deny').addEventListener('click', () => void respondConfirm({ deny: 'Отклонено пользователем' }));
+byId('confirm-close').addEventListener('click', () => void respondConfirm({ deny: 'Отклонено пользователем' }));
+confirmDialog.addEventListener('cancel', (event) => {
+  event.preventDefault();
+  void respondConfirm({ deny: 'Отклонено пользователем' });
+});
+permissionProfileField.addEventListener('change', async () => {
+  try {
+    await saveSettings({ permission_profile: permissionProfileField.value as PermissionProfile });
+    showNotice('provider-message', 'Профиль прав сохранён');
+  } catch (error) {
+    showNotice('provider-message', describe(error), true);
+  }
+});
+
 async function init() {
   fillIcons();
   initTheme();
@@ -801,6 +879,7 @@ async function init() {
     return;
   }
   try {
+    await listen<ConfirmPayload>('giga:confirm', (event) => showConfirmDialog(event.payload));
     await listen<RunEvent & { id: string }>('giga:event', (event) => consumeEvent(event.payload.id, event.payload));
     const boot = await invoke<Boot>('bootstrap');
     settings = boot.settings;

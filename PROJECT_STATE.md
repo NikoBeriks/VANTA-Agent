@@ -1,39 +1,36 @@
 # Giga Harness · состояние проекта
 
-## Реализовано (базовая стабилизированная версия)
+## Реализовано (этап A: расширенное ядро Agent Loop и готовность к проверке GigaChat 4 708B)
 
 - Windows x64 на Rust, Tauri 2 и WebView2. Русский интерфейс, пять тем, пользовательские цвета, локальные фоны, история и настройка панелей.
-- AI Studio и Developers с каталогом моделей, SSE, OAuth и DPAPI. Локальный mock. В агентных задачах Studio GigaChat 4 использует нативные вызовы инструментов (`giga_action`). Для остальных моделей предусмотрен проверяемый JSON-контракт.
-- Агентный цикл с чтением и правками файлов, поиском, Git `status/diff/log`, откатом, продолжением и отменой. Запуск проверок (`python_test`, `cargo_test`, `npm_test`) требует отдельного разрешения.
-- Windows UI Automation для явно выбранного окна. Worker CLI (`run`, `serve`, `status`, `result`), очередь, JSON Lines и внешний MCP-адаптер (`tools/worker-mcp.mjs`). Локальный Browser Use как отдельная CLI-утилита (`tools/browser-test.mjs`).
+- Подключение AI Studio (`api.aistudio.giga.chat/v1`), Developers (`api.giga.chat/v1` + OAuth), а также `Custom` OpenAI-совместимого HTTPS-источника с fallback на пресеты при HTTP 404/405/501, определением возможностей моделей (`supports_tools`, `supports_vision`, `supports_reasoning`) и `model_catalog`.
+- Расширенный Agent Loop (`src-tauri/src/agent.rs`):
+  - Профили разрешений (`read_only`, `workspace`, `extended`, `trusted`) и интерактивное подтверждение опасных/записывающих действий (`giga:confirm` + `confirm_action` / `<dialog id="confirm-dialog">`).
+  - Безопасный терминал (`src-tauri/src/terminal.rs`, PowerShell/CMD в Windows Job Objects, оценка рисков `assess_risk`, отмена дерева процессов, запись `commands_run`).
+  - Git-чтение (`status`, `diff`, `log`, `branches`), Git-запись (`branch`, `commit`, `restore`) и структурированный пофайловый diff (`git_diff_files`).
+  - Отслеживание шагов плана (`plan` tool -> `PlanStep`), сжатие старого контекста (`compact_context`) с оценкой токенов (`estimate_tokens`) и предпросмотр контекста (`context_preview`), персистентная память проекта в SQLite (`project_memory`, `get_memory`/`save_memory`), пользовательские инструкции, настраиваемые `max_steps` и `token_limit`.
+- Интерфейс готов к живому тесту с настоящим ключом GigaChat 4 708B: в строке запуска агента доступны переключатели `Запуск проверок`, `Терминал`, `Git-запись`, в настройках — выбор `Профиль прав агента`, а при опасных или терминальных действиях открывается диалог подтверждения.
 
-## Проверки и исправления
+## Результаты последних проверок (текущая сборка)
 
-- **Причина прошлых ошибок интеграционного тестирования:**
-  1. В `src-tauri/tests/runtime.rs` ранний запуск передавал `current_exe()` вместо `env!("CARGO_BIN_EXE_giga-worker")` для `--giga-check-helper`, из-за чего тестовый раннер завершался с кодом 101 (`Unrecognized option: 'giga-check-helper'`). Исправлено передачей бинарника `giga-worker`.
-  2. В `src-tauri/src/provider/tests.rs` тест `joins_studio_native_action_fragments_and_rejects_multiple_actions` изначально падал до добавления поля `native_call` в `provider::Reply`. Реализовано и проверено.
-  3. Скрипт `tools/installer-acceptance.ps1` не парсился в Windows PowerShell 5.1 из-за отсутствия UTF-8 BOM. Исправлено добавлением UTF-8 BOM.
-  4. Скрипт `tools/idle-measure.ps1` запрашивал все процессы через `Win32_PerfFormattedData_PerfProc_Process` без фильтра (~23.6с на снимок). Оптимизировано фильтром по `IDProcess` (~0.6с).
-- **Текущие результаты проверок:**
-  - `cargo test --locked`: 24 unit-теста + 4 интеграционных (`tests/runtime.rs`) прошли; 1 интерактивный UIA-тест помечен `#[ignore]` (в изолированном sandbox desktop `EnumWindows` возвращает `FALSE` — требует обычного интерактивного рабочего стола Windows).
-  - `cargo test --locked --no-default-features --lib`: 24 прошли.
-  - `npm test` (`tsc && vite build && playwright test`): 6/6 UI-тестов прошли.
-  - `node --test tools/browser-test.test.mjs tools/worker-mcp.test.mjs` с `GIGA_WORKER_EXE`: 6/6 прошли.
-  - `tools/worker-acceptance.mjs` и `tools/desktop-acceptance.mjs`: прошли (`startup_ms: 1381`, `restart_ms: 820` в установленной версии).
-  - `tools/installer-acceptance.ps1 -Desktop`: прошёл полный цикл установки, проверки Worker + Desktop и удаления.
-  - `tools/idle-measure.ps1` (15.54с): 0% CPU в простое, 7 процессов (`giga-harness` + 6 `msedgewebview2`), `private_working_set_mib: 81.68` MiB.
-- **Открытый пункт приёмки:** действующий ключ GigaChat не вводился; живая генерация с реальным ключом требует ручной проверки через форму приложения.
+- `npx tsc --noEmit` и `npm test` (`vite build` + Playwright): **6/6** UI-тестов прошли.
+- `cargo clippy --locked --all-targets -- -D warnings`: прошёл без предупреждений и ошибок.
+- `cargo test --locked`: **37** unit-тестов + **4** интеграционных (`tests/runtime.rs`) прошли; 1 интерактивный UIA-тест (`edits_and_invokes_controls_in_an_explicitly_selected_window`) пропущен как `#[ignore]` (требует обычного интерактивного рабочего стола Windows).
+- Релизная сборка `giga-worker.exe` + `npm run tauri build -- --bundles nsis`: собрана без ошибок.
+- `tools/worker-acceptance.mjs`: прошёл (`bad -> failed test -> good -> passed test`, IPC `submit, queue, status, cancel, result, EOF`).
+- `tools/desktop-acceptance.mjs`: прошёл (`startup_ms: 6509`, `restart_ms: 748`), скриншоты в `docs/screenshots/` проверены визуально.
+- **Ожидание живого теста:** после этапа A приложение подготовлено к ручному вводу API-ключа и реальной проверке **GigaChat 4 708B** через `C:\Users\Рахим\Desktop\Giga Harness\Portable\giga-harness.exe`.
 
-## Готовые файлы
+## Готовые файлы на Рабочем столе
 
-- Установщик: `C:\Users\Рахим\Desktop\Giga Harness\Giga Harness_0.1.0_x64-setup.exe` (6.12 MiB, без цифровой подписи).
-- Портативное приложение: `C:\Users\Рахим\Desktop\Giga Harness\Portable\giga-harness.exe`.
-- Worker: `C:\Users\Рахим\Desktop\Giga Harness\Portable\giga-worker.exe`.
-- Архив и суммы: `Giga-Harness-Portable-x64.zip` и `SHA256SUMS.txt` в той же папке.
+- Портативное приложение: `C:\Users\Рахим\Desktop\Giga Harness\Portable\giga-harness.exe` (16 740 352 байт)
+- Worker: `C:\Users\Рахим\Desktop\Giga Harness\Portable\giga-worker.exe` (8 413 184 байт)
+- Установщик NSIS: `C:\Users\Рахим\Desktop\Giga Harness\Giga Harness_0.1.0_x64-setup.exe` (6 572 057 байт)
+- Архив и суммы: `Giga-Harness-Portable-x64.zip` (9 206 897 байт) и `SHA256SUMS.txt` в `C:\Users\Рахим\Desktop\Giga Harness\`
 
-## Следующие этапы (в работе по ТЗ)
+## Следующие этапы (после проверки GigaChat 4 708B)
 
-1. Расширенный Agent Loop: разрешения (`Read Only`, `Workspace`, `Extended`, `Trusted`) с подтверждением опасных действий, полноценный терминал с Job Objects, Git-операции записи и визуальный diff, сжатие контекста, предпросмотр контекста, проектная память и вложения изображений.
-2. Полноценный Computer Use (мониторы, фокус окон, запуск программ, мышь/клавиатура `SendInput`, скриншоты, интеграция в Agent Loop) и встроенный Browser Use.
-3. Гостевой MCP-клиент (stdio + HTTP/SSE), система Agent Skills (`SKILL.md` с progressive disclosure) и расширение Worker/Codex-режима.
-4. UI/UX полировка всех новых панелей (правая панель: План, Файлы, Изменения, Инструменты, Контекст, Модель; нижняя панель: Терминал, Журнал, Ошибки, Тесты; строка состояния; левая панель с проектами), комплексное тестирование и финальная сборка.
+1. Завершить мультимодальные вложения (`Run.images` + проверка `supports_vision` + UI предпросмотр) и доп. папки `extra_dirs` в `agent.rs` + интерактивный терминал/память/контекст/diff в панелях UI.
+2. Этап B: полноценный Computer Use (мониторы, фокус, запуск программ, `SendInput` мышь/клавиатура, PNG-скриншоты, `Mode::Computer` в `agent.rs`) и встроенный Browser Use.
+3. Этап C: гостевой MCP-клиент (stdio + HTTP/SSE), система Agent Skills (`SKILL.md` progressive disclosure) и расширение Worker/Codex-режима.
+4. Этап D: полная полировка UI/UX (Impeccable / Unslop / UI-UX Pro Max), расширенный регресс, замер простоя (`< 150 MiB`, `~0% CPU`), `installer-acceptance.ps1 -Desktop` и финальный релиз.

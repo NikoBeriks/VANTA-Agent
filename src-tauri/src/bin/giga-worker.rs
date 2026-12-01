@@ -58,10 +58,11 @@ impl Worker {
             }
             store.key()?
         };
-        let provider = Provider::new(
+        let provider = Provider::new_with_base(
             settings.source,
             key.clone().unwrap_or_default(),
             Some(settings.scope.clone()),
+            settings.custom_base_url.clone(),
         )?;
         Ok(Self {
             store,

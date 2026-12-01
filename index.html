@@ -77,6 +77,8 @@
               </select><span data-icon="chevron"></span></label>
               <label class="select-pill model-pill"><select id="model" aria-label="Модель"><option value="">Модель</option></select><span data-icon="chevron"></span></label>
               <label id="allow-checks-wrap" class="checks-toggle" title="Разрешает запуск проектных проверок в выбранной папке"><input id="allow-checks" type="checkbox">Запуск проверок</label>
+              <label id="allow-commands-wrap" class="checks-toggle" title="Разрешает выполнение команд терминала (с подтверждением)"><input id="allow-commands" type="checkbox">Терминал</label>
+              <label id="allow-git-wrap" class="checks-toggle" title="Разрешает создание веток, коммитов и откат файлов Git (с подтверждением)"><input id="allow-git-write" type="checkbox">Git-запись</label>
             </div>
             <button type="submit" class="run-button" id="start" data-icon="up" title="Запустить задачу (Ctrl+Enter)" aria-label="Запустить задачу"></button>
             <button type="button" class="run-button stop-button" hidden id="stop" data-action="stop" data-icon="stop" title="Остановить задачу" aria-label="Остановить задачу"></button>
@@ -141,7 +143,15 @@
             <p class="notice" role="status" id="provider-message" hidden></p>
             <div class="form-actions"><button type="submit" class="button primary" id="connect">Подключить</button><button type="button" class="button subtle" data-action="demo">Подключить тестовый провайдер</button></div>
           </form>
-          <details class="advanced"><summary>Параметры генерации</summary>
+          <details class="advanced"><summary>Параметры генерации и права</summary>
+            <label class="field">Профиль прав агента
+              <select id="permission-profile">
+                <option value="read_only">Только чтение</option>
+                <option value="workspace">Рабочая папка (по умолчанию)</option>
+                <option value="extended">Расширенный (+ доп. папки)</option>
+                <option value="trusted">Доверенный (без лишних запросов)</option>
+              </select>
+            </label>
             <form id="generation-form" class="generation-form">
               <label class="field">Temperature<input name="temperature" type="number" step="0.05" min="0" max="2" placeholder="По умолчанию"></label>
               <label class="field">Top P<input name="top_p" type="number" step="0.05" min="0" max="1" placeholder="По умолчанию"></label>
@@ -210,6 +220,19 @@
         <p class="notice" role="status" id="computer-message"></p>
         <div id="computer-tree"></div>
       </section>
+    </div>
+  </dialog>
+  <dialog id="confirm-dialog" aria-labelledby="confirm-heading">
+    <header class="dialog-header"><h2 id="confirm-heading">Подтверждение действия</h2><button id="confirm-close" type="button" class="icon-button" data-icon="close" aria-label="Отклонить"></button></header>
+    <div class="confirm-body">
+      <p id="confirm-tool" class="secondary"></p>
+      <p id="confirm-risk" class="notice error" hidden></p>
+      <pre id="confirm-summary"></pre>
+      <div class="form-actions">
+        <button type="button" class="button primary" id="confirm-once">Разрешить один раз</button>
+        <button type="button" class="button" id="confirm-run">Разрешить для задачи</button>
+        <button type="button" class="button subtle" id="confirm-deny">Отклонить</button>
+      </div>
     </div>
   </dialog>
   <div id="toasts" role="status" aria-live="polite"></div>

@@ -270,3 +270,58 @@ fn joins_studio_native_action_fragments_and_rejects_multiple_actions() {
     let other = json!({"choices":[{"delta":{"tool_calls":[{"index":1,"id":"unknown","function":{"name":"giga_action"}}]}}]});
     assert!(apply_completion(&other, true, &mut Reply::default(), &mut emit).is_err());
 }
+
+#[tokio::test]
+async fn custom_openai_compatible_provider_requires_https_and_discovers_models() {
+    assert!(Provider::new_with_base(
+        Source::Custom,
+        KEY.into(),
+        None,
+        Some("http://insecure.example.com/v1".into())
+    )
+    .is_err());
+
+    let (base, requests) = http_fixture(vec![(
+        "200 OK",
+        "Content-Type: application/json\r\n",
+        r#"{"data":[{"id":"qwen-coder-32b"}]}"#,
+    )]);
+    let mut provider = Provider::new(Source::Studio, KEY.into(), None).unwrap();
+    provider.source = Source::Custom;
+    provider.client = Client::builder().no_proxy().build().unwrap();
+    provider.base = format!("{base}/v1");
+    let catalog = provider.model_catalog().await.unwrap();
+    assert_eq!(catalog.len(), 1);
+    assert_eq!(catalog[0].id, "qwen-coder-32b");
+    assert!(catalog[0].verified_from_catalog);
+    let _ = received(&requests);
+}
+
+#[tokio::test]
+async fn catalog_falls_back_to_presets_when_endpoint_unsupported_but_fails_on_401() {
+    let (base_404, _req_404) = http_fixture(vec![("404 Not Found", "", "")]);
+    let provider_404 = fixture_provider(Source::Studio, base_404);
+    let presets = provider_404.model_catalog().await.unwrap();
+    assert!(!presets.is_empty());
+    assert!(presets.iter().all(|m| !m.verified_from_catalog));
+    assert!(presets.iter().any(|m| m.id == "GigaChat-4-708B-A41B"));
+
+    let (base_401, _req_401) = http_fixture(vec![("401 Unauthorized", "", "")]);
+    let provider_401 = fixture_provider(Source::Studio, base_401);
+    assert!(provider_401.model_catalog().await.is_err());
+}
+
+#[test]
+fn model_capabilities_reflect_tools_reasoning_and_vision() {
+    let g4 = model_capabilities(Source::Studio, "GigaChat-4-708B-A41B", true);
+    assert!(g4.supports_tools);
+    assert!(g4.supports_reasoning);
+    assert!(!g4.supports_vision);
+
+    let omni = model_capabilities(Source::Studio, "GigaChat-3.5-Omni-435B-A28B", true);
+    assert!(omni.supports_vision);
+
+    let max = model_capabilities(Source::Developers, "GigaChat-2-Max", true);
+    assert!(max.supports_tools);
+    assert!(max.supports_vision);
+}

@@ -416,3 +416,39 @@ async fn git_diff_does_not_display_a_hard_link_to_an_outside_file() {
     assert!(!diff.contains("outside-data-long"), "{diff}");
     assert!(diff.contains("+new code"), "{diff}");
 }
+
+#[tokio::test]
+async fn git_writes_support_branches_commits_and_file_restore_safely() {
+    let dir = tempdir().unwrap();
+    git_fixture(dir.path(), &["init", "--quiet"]);
+    git_fixture(dir.path(), &["config", "user.name", "Giga Test"]);
+    git_fixture(dir.path(), &["config", "user.email", "fixture@example.invalid"]);
+    fs::write(dir.path().join("app.txt"), "v1\n").unwrap();
+    git_fixture(dir.path(), &["add", "app.txt"]);
+    git_fixture(dir.path(), &["commit", "--quiet", "-m", "init"]);
+
+    let root = dir.path().to_str().unwrap();
+    assert!(Workspace::git_branch(root, "--malicious").await.is_err());
+    assert!(Workspace::git_branch(root, "feat/giga-loop").await.is_ok());
+    let branches = Workspace::git(root, "branches").await.unwrap();
+    assert!(branches.contains("feat/giga-loop"), "{branches}");
+
+    fs::write(dir.path().join("app.txt"), "v2\n").unwrap();
+    let diffs = Workspace::git_diff_files(root).await.unwrap();
+    assert_eq!(diffs.len(), 1);
+    assert_eq!(diffs[0].path, "app.txt");
+    assert!(diffs[0].diff.contains("+v2"));
+
+    Workspace::git_restore(root, "app.txt").await.unwrap();
+    assert_eq!(fs::read_to_string(dir.path().join("app.txt")).unwrap(), "v1\n");
+
+    fs::write(dir.path().join("app.txt"), "v3\n").unwrap();
+    fs::write(dir.path().join(".env"), "SECRET=123\n").unwrap();
+    let commit_msg = Workspace::git_commit(root, "feat: update app", &["app.txt".into()])
+        .await
+        .unwrap();
+    assert!(commit_msg.contains("feat: update app"), "{commit_msg}");
+    assert!(Workspace::git_commit(root, "bad", &[".env".into()]).await.is_err());
+    let log = Workspace::git(root, "log").await.unwrap();
+    assert!(log.contains("feat: update app"), "{log}");
+}

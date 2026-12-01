@@ -393,3 +393,6 @@ dialog::backdrop { background: #070a09b3; }
   .computer-layout > section { overflow: visible; }
   .computer-layout > section:first-child { border-right: 0; border-bottom: 1px solid var(--border); }
 }
+#confirm-dialog { width: min(480px, calc(100vw - 24px)); }
+.confirm-body { padding: 16px 18px; display: grid; gap: 12px; }
+.confirm-body pre { background: var(--lower); border: 1px solid var(--border); border-radius: 8px; padding: 10px; overflow: auto; max-height: 180px; white-space: pre-wrap; overflow-wrap: anywhere; }

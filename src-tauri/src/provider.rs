@@ -30,6 +30,16 @@ pub enum Source {
     Studio,
     Developers,
     Mock,
+    Custom,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ModelInfo {
+    pub id: String,
+    pub supports_tools: bool,
+    pub supports_vision: bool,
+    pub supports_reasoning: bool,
+    pub verified_from_catalog: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -86,6 +96,15 @@ struct Token {
 
 impl Provider {
     pub fn new(source: Source, key: String, scope: Option<String>) -> Result<Self, String> {
+        Self::new_with_base(source, key, scope, None)
+    }
+
+    pub fn new_with_base(
+        source: Source,
+        key: String,
+        scope: Option<String>,
+        custom_base: Option<String>,
+    ) -> Result<Self, String> {
         let client = Client::builder()
             .https_only(true)
             .retry(reqwest::retry::never())
@@ -97,9 +116,23 @@ impl Provider {
             .map_err(|_| "Не удалось создать защищённый HTTP-клиент".to_string())?;
 
         let (base, scheme) = match source {
-            Source::Studio => (STUDIO_BASE, Some("Bearer")),
-            Source::Developers => (DEVELOPERS_BASE, Some("Basic")),
-            Source::Mock => ("", None),
+            Source::Studio => (STUDIO_BASE.to_string(), Some("Bearer")),
+            Source::Developers => (DEVELOPERS_BASE.to_string(), Some("Basic")),
+            Source::Mock => (String::new(), None),
+            Source::Custom => {
+                let url = custom_base
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or("Укажите HTTPS Base URL для OpenAI-совместимого провайдера")?;
+                if !url.starts_with("https://")
+                    || url.len() > 256
+                    || url.chars().any(|c| c.is_whitespace() || c.is_control())
+                {
+                    return Err("OpenAI-совместимый провайдер требует корректный HTTPS URL".into());
+                }
+                (url.trim_end_matches('/').to_string(), Some("Bearer"))
+            }
         };
         let authorization = scheme
             .map(|scheme| {
@@ -128,18 +161,38 @@ impl Provider {
             client,
             authorization,
             scope,
-            base: base.into(),
+            base,
             oauth: DEVELOPERS_OAUTH.into(),
             token: Arc::new(Mutex::new(None)),
         })
     }
 
     pub async fn models(&self) -> Result<Vec<String>, String> {
+        Ok(self
+            .model_catalog()
+            .await?
+            .into_iter()
+            .map(|item| item.id)
+            .collect())
+    }
+
+    pub async fn model_catalog(&self) -> Result<Vec<ModelInfo>, String> {
         if self.source == Source::Mock {
-            return Ok(vec![MOCK_MODEL.into()]);
+            return Ok(vec![model_capabilities(Source::Mock, MOCK_MODEL, true)]);
         }
 
-        let response = self.request(Method::GET, "models", None, false).await?;
+        let response = match self.request(Method::GET, "models", None, false).await {
+            Ok(response) => response,
+            Err(error)
+                if matches!(self.source, Source::Studio | Source::Developers)
+                    && (error.starts_with("HTTP 404")
+                        || error.starts_with("HTTP 405")
+                        || error.starts_with("HTTP 501")) =>
+            {
+                return Ok(preset_models(self.source));
+            }
+            Err(error) => return Err(error),
+        };
         let result = read_json(response).await?;
         let models = result["data"]
             .as_array()
@@ -169,7 +222,10 @@ impl Provider {
         }
 
         models.sort_by_key(|name| model_priority(self.source, name));
-        Ok(models)
+        Ok(models
+            .into_iter()
+            .map(|id| model_capabilities(self.source, &id, true))
+            .collect())
     }
 
     pub async fn complete(
@@ -190,8 +246,8 @@ impl Provider {
         options: &Options,
         emit: &mut (dyn FnMut(String) + Send),
     ) -> Result<Reply, String> {
-        let native = self.source == Source::Studio
-            && matches!(model, "GigaChat-4-708B-A41B" | "GigaChat-4-37B-A4B");
+        let native = self.source != Source::Mock
+            && model_capabilities(self.source, model, true).supports_tools;
         self.complete_with_mode(model, messages, options, native, emit)
             .await
     }
@@ -215,13 +271,19 @@ impl Provider {
             let mut fields = serde_json::Map::new();
             for name in [
                 "tool", "path", "query", "action", "text", "old", "new", "from", "to", "name",
-                "plan", "final",
+                "plan", "final", "command", "shell", "cwd", "message", "target", "selector",
+                "value", "url", "server", "title", "status", "button", "keys",
             ] {
                 fields.insert(name.into(), json!({"type":"string"}));
             }
-            for name in ["start_line", "line_count"] {
+            for name in ["start_line", "line_count", "timeout_secs", "x", "y"] {
                 fields.insert(name.into(), json!({"type":"integer"}));
             }
+            fields.insert(
+                "paths".into(),
+                json!({"type":"array","items":{"type":"string"}}),
+            );
+            fields.insert("args".into(), json!({"type":"object"}));
             body["tools"] = json!([{"type":"function","function":{
                 "name":"giga_action",
                 "description":"Выполни одно действие согласно контракту системы. Передай поля одного объекта действия.",
@@ -303,7 +365,7 @@ impl Provider {
             .authorization
             .as_ref()
             .ok_or("Для этого источника нет сетевой авторизации")?;
-        if self.source == Source::Studio {
+        if self.source == Source::Studio || self.source == Source::Custom {
             return Ok(authorization.clone());
         }
 
@@ -372,6 +434,61 @@ impl Provider {
     }
 }
 
+pub fn model_capabilities(source: Source, id: &str, verified_from_catalog: bool) -> ModelInfo {
+    let lower = id.to_ascii_lowercase();
+    let supports_reasoning = lower.contains("gigachat-4") || lower.contains("reasoning");
+    let supports_vision = lower.contains("omni")
+        || matches!(
+            lower.as_str(),
+            "gigachat-2-max" | "gigachat-2-pro" | "gigachat-max" | "gigachat-pro"
+        );
+    let supports_tools = match source {
+        Source::Mock => true,
+        Source::Custom => true,
+        Source::Studio => {
+            lower.contains("gigachat-4")
+                || lower.contains("gigachat-3.5")
+                || lower.contains("gigachat-3")
+        }
+        Source::Developers => {
+            lower.contains("ultra")
+                || lower.contains("max")
+                || lower.contains("pro")
+                || lower == "gigachat-2"
+        }
+    };
+    ModelInfo {
+        id: id.to_owned(),
+        supports_tools,
+        supports_vision,
+        supports_reasoning,
+        verified_from_catalog,
+    }
+}
+
+fn preset_models(source: Source) -> Vec<ModelInfo> {
+    let ids: &[&str] = match source {
+        Source::Studio => &[
+            "GigaChat-4-708B-A41B",
+            "GigaChat-4-37B-A4B",
+            "GigaChat-3.5-Ultra-Reasoning",
+            "GigaChat-3.5-Omni-435B-A28B",
+            "GigaChat-3.5-432B-A28B",
+        ],
+        Source::Developers => &[
+            "GigaChat-3-Ultra",
+            "GigaChat-2-Max",
+            "GigaChat-2-Pro",
+            "GigaChat-2",
+        ],
+        Source::Mock => &[MOCK_MODEL],
+        Source::Custom => &[],
+    };
+    ids.iter()
+        .map(|id| model_capabilities(source, id, false))
+        .collect()
+}
+
 fn model_priority(source: Source, name: &str) -> u8 {
     let name = name.to_ascii_lowercase();
     match source {
@@ -394,7 +511,7 @@ fn model_priority(source: Source, name: &str) -> u8 {
                 3
             }
         }
-        Source::Mock => 0,
+        Source::Mock | Source::Custom => 0,
     }
 }
 
@@ -697,8 +814,17 @@ async fn mock_complete(
     let mut requests = messages
         .iter()
         .filter(|message| message["role"] == "user")
-        .filter_map(|message| message["content"].as_str());
-    let task = requests.next().unwrap_or("").trim_start();
+        .filter_map(|message| {
+            message["content"].as_str().map(str::to_owned).or_else(|| {
+                message["content"].as_array().and_then(|parts| {
+                    parts
+                        .iter()
+                        .find_map(|p| p["text"].as_str().map(str::to_owned))
+                })
+            })
+        });
+    let first_task = requests.next().unwrap_or_default();
+    let task = first_task.trim_start();
     let text = if task.starts_with("GIGA_FIXTURE_TEST") {
         match requests.count() {
             0 => r#"{"tool":"read","path":"answer.txt"}"#.into(),
@@ -713,6 +839,11 @@ async fn mock_complete(
             2 => r#"{"tool":"replace","path":"answer.txt","old":"bad","new":"good"}"#.into(),
             _ => r#"{"final":"В журнале доступны исходная ошибка и результат повторной проверки"}"#
                 .into(),
+        }
+    } else if task.starts_with("GIGA_TERMINAL_FIXTURE") {
+        match requests.count() {
+            0 => r#"{"tool":"terminal","shell":"cmd","command":"echo giga-terminal-ok"}"#.into(),
+            _ => r#"{"final":"Команда терминала выполнена"}"#.into(),
         }
     } else if task.starts_with("GIGA_CANCEL_TEST") {
         sleep(Duration::from_secs(30)).await;

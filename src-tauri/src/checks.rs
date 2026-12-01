@@ -59,7 +59,7 @@ fn recipe(name: &str, workspace: &Path) -> Result<(PathBuf, Vec<std::ffi::OsStri
     Ok((executable, args))
 }
 
-fn environment() -> impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)> {
+pub(crate) fn environment() -> impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)> {
     let allowed = [
         "PATH",
         "PATHEXT",
@@ -140,8 +140,35 @@ pub async fn run(
         .arg(name)
         .current_dir(&workspace)
         .env_clear()
-        .envs(environment())
-        .stdin(Stdio::piped())
+        .envs(environment());
+    let (code, tail) = run_managed(
+        command,
+        Some(&[1]),
+        Duration::from_secs(90),
+        "Проверка отменена",
+        "Время проверки истекло",
+        cancel,
+        emit,
+    )
+    .await?;
+    Ok(format!("{name}: код выхода {code}\n{tail}"))
+}
+
+pub(crate) async fn run_managed(
+    mut command: Command,
+    stdin_bytes: Option<&[u8]>,
+    timeout: Duration,
+    cancel_message: &str,
+    timeout_message: &str,
+    cancel: &CancellationToken,
+    emit: &mut (dyn FnMut(String) + Send),
+) -> Result<(i32, String), String> {
+    command
+        .stdin(if stdin_bytes.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
@@ -149,18 +176,20 @@ pub async fn run(
     command.creation_flags(0x08000000);
     let mut child = command
         .spawn()
-        .map_err(|e| format!("Запуск проверки: {e}"))?;
+        .map_err(|e| format!("Запуск процесса: {e}"))?;
     let job = Job::attach(&child)?;
-    let mut stdin = child
-        .stdin
-        .take()
-        .ok_or("Недоступен канал запуска проверки")?;
-    stdin.write_all(&[1]).await.map_err(|e| e.to_string())?;
-    drop(stdin);
+    if let Some(bytes) = stdin_bytes {
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or("Недоступен канал запуска процесса")?;
+        stdin.write_all(bytes).await.map_err(|e| e.to_string())?;
+        drop(stdin);
+    }
 
     let mut stdout = child.stdout.take().ok_or("Недоступен stdout")?;
     let mut stderr = child.stderr.take().ok_or("Недоступен stderr")?;
-    let timer = tokio::time::sleep(Duration::from_secs(90));
+    let timer = tokio::time::sleep(timeout);
     tokio::pin!(timer);
     let mut out_buf = [0; 4096];
     let mut err_buf = [0; 4096];
@@ -175,10 +204,10 @@ pub async fn run(
     while exit.is_none() || has_out || has_err {
         tokio::select! {
             _ = cancel.cancelled(), if stop.is_none() => {
-                drop(job.take()); stop = Some("Проверка отменена");
+                drop(job.take()); stop = Some(cancel_message);
             }
             _ = &mut timer, if stop.is_none() => {
-                drop(job.take()); stop = Some("Время проверки истекло");
+                drop(job.take()); stop = Some(timeout_message);
             }
             result = child.wait(), if exit.is_none() => {
                 exit = Some(result.map_err(|e| e.to_string())?); drop(job.take());
@@ -199,11 +228,10 @@ pub async fn run(
         }
     }
     let status = exit.unwrap();
-    let result = format!("{name}: код выхода {}\n{tail}", status.code().unwrap_or(1));
     if let Some(reason) = stop {
         return Err(reason.into());
     }
-    Ok(result)
+    Ok((status.code().unwrap_or(1), tail))
 }
 
 fn append(

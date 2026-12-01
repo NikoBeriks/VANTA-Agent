@@ -1,4 +1,5 @@
 use super::paths::{self, Kind, Root, BLOCKED_NAMES, BLOCKED_PATTERNS};
+use serde::Serialize;
 use std::env;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -10,10 +11,14 @@ use tokio::process::Command;
 const MAX_DISPLAY: usize = 24 * 1024;
 const MAX_CONFIG: usize = 48 * 1024;
 
-pub(super) async fn inspect(root: &Root, action: &str) -> Result<String, String> {
-    if !matches!(action, "status" | "diff" | "log") {
-        return Err("Доступны только Git status, diff и log.".into());
-    }
+#[derive(Clone, Debug, Serialize)]
+pub struct GitFileDiff {
+    pub path: String,
+    pub status: String,
+    pub diff: String,
+}
+
+async fn setup_git(root: &Root) -> Result<PathBuf, String> {
     let metadata = root.path().join(".git");
     let _guard = paths::guard_directory(&metadata)
         .map_err(|_| "Откройте корень обычного локального репозитория Git.")?;
@@ -38,6 +43,14 @@ pub(super) async fn inspect(root: &Root, action: &str) -> Result<String, String>
     if truncated || keys.split('\0').any(unsupported_config) {
         return Err("Локальная конфигурация Git использует внешние фильтры, включения или перенос метаданных.".into());
     }
+    Ok(executable)
+}
+
+pub(super) async fn inspect(root: &Root, action: &str) -> Result<String, String> {
+    if !matches!(action, "status" | "diff" | "log" | "branches") {
+        return Err("Доступны только Git status, diff, log и branches.".into());
+    }
+    let executable = setup_git(root).await?;
     match action {
         "status" => {
             let options = [
@@ -93,8 +106,201 @@ pub(super) async fn inspect(root: &Root, action: &str) -> Result<String, String>
             )
             .await?,
         )),
+        "branches" => Ok(display(
+            run(
+                root.path(),
+                &executable,
+                &["branch", "--no-color", "--list"],
+                MAX_DISPLAY,
+                true,
+            )
+            .await?,
+        )),
         _ => unreachable!(),
     }
+}
+
+fn validate_branch_name(name: &str) -> Result<&str, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 120
+        || trimmed.starts_with(['-', '.', '/'])
+        || trimmed.ends_with(['.', '/'])
+        || trimmed.ends_with(".lock")
+        || trimmed.contains("..")
+        || trimmed.contains("//")
+        || trimmed.contains("@{")
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'/' | b'.'))
+    {
+        return Err("Недопустимое имя ветки Git.".into());
+    }
+    Ok(trimmed)
+}
+
+pub(super) async fn create_branch(root: &Root, name: &str) -> Result<String, String> {
+    let branch = validate_branch_name(name)?;
+    let executable = setup_git(root).await?;
+    let (out, _) = run(
+        root.path(),
+        &executable,
+        &["checkout", "-b", branch],
+        4096,
+        true,
+    )
+    .await?;
+    if out.trim().is_empty() {
+        Ok(format!("Создана и активирована ветка {branch}"))
+    } else {
+        Ok(out.trim().to_owned())
+    }
+}
+
+pub(super) async fn restore_file(root: &Root, path: &str) -> Result<String, String> {
+    let resolved = root.resolve(path, false)?;
+    let executable = setup_git(root).await?;
+    let target = format!(":(literal){}", resolved.relative.name());
+    run(
+        root.path(),
+        &executable,
+        &["restore", "--staged", "--worktree", "--", &target],
+        4096,
+        true,
+    )
+    .await?;
+    Ok(format!("Восстановлен файл {}", resolved.relative.name()))
+}
+
+pub(super) async fn commit(
+    root: &Root,
+    message: &str,
+    paths: &[String],
+) -> Result<String, String> {
+    let msg = message.trim();
+    if msg.is_empty() || msg.len() > 2000 || msg.contains('\0') || paths::contains_private_key(msg)
+    {
+        return Err("Сообщение коммита должно содержать от 1 до 2000 байт без ключей.".into());
+    }
+    let executable = setup_git(root).await?;
+    let mut validated = Vec::new();
+    if paths.is_empty() {
+        let (status_out, _) = run_scoped(
+            root.path(),
+            &executable,
+            &[
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "--untracked-files=normal",
+                "--ignore-submodules=all",
+            ],
+            MAX_DISPLAY,
+        )
+        .await?;
+        for record in status_out.split('\0').filter(|r| r.len() > 3) {
+            let file_path = &record[3..];
+            if let Ok(resolved) = root.resolve(file_path, false) {
+                validated.push(resolved.relative.name().to_owned());
+            }
+        }
+    } else {
+        for raw in paths {
+            let resolved = root.resolve(raw, false)?;
+            if let Some(Kind::File) = resolved.kind()? {
+                // Verify non-hardlink/non-reparse before staging.
+                drop(paths::open_text_file(&resolved.path)?);
+            }
+            validated.push(resolved.relative.name().to_owned());
+        }
+    }
+    if validated.is_empty() {
+        return Err("Нет безопасных изменений для коммита.".into());
+    }
+    let mut add_args: Vec<OsString> = vec!["add".into(), "--".into()];
+    for item in &validated {
+        add_args.push(OsString::from(format!(":(literal){item}")));
+    }
+    run(root.path(), &executable, &add_args, 4096, true).await?;
+    let (out, _) = run(
+        root.path(),
+        &executable,
+        &["commit", "--no-gpg-sign", "-m", msg],
+        8192,
+        true,
+    )
+    .await?;
+    Ok(display((out, false)))
+}
+
+pub(super) async fn diff_files(root: &Root) -> Result<Vec<GitFileDiff>, String> {
+    let executable = setup_git(root).await?;
+    let (status_out, _) = run_scoped(
+        root.path(),
+        &executable,
+        &[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=normal",
+            "--ignore-submodules=all",
+        ],
+        MAX_DISPLAY,
+    )
+    .await?;
+    let mut results = Vec::new();
+    for record in status_out.split('\0').filter(|r| r.len() > 3).take(40) {
+        let code = record[..2].trim().to_string();
+        let file_path = &record[3..];
+        let Ok(resolved) = root.resolve(file_path, false) else {
+            continue;
+        };
+        let literal = format!(":(literal){}", resolved.relative.name());
+        let diff = if code == "??" {
+            match paths::open_text_file(&resolved.path).and_then(|f| paths::read_open_text(&f)) {
+                Ok(text) => text
+                    .lines()
+                    .take(120)
+                    .map(|l| format!("+{l}"))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                Err(_) => "[Новый бинарный или ограниченный файл]".into(),
+            }
+        } else {
+            if let Ok(Some(Kind::File)) = resolved.kind() {
+                if paths::open_text_file(&resolved.path)
+                    .and_then(|f| paths::read_open_text(&f))
+                    .is_err()
+                {
+                    continue;
+                }
+            }
+            let (d, trunc) = run(
+                root.path(),
+                &executable,
+                &[
+                    "diff",
+                    "HEAD",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--no-renames",
+                    "--",
+                    &literal,
+                ],
+                8192,
+                true,
+            )
+            .await
+            .unwrap_or_default();
+            display((d, trunc))
+        };
+        results.push(GitFileDiff {
+            path: resolved.relative.name().to_owned(),
+            status: if code.is_empty() { "M".into() } else { code },
+            diff,
+        });
+    }
+    Ok(results)
 }
 
 fn display((text, truncated): (String, bool)) -> String {
@@ -299,19 +505,27 @@ async fn run(
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .map_err(|_| "Не удалось запустить Git.")?;
         let stdout = child
             .stdout
             .take()
             .ok_or("Git не предоставил поток вывода.")?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or("Git не предоставил поток ошибок.")?;
         let mut output = Vec::new();
-        stdout
-            .take((max + 1) as u64)
-            .read_to_end(&mut output)
-            .await
-            .map_err(|_| "Не удалось прочитать вывод Git.")?;
+        let mut err_buf = Vec::new();
+        let mut out_take = stdout.take((max + 1) as u64);
+        let mut err_take = stderr.take(4096);
+        let (out_res, err_res) = tokio::join!(
+            out_take.read_to_end(&mut output),
+            err_take.read_to_end(&mut err_buf)
+        );
+        out_res.map_err(|_| "Не удалось прочитать вывод Git.")?;
+        let _ = err_res;
         let truncated = output.len() > max;
         if truncated {
             let _ = child.kill().await;
@@ -322,10 +536,13 @@ async fn run(
                 .await
                 .map_err(|_| "Не удалось дождаться Git.")?;
             if !status.success() {
-                return Err(format!(
-                    "Git завершился с кодом {}.",
-                    status.code().unwrap_or(-1)
-                ));
+                let err_msg = String::from_utf8_lossy(&err_buf);
+                let err_msg = err_msg.trim();
+                return Err(if err_msg.is_empty() {
+                    format!("Git завершился с кодом {}.", status.code().unwrap_or(-1))
+                } else {
+                    format!("Git ({}): {}", status.code().unwrap_or(-1), err_msg)
+                });
             }
         }
         Ok((String::from_utf8_lossy(&output).into_owned(), truncated))

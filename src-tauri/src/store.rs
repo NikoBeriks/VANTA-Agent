@@ -10,7 +10,25 @@ use std::{
     time::Duration,
 };
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionProfile {
+    ReadOnly,
+    #[default]
+    Workspace,
+    Extended,
+    Trusted,
+}
+
+fn default_max_steps() -> u32 {
+    24
+}
+
+fn default_token_limit() -> u64 {
+    64_000
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Settings {
     pub source: Source,
@@ -19,6 +37,15 @@ pub struct Settings {
     pub theme: String,
     pub scope: String,
     pub options: Options,
+    pub permission_profile: PermissionProfile,
+    pub extra_dirs: Vec<String>,
+    pub instructions: String,
+    pub custom_base_url: Option<String>,
+    #[serde(default = "default_max_steps")]
+    pub max_steps: u32,
+    #[serde(default = "default_token_limit")]
+    pub token_limit: u64,
+    pub recent_workspaces: Vec<String>,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -32,8 +59,29 @@ impl Default for Settings {
                 streaming: true,
                 ..Options::default()
             },
+            permission_profile: PermissionProfile::Workspace,
+            extra_dirs: Vec::new(),
+            instructions: String::new(),
+            custom_base_url: None,
+            max_steps: default_max_steps(),
+            token_limit: default_token_limit(),
+            recent_workspaces: Vec::new(),
         }
     }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct PlanStep {
+    pub title: String,
+    pub status: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct CommandRecord {
+    pub command: String,
+    pub shell: String,
+    pub exit_code: i32,
+    pub summary: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -59,6 +107,16 @@ pub struct Run {
     pub changes: Vec<Change>,
     #[serde(default)]
     pub git_diff: Option<String>,
+    #[serde(default)]
+    pub plan: Vec<PlanStep>,
+    #[serde(default)]
+    pub commands_run: Vec<CommandRecord>,
+    #[serde(default)]
+    pub test_results: Vec<String>,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub images: Vec<String>,
 }
 impl Run {
     pub fn new(task: String, mode: Mode, workspace: String) -> Self {
@@ -74,12 +132,19 @@ impl Run {
             context: vec![],
             changes: vec![],
             git_diff: None,
+            plan: vec![],
+            commands_run: vec![],
+            test_results: vec![],
+            summary: String::new(),
+            images: vec![],
         }
     }
     pub fn view(&self) -> serde_json::Value {
         serde_json::json!({"id":self.id,"task":self.task,"mode":self.mode,"status":self.status,
             "answer":self.answer,"tokens":self.tokens,"events":self.events,
-            "changed_files":self.changes.iter().map(|change| &change.path).collect::<Vec<_>>()})
+            "changed_files":self.changes.iter().map(|change| &change.path).collect::<Vec<_>>(),
+            "plan":self.plan,"commands_run":self.commands_run,"test_results":self.test_results,
+            "summary":self.summary})
     }
 }
 
@@ -100,7 +165,8 @@ impl Store {
         store.connection()?.execute_batch(
             "PRAGMA journal_mode = WAL;
              CREATE TABLE IF NOT EXISTS prefs (id INTEGER PRIMARY KEY CHECK(id=1), settings TEXT NOT NULL, models TEXT NOT NULL, secret BLOB);
-             CREATE TABLE IF NOT EXISTS runs (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL, status TEXT NOT NULL, value TEXT NOT NULL);",
+             CREATE TABLE IF NOT EXISTS runs (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL, status TEXT NOT NULL, value TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS project_memory (workspace TEXT PRIMARY KEY, content TEXT NOT NULL, updated_at INTEGER NOT NULL);",
         ).map_err(local_error)?;
         Ok(store)
     }
@@ -215,6 +281,58 @@ impl Store {
         ).map_err(local_error)?;
         Ok(())
     }
+
+    pub fn get_memory(&self, workspace: &str) -> Result<String, String> {
+        let key = memory_key(workspace);
+        if key.is_empty() {
+            return Ok(String::new());
+        }
+        let content: Option<String> = self
+            .connection()?
+            .query_row(
+                "SELECT content FROM project_memory WHERE workspace=?1",
+                [key],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(local_error)?;
+        Ok(content.unwrap_or_default())
+    }
+
+    pub fn save_memory(&self, workspace: &str, content: &str) -> Result<(), String> {
+        let key = memory_key(workspace);
+        if key.is_empty() {
+            return Err("Выберите рабочую папку для сохранения памяти проекта".into());
+        }
+        if content.len() > 32_000 {
+            return Err("Память проекта не должна превышать 32 000 байт".into());
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        self.connection()?.execute(
+            "INSERT INTO project_memory (workspace, content, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(workspace) DO UPDATE SET content=excluded.content, updated_at=excluded.updated_at",
+            params![key, content, now],
+        ).map_err(local_error)?;
+        Ok(())
+    }
+}
+
+fn memory_key(workspace: &str) -> String {
+    let trimmed = workspace.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let resolved = std::fs::canonicalize(trimmed)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| trimmed.to_owned());
+    if cfg!(windows) {
+        resolved.to_lowercase()
+    } else {
+        resolved
+    }
 }
 
 pub fn default_dir() -> Result<PathBuf, String> {
@@ -320,4 +438,32 @@ pub fn workspace_lease(path: &str) -> Result<std::fs::File, String> {
             .join("locks");
     std::fs::create_dir_all(&directory).map_err(local_error)?;
     lease_file(&directory.join(format!("{:016x}.lock", hash.finish())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_deserialize_legacy_json_with_new_defaults() {
+        let legacy = r#"{"source":"studio","model":"GigaChat-4-708B-A41B","workspace":"C:\\Work","theme":"Obsidian","scope":"GIGACHAT_API_PERS","options":{"streaming":true}}"#;
+        let parsed: Settings = serde_json::from_str(legacy).unwrap();
+        assert_eq!(parsed.permission_profile, PermissionProfile::Workspace);
+        assert_eq!(parsed.max_steps, 24);
+        assert_eq!(parsed.token_limit, 64_000);
+        assert!(parsed.extra_dirs.is_empty());
+        assert!(parsed.instructions.is_empty());
+        assert!(parsed.custom_base_url.is_none());
+    }
+
+    #[test]
+    fn project_memory_persists_per_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("db.sqlite3")).unwrap();
+        assert_eq!(store.get_memory("C:\\RepoA").unwrap(), "");
+        store.save_memory("C:\\RepoA", "Uses cargo nextest").unwrap();
+        store.save_memory("C:\\RepoB", "Python unittest").unwrap();
+        assert_eq!(store.get_memory("C:\\RepoA").unwrap(), "Uses cargo nextest");
+        assert_eq!(store.get_memory("C:\\RepoB").unwrap(), "Python unittest");
+    }
 }
