@@ -172,64 +172,74 @@ pub(super) async fn restore_file(root: &Root, path: &str) -> Result<String, Stri
     Ok(format!("Восстановлен файл {}", resolved.relative.name()))
 }
 
-pub(super) async fn commit(
-    root: &Root,
-    message: &str,
-    paths: &[String],
-) -> Result<String, String> {
+pub(super) async fn commit(root: &Root, message: &str, paths: &[String]) -> Result<String, String> {
     let msg = message.trim();
     if msg.is_empty() || msg.len() > 2000 || msg.contains('\0') || paths::contains_private_key(msg)
     {
         return Err("Сообщение коммита должно содержать от 1 до 2000 байт без ключей.".into());
     }
     let executable = setup_git(root).await?;
-    let mut validated = Vec::new();
+    let mut selected = Vec::new();
     if paths.is_empty() {
-        let (status_out, _) = run_scoped(
+        let (status_out, truncated) = run_scoped(
             root.path(),
             &executable,
             &[
                 "status",
                 "--porcelain=v1",
                 "-z",
-                "--untracked-files=normal",
+                "--untracked-files=all",
+                "--no-renames",
                 "--ignore-submodules=all",
             ],
             MAX_DISPLAY,
         )
         .await?;
+        if truncated {
+            return Err("Слишком много изменений. Укажите файлы для коммита.".into());
+        }
         for record in status_out.split('\0').filter(|r| r.len() > 3) {
             let file_path = &record[3..];
             if let Ok(resolved) = root.resolve(file_path, false) {
-                validated.push(resolved.relative.name().to_owned());
+                selected.push(resolved.relative.name().to_owned());
             }
         }
     } else {
-        for raw in paths {
-            let resolved = root.resolve(raw, false)?;
-            if let Some(Kind::File) = resolved.kind()? {
-                // Verify non-hardlink/non-reparse before staging.
-                drop(paths::open_text_file(&resolved.path)?);
-            }
-            validated.push(resolved.relative.name().to_owned());
-        }
+        selected.extend_from_slice(paths);
     }
-    if validated.is_empty() {
+    if selected.is_empty() {
         return Err("Нет безопасных изменений для коммита.".into());
     }
-    let mut add_args: Vec<OsString> = vec!["add".into(), "--".into()];
-    for item in &validated {
-        add_args.push(OsString::from(format!(":(literal){item}")));
+    if selected.len() > 96 || selected.iter().map(String::len).sum::<usize>() > 8 * 1024 {
+        return Err("Укажите до 96 файлов коммита с путями общей длиной до 8 КиБ.".into());
     }
-    run(root.path(), &executable, &add_args, 4096, true).await?;
-    let (out, _) = run(
-        root.path(),
-        &executable,
-        &["commit", "--no-gpg-sign", "-m", msg],
-        8192,
-        true,
-    )
-    .await?;
+    let mut add_args: Vec<OsString> = vec!["add".into(), "--intent-to-add".into(), "--".into()];
+    let mut commit_args: Vec<OsString> = ["commit", "--no-gpg-sign", "--only", "-m", msg, "--"]
+        .into_iter()
+        .map(Into::into)
+        .collect();
+    let mut guards = Vec::new();
+    for raw in &selected {
+        let path = root.resolve(raw, false)?;
+        let spec = OsString::from(format!(":(literal){}", path.relative.name()));
+        let file = match path.kind()? {
+            Some(Kind::File) => {
+                let file = paths::open_text_file(&path.path)?;
+                paths::read_open_text(&file)?;
+                add_args.push(spec.clone());
+                Some(file)
+            }
+            None => None,
+            Some(Kind::Directory) => return Err("Укажите отдельные файлы коммита.".into()),
+        };
+        commit_args.push(spec);
+        guards.push((path, file));
+    }
+    if add_args.len() > 3 {
+        run(root.path(), &executable, &add_args, 4096, true).await?;
+    }
+    let (out, _) = run(root.path(), &executable, &commit_args, 8192, true).await?;
+    drop(guards);
     Ok(display((out, false)))
 }
 
@@ -489,6 +499,8 @@ async fn run(
                 "--work-tree=.",
                 "-c",
                 "core.fsmonitor=false",
+                "-c",
+                &format!("core.hooksPath={null}"),
                 "-c",
                 "color.ui=false",
                 "-c",

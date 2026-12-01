@@ -422,7 +422,10 @@ async fn git_writes_support_branches_commits_and_file_restore_safely() {
     let dir = tempdir().unwrap();
     git_fixture(dir.path(), &["init", "--quiet"]);
     git_fixture(dir.path(), &["config", "user.name", "Giga Test"]);
-    git_fixture(dir.path(), &["config", "user.email", "fixture@example.invalid"]);
+    git_fixture(
+        dir.path(),
+        &["config", "user.email", "fixture@example.invalid"],
+    );
     fs::write(dir.path().join("app.txt"), "v1\n").unwrap();
     git_fixture(dir.path(), &["add", "app.txt"]);
     git_fixture(dir.path(), &["commit", "--quiet", "-m", "init"]);
@@ -440,15 +443,75 @@ async fn git_writes_support_branches_commits_and_file_restore_safely() {
     assert!(diffs[0].diff.contains("+v2"));
 
     Workspace::git_restore(root, "app.txt").await.unwrap();
-    assert_eq!(fs::read_to_string(dir.path().join("app.txt")).unwrap(), "v1\n");
+    assert_eq!(
+        fs::read_to_string(dir.path().join("app.txt")).unwrap(),
+        "v1\n"
+    );
 
     fs::write(dir.path().join("app.txt"), "v3\n").unwrap();
     fs::write(dir.path().join(".env"), "SECRET=123\n").unwrap();
+    git_fixture(dir.path(), &["add", "--", ".env"]);
+    fs::write(
+        dir.path().join(".git/hooks/pre-commit"),
+        "#!/bin/sh\nprintf unsafe > hook-executed.txt\n",
+    )
+    .unwrap();
+    fs::create_dir(dir.path().join("sub")).unwrap();
+    fs::write(dir.path().join("sub/.env"), "INTERNAL=456\n").unwrap();
     let commit_msg = Workspace::git_commit(root, "feat: update app", &["app.txt".into()])
         .await
         .unwrap();
     assert!(commit_msg.contains("feat: update app"), "{commit_msg}");
-    assert!(Workspace::git_commit(root, "bad", &[".env".into()]).await.is_err());
+    assert!(!dir.path().join("hook-executed.txt").exists());
+    assert!(Workspace::git_commit(root, "bad", &[".env".into()])
+        .await
+        .is_err());
+    assert!(
+        Workspace::git_commit(root, "bad directory", &["sub".into()])
+            .await
+            .is_err()
+    );
+    let names = std::process::Command::new("git")
+        .args(["show", "--format=", "--name-only", "HEAD"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(names.status.success());
+    assert_eq!(String::from_utf8_lossy(&names.stdout).trim(), "app.txt");
+    let staged = std::process::Command::new("git")
+        .args(["diff", "--cached", "--name-only"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&staged.stdout).trim(), ".env");
     let log = Workspace::git(root, "log").await.unwrap();
     assert!(log.contains("feat: update app"), "{log}");
+}
+#[test]
+fn lists_and_opens_project_skills_with_file_guards() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join(".agents/skills/fixture")).unwrap();
+    fs::write(
+        root.join(".agents/skills/fixture/SKILL.md"),
+        "---\nname: fixture\ndescription: Used in tests\n---\nRead the fixture",
+    )
+    .unwrap();
+    fs::create_dir_all(root.join(".agents/skills/incomplete")).unwrap();
+    let workspace = Workspace::new(root.to_str().unwrap()).unwrap();
+    let list: Call =
+        serde_json::from_value(serde_json::json!({"tool":"skill","action":"list"})).unwrap();
+    let read: Call = serde_json::from_value(
+        serde_json::json!({"tool":"skill","action":"read","name":"fixture"}),
+    )
+    .unwrap();
+    let escape: Call = serde_json::from_value(
+        serde_json::json!({"tool":"skill","action":"read","name":"../fixture"}),
+    )
+    .unwrap();
+    let listed = workspace.skill(&list).unwrap();
+    assert!(listed.contains("fixture"));
+    assert!(!listed.contains("incomplete"));
+    assert!(workspace.skill(&read).unwrap().contains("Read the fixture"));
+    assert!(workspace.skill(&escape).is_err());
 }
