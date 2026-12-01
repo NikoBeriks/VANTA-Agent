@@ -1,0 +1,65 @@
+param(
+  [Parameter(Mandatory=$true)][string]$Executable,
+  [ValidateRange(10,300)][int]$Seconds = 20
+)
+$ErrorActionPreference = 'Stop'
+$absoluteExe = (Resolve-Path -LiteralPath $Executable).Path
+$profile = New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) ('giga-idle-'+[guid]::NewGuid().ToString('N')))
+$previous = [Environment]::GetEnvironmentVariable('GIGA_HARNESS_PROFILE','Process')
+[Environment]::SetEnvironmentVariable('GIGA_HARNESS_PROFILE',$profile.FullName,'Process')
+try {
+  $app = Start-Process -FilePath $absoluteExe -WindowStyle Hidden -PassThru
+} finally {
+  [Environment]::SetEnvironmentVariable('GIGA_HARNESS_PROFILE',$previous,'Process')
+}
+function Get-AppTree([int]$Root) {
+  $processes = @(Get-CimInstance Win32_Process)
+  $pids = [Collections.Generic.HashSet[int]]::new()
+  [void]$pids.Add($Root)
+  do {
+    $changed = $false
+    foreach ($row in $processes) {
+      if ($pids.Contains([int]$row.ParentProcessId) -and $pids.Add([int]$row.ProcessId)) { $changed = $true }
+    }
+  } while ($changed)
+  Get-Process -Id @($pids) -ErrorAction SilentlyContinue
+}
+function Snapshot([int]$Root) {
+  $processes = @(Get-AppTree $Root)
+  $ids = @($processes.Id)
+  $privateWorking = @(Get-CimInstance Win32_PerfFormattedData_PerfProc_Process | Where-Object { $_.IDProcess -in $ids })
+  $running = $processes | Measure-Object CPU -Sum
+  [ordered]@{
+    timestamp = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+    names = @($processes | Group-Object ProcessName | ForEach-Object { "$($_.Name) x$($_.Count)" })
+    processes = $processes.Count
+    cpu_seconds = [double]$running.Sum
+    working_set_mib = [math]::Round((($processes | Measure-Object WorkingSet64 -Sum).Sum / 1MB),2)
+    private_bytes_mib = [math]::Round((($processes | Measure-Object PrivateMemorySize64 -Sum).Sum / 1MB),2)
+    private_working_set_mib = [math]::Round((($privateWorking | Measure-Object WorkingSetPrivate -Sum).Sum / 1MB),2)
+  }
+}
+try {
+  Start-Sleep -Seconds 8
+  if ($app.HasExited) { throw "Giga Harness exited with code $($app.ExitCode)" }
+  $first = Snapshot $app.Id
+  Start-Sleep -Seconds $Seconds
+  $last = Snapshot $app.Id
+  $duration = ($last.timestamp - $first.timestamp)/1000.0
+  [ordered]@{
+    duration_seconds = [math]::Round($duration,2)
+    average_cpu_percent_of_one_core = [math]::Round([math]::Max(0,100*($last.cpu_seconds-$first.cpu_seconds)/$duration),2)
+    first = $first
+    last = $last
+  } | ConvertTo-Json -Depth 5
+} finally {
+  if (-not $app.HasExited) {
+    $app.CloseMainWindow() | Out-Null
+    if (-not $app.WaitForExit(3000)) { Stop-Process -Id $app.Id -ErrorAction SilentlyContinue }
+  }
+  $tempRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\') + '\'
+  $target = [IO.Path]::GetFullPath($profile.FullName)
+  if ($target.StartsWith($tempRoot,[StringComparison]::OrdinalIgnoreCase) -and $profile.Name.StartsWith('giga-idle-')) {
+    Remove-Item -LiteralPath $target -Recurse -Force -ErrorAction SilentlyContinue
+  }
+}

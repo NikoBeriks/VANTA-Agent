@@ -1,0 +1,272 @@
+use super::*;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::mpsc::{self, Receiver};
+use std::thread;
+
+const KEY: &str = "test-key-not-a-secret";
+type FixtureReply = (&'static str, &'static str, &'static str);
+
+fn http_fixture(responses: Vec<FixtureReply>) -> (String, Receiver<String>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let (observed, requests) = mpsc::channel();
+
+    thread::spawn(move || {
+        for (status, headers, body) in responses {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            observed.send(read_request(&socket)).unwrap();
+            write!(
+                socket,
+                "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n{headers}\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+    });
+    (format!("http://{address}"), requests)
+}
+
+fn read_request(socket: &TcpStream) -> String {
+    let mut buffer = BufReader::new(socket);
+    let mut request = String::new();
+    let mut n = 0;
+    loop {
+        let mut line = String::new();
+        buffer.read_line(&mut line).unwrap();
+        if line == "\r\n" || line.is_empty() {
+            break;
+        }
+        let lower = line.to_ascii_lowercase();
+        if let Some(size) = lower.strip_prefix("content-length:") {
+            n = size.trim().parse().unwrap();
+        }
+        request.push_str(&line);
+    }
+    let mut body = vec![0; n];
+    buffer.read_exact(&mut body).unwrap();
+    request.push_str("\r\n");
+    request.push_str(std::str::from_utf8(&body).unwrap());
+    request
+}
+
+fn received(requests: &Receiver<String>) -> String {
+    requests.recv_timeout(Duration::from_secs(3)).unwrap()
+}
+
+fn fixture_provider(source: Source, address: String) -> Provider {
+    let mut api = Provider::new(source, KEY.into(), None).unwrap();
+    api.client = Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    api.base = format!("{address}/v1");
+    api.oauth = format!("{address}/api/v2/oauth");
+    api
+}
+
+#[tokio::test]
+async fn studio_discovers_returned_models_and_follows_rate_limit_retry() {
+    let (base, requests) = http_fixture(vec![
+        ("429 Too Many Requests", "Retry-After: 0\r\n", "limit"),
+        (
+            "200 OK",
+            "Content-Type: application/json\r\n",
+            r#"{"data":[{"id":"GigaChat-4-37B-A4B"},{"id":"Embeddings"},{"id":"GigaChat-4-708B-A41B"},{"id":"GigaChat-4-37B-A4B"}]}"#,
+        ),
+    ]);
+    let provider = fixture_provider(Source::Studio, base);
+    let active = provider.models().await.unwrap();
+    assert_eq!(active, ["GigaChat-4-708B-A41B", "GigaChat-4-37B-A4B"]);
+
+    for _ in 0..2 {
+        let request = received(&requests);
+        assert!(request.starts_with("GET /v1/models HTTP/1.1"));
+        assert!(request.contains("authorization: Bearer test-key-not-a-secret\r\n"));
+    }
+}
+
+#[tokio::test]
+async fn developers_refreshes_once_on_rejected_token_and_reuses_fresh_token() {
+    let models = r#"{"data":[{"id":"GigaChat-2-Max"}]}"#;
+    let (base, requests) = http_fixture(vec![
+        (
+            "200 OK",
+            "Content-Type: application/json\r\n",
+            r#"{"access_token":"old-test-token","expires_at":9999999999999}"#,
+        ),
+        ("401 Unauthorized", "", ""),
+        (
+            "200 OK",
+            "Content-Type: application/json\r\n",
+            r#"{"access_token":"fresh-test-token","expires_at":9999999999}"#,
+        ),
+        ("200 OK", "Content-Type: application/json\r\n", models),
+        ("200 OK", "Content-Type: application/json\r\n", models),
+    ]);
+    let provider = fixture_provider(Source::Developers, base);
+    assert_eq!(provider.models().await.unwrap(), ["GigaChat-2-Max"]);
+    assert_eq!(provider.models().await.unwrap(), ["GigaChat-2-Max"]);
+
+    let auth_request = |request: String| {
+        assert!(request.starts_with("POST /api/v2/oauth HTTP/1.1"));
+        assert!(request.contains("authorization: Basic test-key-not-a-secret\r\n"));
+        assert!(request.contains("content-type: application/x-www-form-urlencoded\r\n"));
+        assert!(request.ends_with("scope=GIGACHAT_API_PERS"));
+        let rq_uid = request
+            .lines()
+            .find_map(|line| line.strip_prefix("rquid: "))
+            .unwrap();
+        assert_eq!(uuid::Uuid::parse_str(rq_uid).unwrap().get_version_num(), 4);
+        rq_uid.to_string()
+    };
+    let first = auth_request(received(&requests));
+    assert!(received(&requests).contains("authorization: Bearer old-test-token\r\n"));
+    assert_ne!(auth_request(received(&requests)), first);
+    for _ in 0..2 {
+        assert!(received(&requests).contains("authorization: Bearer fresh-test-token\r\n"));
+    }
+}
+
+#[tokio::test]
+async fn terminal_http_failure_hides_reflected_secrets_and_is_not_replayed() {
+    let (base, requests) = http_fixture(vec![("403 Forbidden", "", KEY)]);
+    let error = fixture_provider(Source::Studio, base)
+        .models()
+        .await
+        .unwrap_err();
+    assert!(error.contains("403"));
+    assert!(!error.contains(KEY));
+    received(&requests);
+    assert!(requests.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn studio_sends_chat_and_streams_visible_deltas_and_api_usage() {
+    let (base, requests) = http_fixture(vec![(
+        "200 OK",
+        "Content-Type: text/event-stream\r\n",
+        concat!(
+            ": heartbeat\r\n\r\n",
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"скрыто\"}}]}\r\n\r\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"При\"}}]}\r\n\r\n",
+            "data: {\"choices\":[\n",
+            "data: {\"delta\":{\"content\":\"вет\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"total_tokens\":42}}\n\n",
+            "data: [DONE]\n\n"
+        ),
+    )]);
+    let mut visible = Vec::new();
+    let provider = fixture_provider(Source::Studio, base);
+    let reply = provider
+        .complete(
+            "catalogue-id",
+            &[json!({"role":"user","content":"Проверка"})],
+            &Options {
+                temperature: Some(0.45),
+                max_tokens: Some(150),
+                ..Options::default()
+            },
+            &mut |delta| visible.push(delta),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply.text, "Привет");
+    assert_eq!(reply.tokens, Some(42));
+    assert_eq!(visible, ["При", "вет"]);
+
+    let request = received(&requests);
+    assert!(request.starts_with("POST /v1/chat/completions HTTP/1.1"));
+    let (_, body) = request.split_once("\r\n\r\n").unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(body).unwrap(),
+        json!({
+            "model":"catalogue-id",
+            "messages":[{"role":"user","content":"Проверка"}],
+            "stream":true,
+            "stream_options":{"include_usage":true},
+            "temperature":0.45,
+            "max_tokens":150
+        })
+    );
+}
+
+#[tokio::test]
+async fn truncated_stream_cannot_return_a_completed_tool_action() {
+    let (base, _requests) = http_fixture(vec![(
+        "200 OK",
+        "Content-Type: text/event-stream\r\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"tool\\\":\\\"read\\\",\\\"path\\\":\\\"answer.txt\\\"}\"}}]}\n\n",
+    )]);
+    let provider = fixture_provider(Source::Studio, base);
+    let result = provider
+        .complete(
+            "catalogue-id",
+            &[json!({"role":"user","content":"fixture"})],
+            &Options::default(),
+            &mut |_| {},
+        )
+        .await;
+    assert!(result.unwrap_err().contains("прерван"));
+}
+
+#[test]
+fn retry_after_accepts_seconds_and_http_dates_without_sleeping_past_deadline() {
+    let now = SystemTime::UNIX_EPOCH + Duration::from_secs(784_111_777);
+    assert_eq!(
+        retry_after("Sun, 06 Nov 1994 08:49:43 GMT", now),
+        Some(Duration::from_secs(6))
+    );
+    assert_eq!(retry_after("4", now), Some(Duration::from_secs(4)));
+    assert_eq!(retry_after("bad", now), None);
+}
+
+#[tokio::test]
+async fn mock_stops_when_its_pending_call_is_dropped() {
+    let api = Provider::new(Source::Mock, String::new(), None).unwrap();
+    let task = [json!({"role":"user","content":"GIGA_CANCEL_TEST"})];
+    let options = Options::default();
+    let mut emit = |_| {};
+    let deadline = tokio::time::timeout(
+        Duration::from_millis(20),
+        api.complete("giga-harness-mock", &task, &options, &mut emit),
+    );
+    assert!(deadline.await.is_err());
+}
+
+#[test]
+fn studio_passes_explicit_reasoning_options_without_changing_provider_defaults() {
+    let source = Source::Studio;
+    let model = "GigaChat-4-708B-A41B";
+    let messages = &[json!({"role":"user","content":"Задача"})];
+    let neutral = completion_body(model, messages, source, &Options::default()).unwrap();
+    assert!(neutral.get("reasoning_effort").is_none());
+    let options: Options = serde_json::from_value(json!({"reasoning_effort":"off"})).unwrap();
+    let explicit = completion_body(model, messages, source, &options).unwrap();
+    assert_eq!(explicit["reasoning_effort"], "off");
+}
+
+#[test]
+fn joins_studio_native_action_fragments_and_rejects_multiple_actions() {
+    let mut reply = Reply::default();
+    let mut emit = |_: String| {};
+    for chunk in [
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_123","type":"function","function":{"name":"giga_action","arguments":"{\"tool\":\"read\","}}]}}]}),
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"path\":\"README.md\"}"}}]},"finish_reason":"tool_calls"}]}),
+    ] {
+        apply_completion(&chunk, true, &mut reply, &mut emit).unwrap();
+    }
+    let call = reply.native_call.unwrap();
+    assert_eq!(call.id, "call_123");
+    assert_eq!(call.name, "giga_action");
+    assert_eq!(
+        serde_json::from_str::<Value>(&call.arguments).unwrap()["path"],
+        "README.md"
+    );
+    let other = json!({"choices":[{"delta":{"tool_calls":[{"index":1,"id":"unknown","function":{"name":"giga_action"}}]}}]});
+    assert!(apply_completion(&other, true, &mut Reply::default(), &mut emit).is_err());
+}

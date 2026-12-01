@@ -1,0 +1,218 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="theme-color" content="#141918">
+  <title>Giga Harness</title>
+  <link rel="icon" href="/mark.svg" type="image/svg+xml">
+</head>
+<body>
+  <div id="wallpaper" aria-hidden="true"></div>
+  <div class="shell" id="app">
+    <header class="topbar">
+      <div class="identity"><img src="/mark.svg" alt="" width="31" height="31"><span>Giga Harness</span></div>
+      <button type="button" class="icon-button" id="toggle-nav" data-action="toggle-nav" aria-expanded="true" data-icon="left" title="Боковая панель" aria-label="Боковая панель"></button>
+      <button type="button" id="workspace-button" class="workspace-button" data-action="workspace"><span data-icon="folder"></span><span id="workspace-name">Рабочая папка</span><span data-icon="chevron"></span></button>
+      <div class="top-actions">
+        <button type="button" id="connect-indicator" class="connection-button" data-action="provider"><span class="status-dot"></span><span>Нет подключения</span></button>
+        <button type="button" id="toggle-inspector" class="icon-button" data-action="toggle-inspector" data-icon="right" title="Инспектор" aria-label="Инспектор" aria-expanded="true"></button>
+      </div>
+    </header>
+
+    <nav class="sidebar" aria-label="Рабочее пространство">
+      <button type="button" class="new-task" data-action="new"><span data-icon="plus"></span><span>Новая задача</span><kbd>Ctrl N</kbd></button>
+      <div class="nav-group">
+        <p>Проект</p>
+        <button type="button" data-action="workspace"><span data-icon="folder"></span>Рабочая папка</button>
+        <button type="button" data-action="git"><span data-icon="branch"></span>Изменения Git</button>
+      </div>
+      <div class="nav-group history-group">
+        <p>История задач</p>
+        <label class="history-search"><span data-icon="search"></span><input id="history-filter" aria-label="Поиск по истории" placeholder="Поиск"></label>
+        <div id="history"></div>
+        <button type="button" id="more-history" data-action="more-history" hidden>Показать ещё</button>
+      </div>
+      <button type="button" class="side-settings" data-action="settings"><span data-icon="settings"></span>Настройки</button>
+    </nav>
+
+    <div class="resizer nav-resizer" data-resize="nav" role="separator" aria-label="Ширина навигации" aria-orientation="vertical" aria-valuemin="176" aria-valuemax="345" aria-valuenow="230" tabindex="0"></div>
+    <main>
+      <header class="surface-header">
+        <div class="surface-title"><span data-icon="command"></span><h1 id="run-title">Новая задача</h1></div>
+        <div class="surface-actions">
+          <button type="button" id="pin-run" class="icon-button" hidden data-action="pin" data-icon="pin" title="Закрепить задачу" aria-label="Закрепить задачу" aria-pressed="false"></button>
+          <button type="button" id="resume-run" class="button subtle" hidden data-action="resume"><span data-icon="play"></span>Продолжить</button>
+          <button type="button" id="undo-run" class="button subtle" hidden data-action="undo"><span data-icon="undo"></span>Отменить правки</button>
+        </div>
+      </header>
+
+      <div id="feed" class="feed">
+        <section id="empty" class="empty">
+          <div class="rig-art" aria-hidden="true">
+            <div class="rig-line"></div><span class="rig-node rig-a"></span><span class="rig-node rig-b"></span>
+            <img class="rig-mark" src="/mark.svg" alt="" width="88" height="88">
+          </div>
+          <h2>Поставьте задачу агенту</h2>
+          <p>Опишите результат, который нужен от проекта. Действия агента и результаты проверок появятся здесь.</p>
+          <div class="suggestions" aria-label="Примеры заданий">
+            <button type="button" data-action="suggest" data-mode="plan" data-prompt="Изучи структуру проекта и составь план его проверки."><span data-icon="map"></span>Изучить проект<span class="suggest-arrow" data-icon="corner"></span></button>
+            <button type="button" data-action="suggest" data-mode="review" data-prompt="Проверь текущие изменения в проекте и укажи на возможные ошибки."><span data-icon="git-diff"></span>Проверить изменения<span class="suggest-arrow" data-icon="corner"></span></button>
+          </div>
+        </section>
+        <div id="conversation" class="conversation" hidden></div>
+      </div>
+
+      <form class="composer-area" id="composer">
+        <p id="composer-notice" class="error notice" role="alert" hidden></p>
+        <div class="composer">
+          <div id="attachment-list" class="attachment-list" hidden></div>
+          <textarea id="task" name="task" aria-label="Задание" placeholder="Опишите, что должен сделать агент…" rows="3" maxlength="16000" required></textarea>
+          <div class="composer-controls">
+            <div class="composer-options">
+              <button type="button" class="icon-button" data-action="attach" data-icon="clip" title="Прикрепить текстовый файл" aria-label="Прикрепить текстовый файл"></button>
+              <input id="attachments" type="file" accept=".txt,.md,.json,.toml,.yaml,.yml,.csv,.log,.js,.ts,.rs,.py,.html,.css,text/plain" multiple hidden>
+              <label class="select-pill"><span data-icon="bolt"></span><select id="mode" aria-label="Режим работы">
+                <option value="agent">Агент</option><option value="chat">Чат</option><option value="plan">План</option><option value="review">Проверка</option><option value="computer">Компьютер</option>
+              </select><span data-icon="chevron"></span></label>
+              <label class="select-pill model-pill"><select id="model" aria-label="Модель"><option value="">Модель</option></select><span data-icon="chevron"></span></label>
+              <label id="allow-checks-wrap" class="checks-toggle" title="Разрешает запуск проектных проверок в выбранной папке"><input id="allow-checks" type="checkbox">Запуск проверок</label>
+            </div>
+            <button type="submit" class="run-button" id="start" data-icon="up" title="Запустить задачу (Ctrl+Enter)" aria-label="Запустить задачу"></button>
+            <button type="button" class="run-button stop-button" hidden id="stop" data-action="stop" data-icon="stop" title="Остановить задачу" aria-label="Остановить задачу"></button>
+          </div>
+        </div>
+        <div class="composer-meta"><span id="workspace-hint"></span><span><kbd>Ctrl</kbd> <kbd>Enter</kbd> запуск</span></div>
+      </form>
+    </main>
+
+    <div class="resizer inspector-resizer" data-resize="inspector" role="separator" aria-label="Ширина инспектора" aria-orientation="vertical" aria-valuemin="244" aria-valuemax="440" aria-valuenow="310" tabindex="0"></div>
+    <aside class="inspector" aria-label="Инспектор">
+      <header class="inspector-header"><span data-icon="right"></span><h2>Инспектор</h2></header>
+      <div class="tabs" id="inspector-tabs" aria-label="Вкладки инспектора">
+        <button type="button" data-inspector="plan" aria-pressed="true">План</button>
+        <button type="button" data-inspector="files" aria-pressed="false">Файлы</button>
+        <button type="button" data-inspector="git" aria-pressed="false">Git</button>
+        <button type="button" data-inspector="tools" aria-pressed="false">Инструменты</button>
+      </div>
+      <div id="inspector-content" class="inspector-content"></div>
+      <div class="inspector-context">
+        <h3>Контекст задачи</h3>
+        <dl><div><dt>Провайдер</dt><dd id="source-name">–</dd></div><div><dt>Модель</dt><dd id="inspector-model">–</dd></div><div><dt>Токены по данным API</dt><dd id="inspector-tokens">–</dd></div></dl>
+      </div>
+    </aside>
+
+    <div class="resizer log-resizer" data-resize="log" role="separator" aria-label="Высота журнала" aria-orientation="horizontal" aria-valuemin="104" aria-valuemax="420" aria-valuenow="180" tabindex="0" hidden></div>
+    <section class="log" id="log" aria-label="Журнал выполнения" hidden>
+      <header><span data-icon="terminal"></span><h2>Журнал</h2><div class="tabs" id="log-tabs">
+        <button type="button" data-log="all" aria-pressed="true">Все события</button>
+        <button type="button" data-log="output" aria-pressed="false">Вывод</button>
+        <button type="button" data-log="error" aria-pressed="false">Ошибки</button>
+      </div><button type="button" class="icon-button" data-action="toggle-log" data-icon="close" aria-label="Закрыть журнал"></button></header>
+      <div class="log-body" id="log-body"></div>
+    </section>
+    <footer class="statusbar">
+      <div><button type="button" data-action="toggle-log" id="toggle-log" aria-expanded="false"><span data-icon="terminal"></span>Журнал</button><span class="status-split"></span><span id="status-provider"></span></div>
+      <div><span class="status-dot" id="agent-dot"></span><span id="agent-status" role="status">Готов к работе</span></div>
+    </footer>
+  </div>
+
+  <dialog id="settings-dialog" aria-labelledby="settings-heading">
+    <header class="dialog-header"><h2 id="settings-heading">Настройки</h2><button type="button" class="icon-button" data-action="close-settings" data-icon="close" title="Закрыть" aria-label="Закрыть настройки"></button></header>
+    <div class="dialog-layout">
+      <nav class="settings-nav" aria-label="Разделы настроек">
+        <button type="button" data-settings="provider" aria-pressed="true"><span data-icon="link"></span>Подключение</button>
+        <button type="button" data-settings="theme" aria-pressed="false"><span data-icon="palette"></span>Оформление</button>
+      </nav>
+      <div class="settings-content">
+        <section id="provider-settings">
+          <h3>Подключение GigaChat</h3>
+          <p class="secondary">Выберите источник ключа. Приложение запросит доступные модели и предложит модель для начала работы.</p>
+          <form id="provider-form">
+            <fieldset class="provider-options">
+              <legend>Источник ключа</legend>
+              <label><input type="radio" name="source" value="studio"><span><strong>AI Studio</strong><small>Ключ из GigaChat AI Studio</small></span></label>
+              <label><input type="radio" name="source" value="developers"><span><strong>Developers</strong><small>Ключ авторизации GigaChat API</small></span></label>
+            </fieldset>
+            <label id="key-wrap" class="field">API-ключ<input id="api-key" name="api-key" type="password" placeholder="Вставьте ключ" autocomplete="off" spellcheck="false"></label>
+            <label id="scope-wrap" class="field" hidden>Тип доступа
+              <select id="scope"><option value="GIGACHAT_API_PERS">Для физлиц</option><option value="GIGACHAT_API_B2B">Для организаций</option><option value="GIGACHAT_API_CORP">Корпоративный</option></select>
+            </label>
+            <p class="notice" role="status" id="provider-message" hidden></p>
+            <div class="form-actions"><button type="submit" class="button primary" id="connect">Подключить</button><button type="button" class="button subtle" data-action="demo">Подключить тестовый провайдер</button></div>
+          </form>
+          <details class="advanced"><summary>Параметры генерации</summary>
+            <form id="generation-form" class="generation-form">
+              <label class="field">Temperature<input name="temperature" type="number" step="0.05" min="0" max="2" placeholder="По умолчанию"></label>
+              <label class="field">Top P<input name="top_p" type="number" step="0.05" min="0" max="1" placeholder="По умолчанию"></label>
+              <label class="field">Максимум токенов ответа<input name="max_tokens" type="number" step="1" min="1" max="16384" placeholder="По умолчанию"></label>
+              <label class="field" id="reasoning-wrap">Глубина рассуждения<input name="reasoning_effort" placeholder="По умолчанию" type="text" maxlength="32" pattern="[A-Za-z_]*" spellcheck="false" title="Значение из документации выбранной модели"></label><label class="checks-toggle"><input name="streaming" type="checkbox">Показывать ответ по мере генерации</label>
+              <button type="submit" class="button">Сохранить параметры</button>
+              <span id="generation-message" role="status"></span>
+            </form>
+          </details>
+        </section>
+        <section id="theme-settings" hidden>
+          <h3>Оформление</h3>
+          <p class="secondary">Изменения видны сразу и сохраняются на этом устройстве.</p>
+          <div id="theme-presets" class="theme-presets" aria-label="Готовые темы"></div>
+          <div id="theme-colors" class="colors"></div>
+          <p id="contrast-warning" class="notice error" role="status" hidden></p>
+          <div class="theme-grid">
+            <label class="field">Размер текста<input type="range" min="12" max="20" id="font-size" data-theme-value="size"></label>
+            <label class="field">Шрифт<select id="font" data-theme-value="font"><option value="system">Segoe UI</option><option value="humanist">Verdana</option><option value="mono">Cascadia Mono</option></select></label>
+            <label class="field">Плотность<select id="density" data-theme-value="density"><option value="regular">Обычная</option><option value="compact">Компактная</option></select></label>
+            <label class="field">Прозрачность панелей<input type="range" min="45" max="100" id="panel-opacity" data-theme-value="opacity"></label>
+            <label class="field">Свечение акцента<input type="range" min="0" max="30" id="accent-glow" data-theme-value="glow"></label>
+            <label class="field">Интенсивность движения<input type="range" min="0" max="160" id="motions" data-theme-value="motion"></label>
+          </div>
+          <h4>Локальный фон</h4>
+          <div class="form-actions"><button type="button" class="button" data-action="wallpaper">Выбрать изображение</button><button type="button" class="button subtle" data-action="wallpaper-clear">Убрать фон</button><input id="wallpaper-input" type="file" accept="image/jpeg,image/png,image/webp" hidden></div>
+          <div class="theme-grid background-settings">
+            <label class="field">Заполнение<select id="background-fit" data-theme-value="fit"><option value="cover">Заполнить</option><option value="contain">Вместить</option></select></label>
+            <label class="field">Положение<select id="background-position" data-theme-value="position"><option value="center">По центру</option><option value="top">Вверху</option><option value="bottom">Внизу</option><option value="left">Слева</option><option value="right">Справа</option></select></label>
+            <label class="field">Масштаб<input type="range" min="100" max="180" id="background-scale" data-theme-value="scale"></label>
+            <label class="field">Размытие<input type="range" min="0" max="20" id="background-blur" data-theme-value="blur"></label>
+            <label class="field">Затемнение<input type="range" min="0" max="90" id="background-darken" data-theme-value="darken"></label>
+            <label class="field">Насыщенность<input type="range" min="0" max="160" id="background-saturation" data-theme-value="saturation"></label>
+            <label class="field">Прозрачность фона<input type="range" min="0" max="100" id="background-visibility" data-theme-value="visibility"></label>
+          </div>
+          <h4>Своя тема</h4>
+          <div class="form-actions"><button type="button" class="button" data-action="theme-import">Импорт</button><button type="button" class="button" data-action="theme-export">Экспорт</button><button type="button" class="button subtle" data-action="theme-reset">Сбросить</button><input id="theme-import" type="file" accept="application/json,.json" hidden></div>
+          <p id="theme-message" role="status"></p>
+        </section>
+      </div>
+    </div>
+  </dialog>
+  <dialog id="onboarding" aria-labelledby="onboarding-heading">
+    <div class="onboarding-content">
+      <img src="/mark.svg" width="56" height="56" alt="">
+      <h2 id="onboarding-heading">Настройка Giga Harness</h2>
+      <p>Для начала подключите провайдера и укажите папку проекта. Оформление можно настроить в любой момент.</p>
+      <button type="button" data-action="onboard-provider"><span data-icon="link"></span><span>Подключить GigaChat</span><span data-icon="corner"></span></button>
+      <button type="button" data-action="onboard-workspace"><span data-icon="folder"></span><span>Выбрать рабочую папку</span><span data-icon="corner"></span></button>
+      <button type="button" data-action="onboard-theme"><span data-icon="palette"></span><span>Настроить оформление</span><span data-icon="corner"></span></button>
+      <button type="button" class="button subtle" data-action="onboard-skip">Перейти в приложение</button>
+    </div>
+  </dialog>
+  <dialog id="computer-dialog" aria-labelledby="computer-heading">
+    <header class="dialog-header"><h2 id="computer-heading">Управление Windows</h2><button id="computer-close" type="button" class="icon-button" data-icon="close" aria-label="Закрыть управление Windows"></button></header>
+    <div class="computer-layout">
+      <section>
+        <h3>Окна</h3>
+        <button id="computer-refresh" type="button" class="button"><span data-icon="refresh"></span>Получить список окон</button>
+        <div id="computer-windows" class="computer-window-list"></div>
+      </section>
+      <section>
+        <h3 id="computer-selection">Окно не выбрано</h3>
+        <p class="secondary">Нажатия и ввод применяются к выбранному локальному окну.</p>
+        <button id="computer-scan" type="button" class="button" disabled><span data-icon="refresh"></span>Обновить элементы</button>
+        <p class="notice" role="status" id="computer-message"></p>
+        <div id="computer-tree"></div>
+      </section>
+    </div>
+  </dialog>
+  <div id="toasts" role="status" aria-live="polite"></div>
+  <script type="module" src="/src/main.ts"></script>
+</body>
+</html>

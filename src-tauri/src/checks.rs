@@ -1,0 +1,279 @@
+use std::{
+    io::Read,
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    process::Command,
+};
+use tokio_util::sync::CancellationToken;
+
+const FLAG: &str = "--giga-check-helper";
+const LIMIT: usize = 32_000;
+
+fn recipe(name: &str, workspace: &Path) -> Result<(PathBuf, Vec<std::ffi::OsString>), String> {
+    let (binary, mut args): (&str, Vec<std::ffi::OsString>) = match name {
+        "python_test" => (
+            "python.exe",
+            ["-m", "unittest", "discover"]
+                .into_iter()
+                .map(Into::into)
+                .collect(),
+        ),
+        "cargo_test" => (
+            "cargo.exe",
+            ["test", "--offline", "--locked"]
+                .into_iter()
+                .map(Into::into)
+                .collect(),
+        ),
+        "npm_test" => ("node.exe", ["--test"].into_iter().map(Into::into).collect()),
+        _ => {
+            return Err("Неизвестная проверка. Доступны python_test, cargo_test и npm_test".into())
+        }
+    };
+    let executable = std::env::var_os("PATH")
+        .into_iter()
+        .flat_map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
+        .filter(|p| p.is_absolute())
+        .filter_map(|path| path.join(binary).canonicalize().ok())
+        .find(|path| !path.starts_with(workspace) && path.is_file())
+        .ok_or_else(|| format!("{binary} не найден вне рабочей папки"))?;
+    if name == "npm_test" {
+        args.clear();
+        let npm_script = executable
+            .parent()
+            .unwrap()
+            .join("node_modules/npm/bin/npm-cli.js");
+        if !npm_script.is_file() {
+            return Err("npm-cli.js не найден рядом с Node.js".into());
+        }
+        args.extend([
+            npm_script.into_os_string(),
+            "--offline".into(),
+            "test".into(),
+        ]);
+    }
+    Ok((executable, args))
+}
+
+fn environment() -> impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)> {
+    let allowed = [
+        "PATH",
+        "PATHEXT",
+        "SYSTEMROOT",
+        "SYSTEMDRIVE",
+        "WINDIR",
+        "COMSPEC",
+        "TEMP",
+        "TMP",
+        "USERPROFILE",
+        "HOME",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "PROGRAMFILES",
+        "PROGRAMFILES(X86)",
+        "PROGRAMDATA",
+        "CARGO_HOME",
+        "RUSTUP_HOME",
+        "RUSTUP_TOOLCHAIN",
+        "LIB",
+        "INCLUDE",
+        "LIBPATH",
+        "NUMBER_OF_PROCESSORS",
+    ];
+    std::env::vars_os().filter(move |(key, _)| {
+        allowed
+            .iter()
+            .any(|name| key.to_string_lossy().eq_ignore_ascii_case(name))
+    })
+}
+
+pub fn helper() -> Option<i32> {
+    let mut args = std::env::args_os().skip(1);
+    if args.next().as_deref() != Some(std::ffi::OsStr::new(FLAG)) {
+        return None;
+    }
+    let result = (|| {
+        let mut gate = [0];
+        std::io::stdin().read_exact(&mut gate)?;
+        if gate[0] != 1 {
+            return Err(std::io::Error::other("Проверка не была разрешена"));
+        }
+        let name = args
+            .next()
+            .and_then(|name| name.into_string().ok())
+            .ok_or(std::io::Error::other("Пустая проверка"))?;
+        let root = std::env::current_dir()?.canonicalize()?;
+        let (program, args) = recipe(&name, &root).map_err(std::io::Error::other)?;
+        std::process::Command::new(program)
+            .args(args)
+            .env_clear()
+            .envs(environment())
+            .env("PYTHONUTF8", "1")
+            .stdin(Stdio::null())
+            .status()
+    })();
+    Some(match result {
+        Ok(status) => status.code().unwrap_or(1),
+        Err(error) => {
+            eprintln!("{error}");
+            1
+        }
+    })
+}
+
+pub async fn run(
+    name: &str,
+    workspace: &Path,
+    helper_exe: &Path,
+    cancel: &CancellationToken,
+    emit: &mut (dyn FnMut(String) + Send),
+) -> Result<String, String> {
+    let workspace = workspace.canonicalize().map_err(|e| e.to_string())?;
+    recipe(name, &workspace)?;
+    let mut command = Command::new(helper_exe);
+    command
+        .arg(FLAG)
+        .arg(name)
+        .current_dir(&workspace)
+        .env_clear()
+        .envs(environment())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    command.creation_flags(0x08000000);
+    let mut child = command
+        .spawn()
+        .map_err(|e| format!("Запуск проверки: {e}"))?;
+    let job = Job::attach(&child)?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or("Недоступен канал запуска проверки")?;
+    stdin.write_all(&[1]).await.map_err(|e| e.to_string())?;
+    drop(stdin);
+
+    let mut stdout = child.stdout.take().ok_or("Недоступен stdout")?;
+    let mut stderr = child.stderr.take().ok_or("Недоступен stderr")?;
+    let timer = tokio::time::sleep(Duration::from_secs(90));
+    tokio::pin!(timer);
+    let mut out_buf = [0; 4096];
+    let mut err_buf = [0; 4096];
+    let mut has_out = true;
+    let mut has_err = true;
+    let mut delivered = 0;
+    let mut tail = String::new();
+    let mut job = Some(job);
+    let mut exit = None;
+    let mut stop = None;
+
+    while exit.is_none() || has_out || has_err {
+        tokio::select! {
+            _ = cancel.cancelled(), if stop.is_none() => {
+                drop(job.take()); stop = Some("Проверка отменена");
+            }
+            _ = &mut timer, if stop.is_none() => {
+                drop(job.take()); stop = Some("Время проверки истекло");
+            }
+            result = child.wait(), if exit.is_none() => {
+                exit = Some(result.map_err(|e| e.to_string())?); drop(job.take());
+            }
+            result = stdout.read(&mut out_buf), if has_out => {
+                let read = result.map_err(|e| e.to_string())?;
+                has_out = read != 0;
+                append("stdout", &out_buf[..read], &mut delivered, &mut tail, emit);
+            }
+            result = stderr.read(&mut err_buf), if has_err => {
+                let read = result.map_err(|e| e.to_string())?;
+                has_err = read != 0;
+                append("stderr", &err_buf[..read], &mut delivered, &mut tail, emit);
+            }
+        }
+        if stop.is_some() && exit.is_some() {
+            break;
+        }
+    }
+    let status = exit.unwrap();
+    let result = format!("{name}: код выхода {}\n{tail}", status.code().unwrap_or(1));
+    if let Some(reason) = stop {
+        return Err(reason.into());
+    }
+    Ok(result)
+}
+
+fn append(
+    stream: &str,
+    bytes: &[u8],
+    delivered: &mut usize,
+    tail: &mut String,
+    emit: &mut (dyn FnMut(String) + Send),
+) {
+    if bytes.is_empty() {
+        return;
+    }
+    let text = String::from_utf8_lossy(bytes);
+    tail.push_str(&format!("{stream}: {text}"));
+    if tail.len() > LIMIT {
+        let start = tail.ceil_char_boundary(tail.len() - LIMIT);
+        tail.drain(..start);
+    }
+    if *delivered < LIMIT {
+        emit(format!("{stream}: {text}"));
+        *delivered += bytes.len();
+    }
+}
+
+#[cfg(windows)]
+struct Job(windows_sys::Win32::Foundation::HANDLE);
+#[cfg(windows)]
+unsafe impl Send for Job {}
+#[cfg(windows)]
+impl Job {
+    fn attach(child: &tokio::process::Child) -> Result<Self, String> {
+        use windows_sys::Win32::System::JobObjects::*;
+        let raw = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if raw.is_null() {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        let job = Self(raw);
+        let mut limit = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limit.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let configured = unsafe {
+            SetInformationJobObject(
+                raw,
+                JobObjectExtendedLimitInformation,
+                (&limit as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                std::mem::size_of_val(&limit) as u32,
+            )
+        };
+        let process = child.raw_handle().ok_or("Дескриптор процесса недоступен")?;
+        if configured == 0 || unsafe { AssignProcessToJobObject(raw, process.cast()) } == 0 {
+            return Err(format!(
+                "Не удалось привязать проверку к Job Object: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(job)
+    }
+}
+#[cfg(windows)]
+impl Drop for Job {
+    fn drop(&mut self) {
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
+}
+#[cfg(not(windows))]
+struct Job;
+#[cfg(not(windows))]
+impl Job {
+    fn attach(_: &tokio::process::Child) -> Result<Self, String> {
+        Err("Управление деревом процессов требует Windows".into())
+    }
+}

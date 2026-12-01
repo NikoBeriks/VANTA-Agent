@@ -1,0 +1,758 @@
+use reqwest::{
+    header::{HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER},
+    Client, Method, RequestBuilder, Response, StatusCode,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{
+    collections::HashSet,
+    sync::Arc,
+    time::{Duration, Instant, SystemTime},
+};
+use tokio::{sync::Mutex, time::sleep};
+use uuid::Uuid;
+
+const STUDIO_BASE: &str = "https://api.aistudio.giga.chat/v1";
+const DEVELOPERS_BASE: &str = "https://api.giga.chat/v1";
+const DEVELOPERS_OAUTH: &str = "https://ngw.devices.sberbank.ru:9443/api/v2/oauth";
+const MOCK_MODEL: &str = "giga-harness-mock";
+const MAX_ATTEMPTS: u32 = 3;
+const MAX_RETRY_WAIT: Duration = Duration::from_secs(60);
+const MAX_JSON_BYTES: usize = 2 * 1024 * 1024;
+const MAX_STREAM_BYTES: usize = 8 * 1024 * 1024;
+const MAX_EVENT_BYTES: usize = 1024 * 1024;
+const OAUTH_TTL: Duration = Duration::from_secs(30 * 60);
+const OAUTH_REFRESH_EARLY: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Source {
+    Studio,
+    Developers,
+    Mock,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(default)]
+pub struct Options {
+    pub temperature: Option<f64>,
+    pub top_p: Option<f64>,
+    pub max_tokens: Option<u32>,
+    pub reasoning_effort: Option<String>,
+    pub streaming: bool,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            temperature: None,
+            top_p: None,
+            max_tokens: None,
+            reasoning_effort: None,
+            streaming: true,
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct Reply {
+    pub text: String,
+    pub tokens: Option<u64>,
+    pub native_call: Option<NativeCall>,
+}
+
+#[derive(Debug, Default)]
+pub struct NativeCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: String,
+}
+
+#[derive(Clone)]
+pub struct Provider {
+    source: Source,
+    client: Client,
+    authorization: Option<HeaderValue>,
+    scope: Option<String>,
+    base: String,
+    oauth: String,
+    token: Arc<Mutex<Option<Token>>>,
+}
+
+struct Token {
+    authorization: HeaderValue,
+    valid_until: Instant,
+}
+
+impl Provider {
+    pub fn new(source: Source, key: String, scope: Option<String>) -> Result<Self, String> {
+        let client = Client::builder()
+            .https_only(true)
+            .retry(reqwest::retry::never())
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(12))
+            .read_timeout(Duration::from_secs(60))
+            .timeout(Duration::from_secs(180))
+            .build()
+            .map_err(|_| "Не удалось создать защищённый HTTP-клиент".to_string())?;
+
+        let (base, scheme) = match source {
+            Source::Studio => (STUDIO_BASE, Some("Bearer")),
+            Source::Developers => (DEVELOPERS_BASE, Some("Basic")),
+            Source::Mock => ("", None),
+        };
+        let authorization = scheme
+            .map(|scheme| {
+                let key = key.trim();
+                if key.is_empty() {
+                    return Err("Введите API-ключ выбранного провайдера".into());
+                }
+                secret_header(scheme, key)
+            })
+            .transpose()?;
+        let scope = if source == Source::Developers {
+            let scope = scope.unwrap_or_else(|| "GIGACHAT_API_PERS".to_string());
+            if !matches!(
+                scope.as_str(),
+                "GIGACHAT_API_PERS" | "GIGACHAT_API_B2B" | "GIGACHAT_API_CORP"
+            ) {
+                return Err("Неизвестный тип доступа GigaChat Developers".into());
+            }
+            Some(scope)
+        } else {
+            None
+        };
+
+        Ok(Self {
+            source,
+            client,
+            authorization,
+            scope,
+            base: base.into(),
+            oauth: DEVELOPERS_OAUTH.into(),
+            token: Arc::new(Mutex::new(None)),
+        })
+    }
+
+    pub async fn models(&self) -> Result<Vec<String>, String> {
+        if self.source == Source::Mock {
+            return Ok(vec![MOCK_MODEL.into()]);
+        }
+
+        let response = self.request(Method::GET, "models", None, false).await?;
+        let result = read_json(response).await?;
+        let models = result["data"]
+            .as_array()
+            .ok_or("API модели вернуло неизвестный формат каталога")?;
+        let mut seen = HashSet::new();
+        let mut models: Vec<_> = models
+            .iter()
+            .filter_map(|record| {
+                let id = record["id"].as_str()?;
+                let kind = record["type"].as_str();
+                let normalized = id.to_ascii_lowercase();
+                if id.trim().is_empty()
+                    || id.len() > 256
+                    || id.chars().any(|character| character.is_control())
+                    || matches!(kind, Some("embedding" | "embeddings" | "audio"))
+                    || normalized.contains("embedding")
+                    || normalized.contains("rerank")
+                    || !seen.insert(id)
+                {
+                    return None;
+                }
+                Some(id.to_string())
+            })
+            .collect();
+        if models.is_empty() {
+            return Err("У этого ключа нет доступных чатовых моделей".into());
+        }
+
+        models.sort_by_key(|name| model_priority(self.source, name));
+        Ok(models)
+    }
+
+    pub async fn complete(
+        &self,
+        model: &str,
+        messages: &[Value],
+        options: &Options,
+        emit: &mut (dyn FnMut(String) + Send),
+    ) -> Result<Reply, String> {
+        self.complete_with_mode(model, messages, options, false, emit)
+            .await
+    }
+
+    pub async fn complete_agent(
+        &self,
+        model: &str,
+        messages: &[Value],
+        options: &Options,
+        emit: &mut (dyn FnMut(String) + Send),
+    ) -> Result<Reply, String> {
+        let native = self.source == Source::Studio
+            && matches!(model, "GigaChat-4-708B-A41B" | "GigaChat-4-37B-A4B");
+        self.complete_with_mode(model, messages, options, native, emit)
+            .await
+    }
+
+    async fn complete_with_mode(
+        &self,
+        model: &str,
+        messages: &[Value],
+        options: &Options,
+        native: bool,
+        emit: &mut (dyn FnMut(String) + Send),
+    ) -> Result<Reply, String> {
+        if model.trim().is_empty() || messages.is_empty() {
+            return Err("Выберите модель и добавьте сообщение".into());
+        }
+        let mut body = completion_body(model, messages, self.source, options)?;
+        if self.source == Source::Mock {
+            return mock_complete(model, messages, options.streaming, emit).await;
+        }
+        if native {
+            let mut fields = serde_json::Map::new();
+            for name in [
+                "tool", "path", "query", "action", "text", "old", "new", "from", "to", "name",
+                "plan", "final",
+            ] {
+                fields.insert(name.into(), json!({"type":"string"}));
+            }
+            for name in ["start_line", "line_count"] {
+                fields.insert(name.into(), json!({"type":"integer"}));
+            }
+            body["tools"] = json!([{"type":"function","function":{
+                "name":"giga_action",
+                "description":"Выполни одно действие согласно контракту системы. Передай поля одного объекта действия.",
+                "parameters":{"type":"object","properties":fields,"additionalProperties":false}
+            }}]);
+            body["tool_choice"] = json!("auto");
+        }
+
+        let response = self
+            .request(
+                Method::POST,
+                "chat/completions",
+                Some(&body),
+                options.streaming,
+            )
+            .await?;
+        let event_stream = response
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.starts_with("text/event-stream"));
+        if event_stream {
+            return read_stream(response, emit).await;
+        }
+
+        let value = read_json(response).await?;
+        let mut reply = Reply::default();
+        apply_completion(&value, false, &mut reply, emit)?;
+        if reply.text.is_empty() && reply.native_call.is_none() {
+            return Err("API модели не вернуло текст ответа".into());
+        }
+        Ok(reply)
+    }
+
+    async fn request(
+        &self,
+        method: Method,
+        endpoint: &str,
+        body: Option<&Value>,
+        streaming: bool,
+    ) -> Result<Response, String> {
+        let endpoint = format!("{}/{}", self.base, endpoint);
+        let send = |authorization: &HeaderValue| {
+            let mut request = self
+                .client
+                .request(method.clone(), &endpoint)
+                .header(AUTHORIZATION, authorization.clone())
+                .header(
+                    ACCEPT,
+                    if streaming {
+                        "text/event-stream, application/json"
+                    } else {
+                        "application/json"
+                    },
+                );
+            if let Some(body) = body {
+                request = request.json(body);
+            }
+            request
+        };
+
+        let mut authorization = self.active_authorization().await?;
+        let mut response = send_with_retry(|| send(&authorization)).await?;
+        if self.source == Source::Developers && response.status() == StatusCode::UNAUTHORIZED {
+            drop(response);
+            self.invalidate(&authorization).await;
+            authorization = self.active_authorization().await?;
+            response = send_with_retry(|| send(&authorization)).await?;
+            if response.status() == StatusCode::UNAUTHORIZED {
+                self.invalidate(&authorization).await;
+            }
+        }
+
+        check_status(response)
+    }
+
+    async fn active_authorization(&self) -> Result<HeaderValue, String> {
+        let authorization = self
+            .authorization
+            .as_ref()
+            .ok_or("Для этого источника нет сетевой авторизации")?;
+        if self.source == Source::Studio {
+            return Ok(authorization.clone());
+        }
+
+        let mut token = self.token.lock().await;
+        if let Some(valid) = token
+            .as_ref()
+            .filter(|value| Instant::now() < value.valid_until)
+        {
+            return Ok(valid.authorization.clone());
+        }
+        let scope = self
+            .scope
+            .as_deref()
+            .ok_or("Для Developers не настроен тип доступа")?;
+        let response = send_with_retry(|| {
+            self.client
+                .post(&self.oauth)
+                .header(AUTHORIZATION, authorization.clone())
+                .header(ACCEPT, "application/json")
+                .header("RqUID", Uuid::new_v4().to_string())
+                .form(&[("scope", scope)])
+        })
+        .await?;
+        let response = check_status(response)
+            .map_err(|error| format!("Авторизация GigaChat Developers. {error}"))?;
+        let value = read_json(response).await?;
+        let access_token = value["access_token"]
+            .as_str()
+            .ok_or("Сервер авторизации не вернул токен доступа")?;
+        let authorization = secret_header("Bearer", access_token)
+            .map_err(|_| "Сервер авторизации вернул некорректный токен доступа".to_string())?;
+        let expiration = value["expires_at"]
+            .as_u64()
+            .ok_or("Сервер авторизации не вернул срок действия токена")?;
+        let now = SystemTime::now();
+        let since_epoch = if expiration >= 100_000_000_000 {
+            Duration::from_millis(expiration)
+        } else {
+            Duration::from_secs(expiration)
+        };
+        let expiration = SystemTime::UNIX_EPOCH
+            .checked_add(since_epoch)
+            .ok_or("Сервер авторизации вернул некорректный срок токена")?;
+        let ttl = expiration
+            .duration_since(now)
+            .ok()
+            .filter(|remaining| !remaining.is_zero())
+            .ok_or("Сервер авторизации вернул просроченный токен")?;
+        let renewal = ttl.min(OAUTH_TTL).saturating_sub(OAUTH_REFRESH_EARLY);
+
+        *token = Some(Token {
+            authorization: authorization.clone(),
+            valid_until: Instant::now() + renewal,
+        });
+        Ok(authorization)
+    }
+
+    async fn invalidate(&self, rejected: &HeaderValue) {
+        let mut token = self.token.lock().await;
+        if token
+            .as_ref()
+            .is_some_and(|cached| cached.authorization == rejected)
+        {
+            *token = None;
+        }
+    }
+}
+
+fn model_priority(source: Source, name: &str) -> u8 {
+    let name = name.to_ascii_lowercase();
+    match source {
+        Source::Studio => match name.as_str() {
+            "gigachat-4-708b-a41b" => 0,
+            "gigachat-4-37b-a4b" => 1,
+            "gigachat-3.5-ultra-reasoning" => 2,
+            "gigachat-3.5-432b-a28b" => 3,
+            "gigachat-3-ultra" => 4,
+            _ => 5,
+        },
+        Source::Developers => {
+            if name.contains("ultra") {
+                0
+            } else if name.contains("max") {
+                1
+            } else if name.contains("pro") {
+                2
+            } else {
+                3
+            }
+        }
+        Source::Mock => 0,
+    }
+}
+
+fn secret_header(scheme: &str, value: &str) -> Result<HeaderValue, String> {
+    if value.is_empty() || value.len() > 8192 || !value.bytes().all(|byte| byte.is_ascii_graphic())
+    {
+        return Err("Ключ имеет некорректный формат".into());
+    }
+    let mut header = HeaderValue::from_str(&format!("{scheme} {value}"))
+        .map_err(|_| "Ключ имеет некорректный формат".to_string())?;
+    header.set_sensitive(true);
+    Ok(header)
+}
+
+fn completion_body(
+    model: &str,
+    messages: &[Value],
+    source: Source,
+    options: &Options,
+) -> Result<Value, String> {
+    let mut body = json!({"model":model, "messages":messages, "stream":options.streaming});
+    if source == Source::Studio && options.streaming {
+        body["stream_options"] = json!({"include_usage":true});
+    }
+    if let Some(value) = options.temperature {
+        if !(0.0..=2.0).contains(&value) {
+            return Err("Temperature должна быть от 0 до 2".into());
+        }
+        body["temperature"] = json!(value);
+    }
+    if let Some(value) = options.top_p {
+        if !(0.0..=1.0).contains(&value) {
+            return Err("Top P должен быть от 0 до 1".into());
+        }
+        body["top_p"] = json!(value);
+    }
+    if let Some(value) = options.max_tokens {
+        if value == 0 {
+            return Err("Лимит токенов ответа должен быть положительным".into());
+        }
+        body["max_tokens"] = json!(value);
+    }
+    if let Some(value) = options
+        .reasoning_effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        if value.len() > 32
+            || !value
+                .bytes()
+                .all(|byte| byte.is_ascii_alphabetic() || byte == b'_')
+        {
+            return Err(
+                "Уровень рассуждений должен быть коротким текстовым параметром модели".into(),
+            );
+        }
+        if source != Source::Mock {
+            body["reasoning_effort"] = json!(value);
+        }
+    }
+    Ok(body)
+}
+
+async fn send_with_retry(make: impl Fn() -> RequestBuilder) -> Result<Response, String> {
+    for attempt in 0..MAX_ATTEMPTS {
+        let fallback = Duration::from_millis(450 * 2u64.pow(attempt));
+        let delay = match make().send().await {
+            Ok(response) => {
+                let status = response.status().as_u16();
+                if attempt + 1 == MAX_ATTEMPTS || !matches!(status, 429 | 500 | 502 | 503 | 504) {
+                    return Ok(response);
+                }
+                let requested = response
+                    .headers()
+                    .get(RETRY_AFTER)
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| retry_after(value, SystemTime::now()));
+                if requested.is_some_and(|wait| wait > MAX_RETRY_WAIT) {
+                    return Ok(response);
+                }
+                requested.unwrap_or(fallback)
+            }
+            Err(error) if error.is_connect() && attempt + 1 < MAX_ATTEMPTS => fallback,
+            Err(error) => return Err(network_error(&error)),
+        };
+        sleep(delay).await;
+    }
+    unreachable!("каждая последняя попытка возвращает ответ или ошибку")
+}
+
+fn retry_after(value: &str, now: SystemTime) -> Option<Duration> {
+    let value = value.trim();
+    value
+        .parse::<u64>()
+        .ok()
+        .map(Duration::from_secs)
+        .or_else(|| {
+            let time = httpdate::parse_http_date(value).ok()?;
+            Some(time.duration_since(now).unwrap_or_default())
+        })
+}
+
+fn check_status(response: Response) -> Result<Response, String> {
+    if response.status().is_success() {
+        return Ok(response);
+    }
+    let status = response.status().as_u16();
+    let message = match status {
+        400 | 422 => "Провайдер отклонил параметры запроса",
+        401 => "Проверьте ключ и выбранный тип доступа",
+        403 => "Ключу недоступна модель или операция",
+        404 => "Провайдер не нашёл модель или операцию",
+        413 => "Провайдер отклонил слишком большой запрос",
+        429 => "Лимит запросов исчерпан. Повторите позже",
+        500 | 502 | 503 | 504 => "Провайдер временно недоступен",
+        _ => "Провайдер отклонил запрос",
+    };
+    Err(format!("HTTP {status}. {message}"))
+}
+
+fn network_error(error: &reqwest::Error) -> String {
+    if error.is_timeout() {
+        "Время ожидания ответа модели истекло".into()
+    } else if error.is_connect() {
+        "Не удалось подключиться к GigaChat. Проверьте сеть и системные сертификаты".into()
+    } else {
+        "Соединение с моделью прервано".into()
+    }
+}
+
+async fn read_json(mut response: Response) -> Result<Value, String> {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| network_error(&error))?
+    {
+        if bytes.len() + chunk.len() > MAX_JSON_BYTES {
+            return Err("Ответ API модели превысил допустимый размер".into());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&bytes).map_err(|_| "API модели вернуло некорректный JSON".into())
+}
+
+async fn read_stream(
+    mut response: Response,
+    emit: &mut (dyn FnMut(String) + Send),
+) -> Result<Reply, String> {
+    let mut parser = SseParser::default();
+    let mut transferred = 0;
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| network_error(&error))?
+    {
+        transferred += chunk.len();
+        if transferred > MAX_STREAM_BYTES {
+            return Err("Поток API модели превысил допустимый размер".into());
+        }
+        if parser.push(&chunk, emit)? {
+            return Ok(parser.reply);
+        }
+    }
+    parser.flush_event(emit)?;
+    if !parser.finished {
+        return Err("Поток модели прерван до завершения генерации".into());
+    }
+    Ok(parser.reply)
+}
+
+#[derive(Default)]
+struct SseParser {
+    line: Vec<u8>,
+    event: Vec<u8>,
+    reply: Reply,
+    finished: bool,
+}
+
+impl SseParser {
+    fn push(
+        &mut self,
+        bytes: &[u8],
+        emit: &mut (dyn FnMut(String) + Send),
+    ) -> Result<bool, String> {
+        for segment in bytes.split_inclusive(|byte| *byte == b'\n') {
+            if self.line.len() + segment.len() > MAX_EVENT_BYTES {
+                return Err("Событие потока API модели слишком велико".into());
+            }
+            self.line.extend_from_slice(segment);
+            if segment.last() != Some(&b'\n') {
+                continue;
+            }
+
+            let line = self.line.strip_suffix(b"\n").unwrap_or(&self.line);
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            if line.is_empty() {
+                if self.flush_event(emit)? {
+                    return Ok(true);
+                }
+            } else if let Some(data) = line.strip_prefix(b"data:") {
+                if self.event.len() + data.len() + 1 > MAX_EVENT_BYTES {
+                    return Err("Событие потока API модели слишком велико".into());
+                }
+                if !self.event.is_empty() {
+                    self.event.push(b'\n');
+                }
+                self.event
+                    .extend_from_slice(data.strip_prefix(b" ").unwrap_or(data));
+            }
+            self.line.clear();
+        }
+        Ok(false)
+    }
+
+    fn flush_event(&mut self, emit: &mut (dyn FnMut(String) + Send)) -> Result<bool, String> {
+        if self.event.is_empty() {
+            return Ok(false);
+        }
+        if self.event.eq(b"[DONE]") {
+            self.finished = true;
+            return Ok(true);
+        }
+        let value = serde_json::from_slice(&self.event)
+            .map_err(|_| "Поток API модели содержит некорректное событие".to_string())?;
+        self.event.clear();
+        self.finished |= apply_completion(&value, true, &mut self.reply, emit)?;
+        Ok(false)
+    }
+}
+
+fn apply_completion(
+    value: &Value,
+    streaming: bool,
+    reply: &mut Reply,
+    emit: &mut (dyn FnMut(String) + Send),
+) -> Result<bool, String> {
+    if value.get("error").is_some_and(|error| !error.is_null())
+        || value
+            .get("error_details")
+            .is_some_and(|error| !error.is_null())
+    {
+        return Err("Провайдер сообщил об ошибке генерации".into());
+    }
+    if let Some(tokens) = value.pointer("/usage/total_tokens").and_then(Value::as_u64) {
+        reply.tokens = Some(tokens);
+    }
+
+    let choice = &value["choices"][0];
+    let reason = choice["finish_reason"].as_str();
+    if matches!(reason, Some("length" | "content_filter" | "blacklist")) {
+        return Err("Модель остановила генерацию до полного ответа".into());
+    }
+    let message = if streaming {
+        &choice["delta"]
+    } else {
+        &choice["message"]
+    };
+    if let Some(text) = message["content"].as_str().filter(|text| !text.is_empty()) {
+        reply.text.push_str(text);
+        emit(text.to_string());
+    }
+    if let Some(calls) = message["tool_calls"].as_array() {
+        if calls.len() > 1
+            || calls
+                .first()
+                .is_some_and(|call| call["index"].as_u64().unwrap_or(0) != 0)
+        {
+            return Err("Модель вернула несколько инструментов за шаг".into());
+        }
+        if let Some(call) = calls.first() {
+            let native = reply.native_call.get_or_insert_with(NativeCall::default);
+            if let Some(id) = call["id"].as_str() {
+                native.id.push_str(id);
+            }
+            if let Some(name) = call["function"]["name"].as_str() {
+                native.name.push_str(name);
+            }
+            if let Some(arguments) = call["function"]["arguments"].as_str() {
+                native.arguments.push_str(arguments);
+            }
+            if native.id.len() > 256 || native.name.len() > 128 || native.arguments.len() > 48_000 {
+                return Err("Вызов инструмента модели слишком велик".into());
+            }
+        }
+    }
+    Ok(reason.is_some_and(|reason| !reason.is_empty()))
+}
+
+async fn mock_complete(
+    model: &str,
+    messages: &[Value],
+    streaming: bool,
+    emit: &mut (dyn FnMut(String) + Send),
+) -> Result<Reply, String> {
+    if model != MOCK_MODEL {
+        return Err("HTTP 404. Тестовая модель не найдена".into());
+    }
+    let mut requests = messages
+        .iter()
+        .filter(|message| message["role"] == "user")
+        .filter_map(|message| message["content"].as_str());
+    let task = requests.next().unwrap_or("").trim_start();
+    let text = if task.starts_with("GIGA_FIXTURE_TEST") {
+        match requests.count() {
+            0 => r#"{"tool":"read","path":"answer.txt"}"#.into(),
+            1 => r#"{"tool":"replace","path":"answer.txt","old":"bad","new":"good"}"#.into(),
+            2 => r#"{"tool":"check","name":"python_test"}"#.into(),
+            _ => r#"{"final":"Тестовый сценарий обработан. Откройте журнал для проверки результата команды."}"#.into(),
+        }
+    } else if task.starts_with("GIGA_RETRY_FIXTURE") {
+        match requests.count() {
+            0 | 3 => r#"{"tool":"check","name":"python_test"}"#.into(),
+            1 => r#"{"tool":"read","path":"answer.txt"}"#.into(),
+            2 => r#"{"tool":"replace","path":"answer.txt","old":"bad","new":"good"}"#.into(),
+            _ => r#"{"final":"В журнале доступны исходная ошибка и результат повторной проверки"}"#
+                .into(),
+        }
+    } else if task.starts_with("GIGA_CANCEL_TEST") {
+        sleep(Duration::from_secs(30)).await;
+        r#"{"final":"Тест ожидания завершён"}"#.into()
+    } else if task.starts_with("GIGA_RATE_TEST") {
+        return Err("HTTP 429. Тестовый лимит запросов исчерпан".into());
+    } else if task.starts_with("GIGA_ERROR_TEST") {
+        return Err("HTTP 503. Тестовый провайдер временно недоступен".into());
+    } else {
+        let message = "Локальный тестовый провайдер ответил без обращения к сети.";
+        if messages.iter().any(|entry| {
+            entry["role"] == "system"
+                && entry["content"].as_str().is_some_and(|content| {
+                    content.contains("\"tool\"") && content.contains("\"final\"")
+                })
+        }) {
+            json!({"final":message}).to_string()
+        } else {
+            message.to_string()
+        }
+    };
+    if streaming {
+        let mut start = 0;
+        for (index, (position, _)) in text.char_indices().enumerate() {
+            if index != 0 && index % 16 == 0 {
+                emit(text[start..position].to_string());
+                start = position;
+                sleep(Duration::from_millis(18)).await;
+            }
+        }
+        emit(text[start..].to_string());
+    } else {
+        emit(text.clone());
+    }
+    Ok(Reply {
+        text,
+        ..Reply::default()
+    })
+}
+
+#[cfg(test)]
+#[path = "provider/tests.rs"]
+mod tests;
