@@ -115,6 +115,8 @@ pub struct Run {
     pub(crate) context: Vec<serde_json::Value>,
     #[serde(default)]
     pub changes: Vec<Change>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) pending_changes: Vec<Change>,
     #[serde(default)]
     pub git_diff: Option<String>,
     #[serde(default)]
@@ -158,6 +160,7 @@ impl Run {
             events: vec![],
             context: vec![],
             changes: vec![],
+            pending_changes: vec![],
             git_diff: None,
             plan: vec![],
             commands_run: vec![],
@@ -173,6 +176,23 @@ impl Run {
             allow_git_write: false,
         }
     }
+    pub fn recover_file_change(&mut self, store: &Store) -> Result<bool, String> {
+        if self.pending_changes.is_empty() {
+            return Ok(false);
+        }
+        let mut workspace = crate::workspace::Workspace::new(&self.workspace)?;
+        let applied = workspace.recover_pending(&self.pending_changes)?;
+        let previous_len = self.changes.len();
+        let pending = std::mem::take(&mut self.pending_changes);
+        self.changes.extend(workspace.changes());
+        if let Err(error) = store.save_run(self) {
+            self.changes.truncate(previous_len);
+            self.pending_changes = pending;
+            return Err(error);
+        }
+        Ok(applied)
+    }
+
     pub fn view(&self) -> serde_json::Value {
         let mut view = self.progress();
         view.as_object_mut()
@@ -189,6 +209,7 @@ impl Run {
                     serde_json::json!(self
                         .changes
                         .iter()
+                        .chain(&self.pending_changes)
                         .map(|change| &change.path)
                         .collect::<Vec<_>>()),
                 ),
@@ -343,7 +364,12 @@ impl Store {
 
     pub fn save_run(&self, run: &Run) -> Result<(), String> {
         let value = serde_json::to_string(run).map_err(local_error)?;
-        self.connection()?.execute(
+        let db = self.connection()?;
+        if !run.pending_changes.is_empty() {
+            db.pragma_update(None, "synchronous", "FULL")
+                .map_err(local_error)?;
+        }
+        db.execute(
             "INSERT INTO runs (id,status,value) VALUES (?1,?2,?3) ON CONFLICT(id) DO UPDATE SET status=excluded.status,value=excluded.value",
             params![run.id, run.status, value],
         ).map_err(local_error)?;

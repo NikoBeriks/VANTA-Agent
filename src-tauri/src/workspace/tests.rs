@@ -1,4 +1,8 @@
 use super::{Call, Workspace};
+use crate::{
+    agent::Mode,
+    store::{Run, Store},
+};
 use serde_json::{json, Value};
 use std::fs;
 use tempfile::tempdir;
@@ -8,9 +12,68 @@ async fn call(workspace: &mut Workspace, tool: Value, write: bool) -> Result<Str
         .execute(
             &serde_json::from_value::<Call>(tool).unwrap(),
             write,
-            &mut |_| {},
+            &mut |_| Ok(()),
         )
         .await
+}
+
+#[tokio::test]
+async fn journal_failure_blocks_a_file_change() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("notes.txt");
+    fs::write(&file, "original").unwrap();
+    let mut workspace = Workspace::new(dir.path().to_str().unwrap()).unwrap();
+    let action = serde_json::from_value(json!({"tool":"trash","path":"notes.txt"})).unwrap();
+    let result = workspace
+        .execute(&action, true, &mut |_| Err("disk full".into()))
+        .await;
+    assert_eq!(result.unwrap_err(), "disk full");
+    assert_eq!(fs::read_to_string(file).unwrap(), "original");
+    assert!(workspace.changes().is_empty());
+}
+
+#[tokio::test]
+async fn interrupted_move_keeps_both_paths_in_the_undo_journal() {
+    let dir = tempdir().unwrap();
+    let profile = tempdir().unwrap();
+    let store = Store::open(profile.path().join("state.sqlite3")).unwrap();
+    let root = dir.path().to_str().unwrap();
+    let from = dir.path().join("old.txt");
+    let to = dir.path().join("new.txt");
+    fs::write(&from, "original").unwrap();
+    let mut workspace = Workspace::new(root).unwrap();
+    let action =
+        serde_json::from_value(json!({"tool":"move","from":"old.txt","to":"new.txt"})).unwrap();
+    let mut run = Run::new("Move file".into(), Mode::Agent, root.into());
+    workspace
+        .execute(&action, true, &mut |changes| {
+            assert!(from.is_file());
+            assert!(!to.exists());
+            run.pending_changes = changes.to_vec();
+            store.save_run(&run)
+        })
+        .await
+        .unwrap();
+    drop(workspace);
+    let pending = run.pending_changes;
+    let mut restarted = store.get_run(&run.id).unwrap();
+    assert!(restarted.recover_file_change(&store).unwrap());
+    let mut reopened = store.get_run(&run.id).unwrap();
+    assert!(!reopened.recover_file_change(&store).unwrap());
+    assert_eq!(reopened.changes.len(), 2);
+    Workspace::undo(root, &reopened.changes).unwrap();
+    assert_eq!(fs::read_to_string(&from).unwrap(), "original");
+    assert!(!to.exists());
+    assert!(!Workspace::new(root)
+        .unwrap()
+        .recover_pending(&pending)
+        .unwrap());
+    fs::write(&to, "external change").unwrap();
+    assert!(Workspace::new(root)
+        .unwrap()
+        .recover_pending(&pending)
+        .is_err());
+    assert_eq!(fs::read_to_string(to).unwrap(), "external change");
 }
 
 #[tokio::test]

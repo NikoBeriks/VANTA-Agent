@@ -615,10 +615,11 @@ fn undo_task(id: String, state: State<'_, Desktop>) -> Result<String, String> {
     if run.workspace != settings.workspace {
         return Err("Откройте рабочую папку этой задачи".into());
     }
+    let _lease = store::workspace_lease(&settings.workspace)?;
+    run.recover_file_change(&state.store)?;
     if run.changes.is_empty() {
         return Err("В журнале задачи нет правок для восстановления".into());
     }
-    let _lease = store::workspace_lease(&settings.workspace)?;
     let result = Workspace::undo(&run.workspace, &run.changes)?;
     run.changes.clear();
     state.store.save_run(&run)?;

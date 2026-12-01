@@ -94,6 +94,8 @@ pub struct Workspace {
     changes: Vec<Change>,
 }
 
+type Checkpoint<'a> = dyn FnMut(&[Change]) -> Result<(), String> + Send + 'a;
+
 impl Workspace {
     pub fn new(root: &str) -> Result<Self, String> {
         Ok(Self {
@@ -110,7 +112,7 @@ impl Workspace {
         &mut self,
         call: &Call,
         write: bool,
-        _emit: &mut (dyn FnMut(String) + Send),
+        checkpoint: &mut Checkpoint<'_>,
     ) -> Result<String, String> {
         match call.tool.as_str() {
             "list" => self.scan(call, Scan::List),
@@ -122,11 +124,11 @@ impl Workspace {
             "write" | "replace" | "move" | "trash" | "mkdir" if !write => {
                 Err("Этот режим разрешает только чтение рабочей папки.".into())
             }
-            "write" => self.write(call, false),
-            "replace" => self.write(call, true),
-            "move" => self.move_file(call),
-            "trash" => self.trash(call),
-            "mkdir" => self.mkdir(call),
+            "write" => self.write(call, false, checkpoint),
+            "replace" => self.write(call, true, checkpoint),
+            "move" => self.move_file(call, checkpoint),
+            "trash" => self.trash(call, checkpoint),
+            "mkdir" => self.mkdir(call, checkpoint),
             _ => Err("Неизвестный файловый инструмент.".into()),
         }
     }
@@ -313,7 +315,12 @@ impl Workspace {
         Ok(result)
     }
 
-    fn write(&mut self, call: &Call, replace: bool) -> Result<String, String> {
+    fn write(
+        &mut self,
+        call: &Call,
+        replace: bool,
+        checkpoint: &mut Checkpoint<'_>,
+    ) -> Result<String, String> {
         let path = self.inner.resolve(call.text("path")?, false)?;
         let before = snapshot(&path.path)?;
         let next = if replace {
@@ -335,13 +342,18 @@ impl Workspace {
             after: Some(Entry::File(next)),
         };
         self.check_budget(std::slice::from_ref(&change))?;
+        checkpoint(std::slice::from_ref(&change))?;
         apply(&path.path, &change.before, &change.after)?;
         let message = format!("Сохранён файл {}", change.path);
         self.changes.push(change);
         Ok(message)
     }
 
-    fn move_file(&mut self, call: &Call) -> Result<String, String> {
+    fn move_file(
+        &mut self,
+        call: &Call,
+        checkpoint: &mut Checkpoint<'_>,
+    ) -> Result<String, String> {
         let from = self.inner.resolve(call.text("from")?, false)?;
         let to = self.inner.resolve(call.text("to")?, false)?;
         let entry = snapshot(&from.path)?;
@@ -364,6 +376,7 @@ impl Workspace {
             },
         ];
         self.check_budget(&pair)?;
+        checkpoint(&pair)?;
         if snapshot(&from.path)? != pair[0].before {
             return Err("Исходный файл изменился во время операции.".into());
         }
@@ -373,7 +386,7 @@ impl Workspace {
         Ok(message)
     }
 
-    fn trash(&mut self, call: &Call) -> Result<String, String> {
+    fn trash(&mut self, call: &Call, checkpoint: &mut Checkpoint<'_>) -> Result<String, String> {
         let path = self.inner.resolve(call.text("path")?, false)?;
         let before = snapshot(&path.path)?;
         if !matches!(before, Some(Entry::File(_))) {
@@ -385,6 +398,7 @@ impl Workspace {
             after: None,
         };
         self.check_budget(std::slice::from_ref(&change))?;
+        checkpoint(std::slice::from_ref(&change))?;
         apply(&path.path, &change.before, &change.after)?;
         let message = format!(
             "Удалён файл {}. Содержимое сохранено в журнале задачи",
@@ -394,7 +408,7 @@ impl Workspace {
         Ok(message)
     }
 
-    fn mkdir(&mut self, call: &Call) -> Result<String, String> {
+    fn mkdir(&mut self, call: &Call, checkpoint: &mut Checkpoint<'_>) -> Result<String, String> {
         let path = self.inner.resolve(call.text("path")?, false)?;
         let change = Change {
             path: path.relative.name().into(),
@@ -402,6 +416,7 @@ impl Workspace {
             after: Some(Entry::Directory),
         };
         self.check_budget(std::slice::from_ref(&change))?;
+        checkpoint(std::slice::from_ref(&change))?;
         apply(&path.path, &change.before, &change.after)?;
         let message = format!("Создана папка {}", change.path);
         self.changes.push(change);
@@ -414,6 +429,26 @@ impl Workspace {
             return Err("Достигнут лимит журнала изменений задачи.".into());
         }
         Ok(())
+    }
+
+    pub(crate) fn recover_pending(&mut self, pending: &[Change]) -> Result<bool, String> {
+        self.check_budget(pending)?;
+        let mut unchanged = true;
+        let mut applied = true;
+        for change in pending {
+            let path = self.inner.resolve(&change.path, false)?;
+            let current = snapshot(&path.path)?;
+            unchanged &= current == change.before;
+            applied &= current == change.after;
+        }
+        if unchanged {
+            return Ok(false);
+        }
+        if !applied {
+            return Err("Прерванная файловая операция конфликтует с текущим состоянием проекта. Сверьте файлы перед продолжением или откатом.".into());
+        }
+        self.changes.extend_from_slice(pending);
+        Ok(true)
     }
 
     pub fn restore_journal(&mut self, changes: Vec<Change>) -> Result<(), String> {
