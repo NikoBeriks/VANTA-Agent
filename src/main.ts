@@ -3,9 +3,11 @@ import { invoke, isTauri } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { byId, fillIcons, icon, make, readLocal, writeLocal } from './dom';
 import { initTheme, themeAction } from './theme';
-import { initComputer, openComputer } from './computer';
+import { clearComputerTarget, computerTarget, initComputer, openComputer } from './computer';
+import { initWindow } from './window';
+import { chosenStudioKey, clearStudioKeyForm, initStudioKeys, refreshStudioKeys, updateKeyPicker } from './studio-keys';
 
-type Source = 'studio' | 'developers' | 'mock';
+type Source = 'studio' | 'developers' | 'custom' | 'mock';
 type Mode = 'chat' | 'plan' | 'agent' | 'review' | 'computer';
 type GitView = 'status' | 'diff' | 'log';
 type PermissionProfile = 'read_only' | 'workspace' | 'extended' | 'trusted';
@@ -28,15 +30,19 @@ type Settings = {
   recent_workspaces?: string[];
 };
 type RunEvent = { kind: string; text: string };
-type Run = { id: string; task: string; mode: Mode; status: string; answer: string; tokens?: number; events: RunEvent[]; changed_files?: string[] };
+type PlanStep = { title: string; status: string };
+type Progress = { steps_used?: number; max_steps?: number; steps_remaining?: number; token_limit?: number; tokens?: number; estimated_tokens?: number; tokens_used?: number; tokens_remaining?: number };
+type RunAccess = { allow_checks?: boolean; allow_commands?: boolean; allow_git_write?: boolean };
+type Run = Progress & RunAccess & { id: string; task: string; mode: Mode; status: string; answer: string; events: RunEvent[]; changed_files?: string[]; stop_reason?: string; studio_key_id?: string | null; plan?: PlanStep[]; structured_plan?: boolean };
 type Boot = { settings: Settings; runs: Run[]; connected: boolean; models?: string[] };
 type Attachment = { name: string; text: string };
 
-const sources: Record<Source, string> = { studio: 'AI Studio', developers: 'Developers', mock: 'Тестовый провайдер' };
+const sources: Record<Source, string> = { studio: 'AI Studio', developers: 'Developers', custom: 'Совместимый API', mock: 'Тестовый провайдер' };
 const modes: Record<Mode, string> = { chat: 'Чат', plan: 'План', agent: 'Агент', review: 'Проверка', computer: 'Компьютер' };
-const statusLabels: Record<string, string> = { running: 'Выполняется', completed: 'Завершено', done: 'Завершено', finished: 'Завершено', success: 'Завершено', error: 'Ошибка', failed: 'Ошибка', cancelled: 'Отменено', interrupted: 'Прервано', pending: 'Ожидание', cancelling: 'Остановка' };
-const eventLabels: Record<string, string> = { started: 'Задача запущена', tool: 'Действие', output: 'Вывод', final: 'Ответ', error: 'Ошибка', cancelled: 'Остановка', result: 'Результат', tokens: 'Токены', plan: 'План' };
-const resumable = new Set(['error', 'failed', 'cancelled', 'interrupted']);
+const statusLabels: Record<string, string> = { running: 'Выполняется', completed: 'Завершено', done: 'Завершено', finished: 'Завершено', success: 'Завершено', error: 'Ошибка', failed: 'Ошибка', cancelled: 'Отменено', interrupted: 'Прервано', paused: 'Приостановлено', pending: 'Ожидание', cancelling: 'Остановка' };
+const eventLabels: Record<string, string> = { started: 'Задача запущена', tool: 'Действие', output: 'Вывод', final: 'Ответ', error: 'Ошибка', cancelled: 'Остановка', paused: 'Пауза', warning: 'Предупреждение', result: 'Результат', tokens: 'Токены', plan: 'План' };
+const planStatuses: Record<string, string> = { pending: 'Ожидает', in_progress: 'В работе', done: 'Готово', failed: 'Ошибка' };
+const resumable = new Set(['error', 'failed', 'cancelled', 'interrupted', 'paused']);
 const completed = new Set(['completed', 'done', 'finished', 'success']);
 const format = new Intl.NumberFormat('ru-RU');
 const fallback: Settings = { source: 'studio', model: '', workspace: '', theme: 'obsidian', scope: 'GIGACHAT_API_PERS', options: { streaming: true } };
@@ -46,10 +52,14 @@ const modelField = byId<HTMLSelectElement>('model');
 const allowChecks = byId<HTMLInputElement>('allow-checks');
 const allowCommands = byId<HTMLInputElement>('allow-commands');
 const allowGitWrite = byId<HTMLInputElement>('allow-git-write');
+const allowBrowser = byId<HTMLInputElement>('allow-browser');
+const allowMcp = byId<HTMLInputElement>('allow-mcp');
+const allowComputer = byId<HTMLInputElement>('allow-computer');
 const permissionProfileField = byId<HTMLSelectElement>('permission-profile');
 const confirmDialog = byId<HTMLDialogElement>('confirm-dialog');
 const keyField = byId<HTMLInputElement>('api-key');
 const scopeField = byId<HTMLSelectElement>('scope');
+const customBaseField = byId<HTMLInputElement>('custom-base-url');
 const settingsDialog = byId<HTMLDialogElement>('settings-dialog');
 const onboarding = byId<HTMLDialogElement>('onboarding');
 const feed = byId('feed');
@@ -58,6 +68,18 @@ const shell = byId('app');
 const attachmentsField = byId<HTMLInputElement>('attachments');
 const providerForm = byId<HTMLFormElement>('provider-form');
 const generationForm = byId<HTMLFormElement>('generation-form');
+const limitsForm = byId<HTMLFormElement>('limits-form');
+const instructionsForm = byId<HTMLFormElement>('instructions-form');
+const instructionsField = byId<HTMLTextAreaElement>('agent-instructions');
+const resumeForm = byId<HTMLFormElement>('resume-form');
+const resumeDialog = byId<HTMLDialogElement>('resume-dialog');
+const toolDialog = byId<HTMLDialogElement>('tool-dialog');
+const projectsDialog = byId<HTMLDialogElement>('projects-dialog');
+const maxStepsField = byId<HTMLInputElement>('limit-steps');
+const tokenLimitField = byId<HTMLInputElement>('limit-tokens');
+const resumeChecks = byId<HTMLInputElement>('resume-checks');
+const resumeCommands = byId<HTMLInputElement>('resume-commands');
+const resumeGit = byId<HTMLInputElement>('resume-git');
 const pendingEvents = new Map<string, RunEvent[]>();
 
 let settings = fallback;
@@ -66,16 +88,20 @@ let runs: Run[] = [];
 let selectedId: string | undefined;
 let activeId: string | undefined;
 let starting = false;
+let startingResumeId: string | undefined;
 let cancelling = false;
 let connected = false;
 let connecting = false;
 let historyLimit = 50;
 let activeInspector = 'plan';
 let activeLog = 'all';
+let renderedInspector = '';
+let choosingWorkspace = false;
 let gitView: GitView = 'status';
 let gitOutput = '';
 let gitRequest = 0;
 let detailsTimeout: number | undefined;
+let answerFrame = 0;
 let providerSource: Source = 'studio';
 let pinned = new Set(readLocal<string[]>('pinned', []));
 let attachments: Attachment[] = [];
@@ -93,7 +119,11 @@ function active() {
 }
 
 function workspaceName() {
-  return settings.workspace.split(/[\\/]/).filter(Boolean).at(-1) ?? 'Рабочая папка';
+  return folderName(settings.workspace) || 'Рабочая папка';
+}
+
+function folderName(path: string) {
+  return path.split(/[\\/]/).filter(Boolean).at(-1) ?? path;
 }
 
 function renderStatus() {
@@ -107,7 +137,10 @@ function renderStatus() {
   byId('inspector-model').textContent = settings.model || '–';
   byId('agent-dot').dataset.active = String(active());
   const run = selected();
-  byId('agent-status').textContent = active() ? (cancelling ? 'Остановка агента' : 'Агент работает') : (run ? statusLabels[run.status] ?? run.status : 'Готов к работе');
+  renderProgress(run);
+  const agentStatus = byId('agent-status');
+  const status = active() ? (cancelling ? 'Остановка агента' : 'Агент работает') : (run ? statusLabels[run.status] ?? run.status : 'Готов к работе');
+  if (agentStatus.textContent !== status) agentStatus.textContent = status;
   byId('inspector-tokens').textContent = typeof run?.tokens === 'number' ? format.format(run.tokens) : '–';
   byId('workspace-hint').textContent = modeField.value === 'chat' ? 'Чат без инструментов' : settings.workspace ? settings.workspace : 'Для работы с файлами выберите папку';
   byId('workspace-hint').title = byId('workspace-hint').textContent ?? '';
@@ -115,20 +148,49 @@ function renderStatus() {
   byId<HTMLButtonElement>('stop').hidden = !active();
   byId<HTMLButtonElement>('stop').disabled = starting || cancelling;
   modelField.disabled = !connected || active();
+  updateKeyPicker(connected && settings.source === 'studio' && modeField.value !== 'computer', active());
   modeField.disabled = active();
   const isAgent = modeField.value === 'agent';
   const readonly = settings.permission_profile === 'read_only';
-  byId('allow-checks-wrap').hidden = !isAgent;
-  byId('allow-commands-wrap').hidden = !isAgent;
-  byId('allow-git-wrap').hidden = !isAgent;
+  byId('composer-permissions').hidden = !isAgent;
+  const target = computerTarget();
+  byId('allow-computer-wrap').hidden = !isAgent || !target;
+  byId('allow-computer-label').textContent = target || 'Выбранное окно';
+  byId('allow-computer-wrap').title = target ? 'Доступ к окну «' + target + '» для одного запуска' : '';
   allowChecks.disabled = active() || readonly;
   allowCommands.disabled = active() || readonly;
   allowGitWrite.disabled = active() || readonly;
+  allowBrowser.disabled = active() || readonly;
+  allowMcp.disabled = active() || readonly;
+  allowComputer.disabled = active() || readonly || !target;
   const computer = modeField.value === 'computer';
   taskField.disabled = active() || computer;
   taskField.required = !computer;
   taskField.placeholder = computer ? 'Откройте панель управления Windows…' : 'Опишите, что должен сделать агент…';
   byId('start').setAttribute('aria-label', computer ? 'Открыть управление Windows' : 'Запустить задачу');
+}
+
+function renderProgress(run?: Run) {
+  const panel = byId('run-progress');
+  panel.hidden = !run?.max_steps && !run?.token_limit;
+  if (!run || panel.hidden) return;
+  const update = (kind: 'steps' | 'tokens', count: number | undefined, limit: number | undefined) => {
+    const meter = byId<HTMLProgressElement>(kind + '-meter');
+    meter.closest('label')!.hidden = !limit;
+    if (!limit) return;
+    const used = count ?? 0;
+    meter.max = limit;
+    meter.value = Math.min(used, limit);
+    meter.dataset.nearLimit = String(used >= limit * .85);
+    byId(kind + '-count').textContent = format.format(used) + ' / ' + format.format(limit);
+  };
+  update('steps', run.steps_used, run.max_steps);
+  update('tokens', run.tokens_used ?? run.tokens, run.token_limit);
+  const approximate = (run.estimated_tokens ?? 0) > 0;
+  byId('tokens-label').firstChild!.textContent = approximate ? 'Токены (с оценкой) ' : 'Токены ';
+  const current = [...run.events].reverse().find((event) => ['started', 'warning', 'paused'].includes(event.kind));
+  const warning = (run.status === 'paused' && current?.kind === 'paused') || (run.status === 'running' && current?.kind === 'warning') ? current.text : '';
+  showNotice('run-warning', warning);
 }
 
 function renderModels() {
@@ -175,22 +237,46 @@ function keepFeedAtBottom() {
   };
 }
 
-function eventRow(event: RunEvent) {
+function eventRow(event: RunEvent, tool?: string) {
   const dangerous = event.kind === 'error';
-  const expandable = event.kind === 'output' || event.kind === 'result' || event.text.length > 220;
-  const item = make('div', 'trace-event' + (dangerous ? ' trace-error' : ''));
+  const expandable = ['output', 'result'].includes(event.kind) || event.text.length > 220;
+  const item = make('div', 'trace-event' + (dangerous ? ' trace-error' : '') + (event.kind === 'tool' ? ' trace-tool' : ''));
   item.append(make('span', 'trace-node'));
+  const label = eventLabels[event.kind] ?? event.kind;
   if (!expandable) {
-    item.append(make('span', 'event-kind', eventLabels[event.kind] ?? event.kind), make('p', 'event-text', event.text));
+    item.append(make('span', 'event-kind', label), make('p', 'event-text', event.text));
   } else {
-    const details = make('details');
-    const summary = make('summary', 'event-kind', eventLabels[event.kind] ?? event.kind);
-    details.append(summary, make('pre', 'event-text', event.text));
-    if (dangerous) details.open = true;
-    item.append(details);
+    const preview = make('div', 'tool-preview');
+    const peek = make('button', 'tool-view', label);
+    peek.type = 'button';
+    peek.setAttribute('aria-label', 'Открыть полностью · ' + (tool ?? label));
+    peek.append(icon('corner'));
+    peek.addEventListener('click', () => {
+      byId('tool-heading').textContent = label;
+      byId('tool-summary').textContent = tool ?? '';
+      byId('tool-summary').hidden = !tool;
+      byId('tool-output').textContent = event.text;
+      toolDialog.showModal();
+    });
+    preview.append(peek, make('pre', 'event-text', event.text.split('\n').slice(0, 3).join('\n').slice(0, 320)));
+    item.append(preview);
   }
   return item;
 }
+
+function findTool(events: RunEvent[], index: number) {
+  for (let cursor = index - 1; cursor >= 0; cursor--) {
+    if (events[cursor].kind === 'tool') return events[cursor].text;
+    if (['final', 'paused', 'started', 'cancelled'].includes(events[cursor].kind)) return undefined;
+  }
+}
+
+function renderEvents(events: RunEvent[], kinds: string[], limit: number) {
+  const matches = events.flatMap((event, index) => kinds.includes(event.kind) ? [index] : []);
+  return matches.slice(-limit).map((index) => eventRow(events[index], findTool(events, index)));
+}
+
+const traceKinds = ['tool', 'plan', 'output', 'result', 'error', 'cancelled', 'paused', 'warning'];
 
 function renderFeed() {
   const run = selected();
@@ -211,8 +297,7 @@ function renderFeed() {
   heading.append(make('span', '', modes[run.mode] ?? run.mode), make('span', 'run-state', statusLabels[run.status] ?? run.status));
   const prompt = make('blockquote', 'prompt', run.task.split('\n\n--- Контекст из приложенных файлов ---')[0]);
   const trace = make('div', 'trace');
-  const events = run.events.filter((event) => ['tool', 'plan', 'output', 'result', 'error', 'cancelled'].includes(event.kind));
-  trace.append(...events.slice(-100).map(eventRow));
+  trace.append(...renderEvents(run.events, traceKinds, 100));
   const response = make('section', 'response');
   const label = make('h2', '', 'Ответ агента');
   const body = make('div', 'response-body', run.answer || (run.status === 'running' ? 'В работе…' : ''));
@@ -241,6 +326,9 @@ function scheduleDetails() {
 
 function renderInspector() {
   const panel = byId('inspector-content');
+  const key = (selectedId ?? '') + ':' + activeInspector;
+  if (panel.contains(document.activeElement) && activeInspector === 'tools' && renderedInspector === key) return;
+  renderedInspector = key;
   panel.replaceChildren();
   const run = selected();
   const events = run?.events ?? [];
@@ -267,13 +355,25 @@ function renderInspector() {
       for (const path of run.changed_files) files.append(make('li', '', path));
       panel.append(make('h3', 'panel-message', 'Изменённые файлы'), files);
     }
-    if (matches.length) panel.append(...matches.slice(-30).map(eventRow));
+    if (matches.length) panel.append(...matches.slice(-30).map((event) => eventRow(event)));
     else if (!run?.changed_files?.length) panel.append(make('p', 'panel-message', 'Действия с файлами появятся здесь'));
     return;
   }
   const plan = activeInspector === 'plan';
-  const matches = events.filter((event) => event.kind === (plan ? 'plan' : 'tool'));
-  if (matches.length) panel.append(...matches.slice(-30).map(eventRow));
+  if (plan && run?.plan?.length) {
+    const steps = make('ol', 'plan-steps');
+    for (const step of run.plan) {
+      const item = make('li', 'plan-step');
+      item.dataset.status = step.status;
+      item.append(make('strong', '', step.title), make('span', '', planStatuses[step.status] ?? step.status));
+      steps.append(item);
+    }
+    panel.append(steps);
+    return;
+  }
+  const showTextPlan = !run?.structured_plan && !events.some((event) => event.kind === 'plan_snapshot');
+  const matches = renderEvents(events, plan ? (showTextPlan ? ['plan'] : []) : ['tool', 'output', 'result'], 30);
+  if (matches.length) panel.append(...matches);
   else {
     const blank = make('div', 'panel-empty');
     blank.append(icon(plan ? 'map' : 'command'), make('p', '', plan ? 'План ещё не составлен' : 'Инструменты пока не запускались'));
@@ -286,7 +386,7 @@ function renderLog() {
   if (!layout.logOpen) return;
   const log = byId('log-body');
   const atBottom = log.scrollHeight - log.clientHeight - log.scrollTop < 50;
-  const events = (selected()?.events ?? []).filter((event) => activeLog === 'all' ? event.kind !== 'delta' : event.kind === activeLog);
+  const events = (selected()?.events ?? []).filter((event) => activeLog === 'all' ? !['delta', 'progress', 'plan_snapshot'].includes(event.kind) : event.kind === activeLog);
   log.replaceChildren();
   document.querySelectorAll<HTMLButtonElement>('[data-log]').forEach((tab) => tab.setAttribute('aria-pressed', String(tab.dataset.log === activeLog)));
   if (!events.length) log.append(make('p', 'panel-message', 'Событий пока нет'));
@@ -300,7 +400,7 @@ function renderLog() {
 
 function showNotice(id: string, message: string, error = false) {
   const notice = byId(id);
-  notice.textContent = message;
+  if (notice.textContent !== message) notice.textContent = message;
   notice.hidden = !message;
   notice.classList.toggle('error', error);
 }
@@ -328,20 +428,31 @@ function syncProvider(source: Source) {
   providerSource = source;
   for (const radio of providerForm.querySelectorAll<HTMLInputElement>('[name=source]')) radio.checked = radio.value === source;
   byId('scope-wrap').hidden = source !== 'developers';
+  byId('custom-base-wrap').hidden = source !== 'custom';
+  customBaseField.disabled = source !== 'custom';
+  customBaseField.required = source === 'custom';
+  customBaseField.value = settings.custom_base_url || '';
   keyField.value = '';
   scopeField.value = settings.scope || fallback.scope;
   byId('reasoning-wrap').hidden = source !== 'studio';
 }
 
-function showSettings(section: 'provider' | 'theme') {
+type SettingsSection = 'provider' | 'theme' | 'limits' | 'keys';
+
+function showSettings(section: SettingsSection) {
   document.querySelectorAll<HTMLButtonElement>('[data-settings]').forEach((control) => control.setAttribute('aria-pressed', String(control.dataset.settings === section)));
-  byId('provider-settings').hidden = section !== 'provider';
-  byId('theme-settings').hidden = section !== 'theme';
+  for (const name of ['provider', 'theme', 'limits', 'keys']) byId(name + '-settings').hidden = section !== name;
+  if (section === 'keys') void refreshStudioKeys(true);
   if (!settingsDialog.open) {
     syncProvider(settings.source === 'mock' ? 'studio' : settings.source);
     syncGeneration();
     permissionProfileField.value = settings.permission_profile ?? 'workspace';
     permissionProfileField.disabled = active();
+    maxStepsField.value = String(settings.max_steps ?? 40);
+    tokenLimitField.value = String(settings.token_limit ?? 200_000);
+    instructionsField.value = settings.instructions ?? '';
+    showNotice('limits-message', '');
+    showNotice('instructions-message', '');
     showNotice('provider-message', connected ? 'Подключён ' + sources[settings.source] : '');
     if (onboarding.open) onboarding.close();
     settingsDialog.showModal();
@@ -372,14 +483,16 @@ async function connect(source: Source) {
   submit.disabled = true;
   showNotice('provider-message', 'Проверяю подключение и список моделей…');
   const scope = source === 'developers' ? scopeField.value : fallback.scope;
+  const customBaseUrl = source === 'custom' ? customBaseField.value.trim() : undefined;
   try {
-    const reply = await invoke<{ models: string[]; recommended: string }>('connect', { source, key, scope });
+    const reply = await invoke<{ models: string[]; recommended: string }>('connect', { source, key, scope, customBaseUrl });
     models = reply.models;
-    settings = { ...settings, source, model: reply.recommended, scope };
+    settings = { ...settings, source, model: reply.recommended, scope, custom_base_url: customBaseUrl ?? settings.custom_base_url };
     connected = true;
     keyField.value = '';
     renderModels();
     renderStatus();
+    if (source === 'studio') void refreshStudioKeys();
     showNotice('provider-message', models.length ? 'Подключено. Доступно моделей: ' + format.format(models.length) : 'Подключено');
     toast('Провайдер подключён');
   } catch (error) {
@@ -390,15 +503,40 @@ async function connect(source: Source) {
   }
 }
 
-async function chooseWorkspace() {
+function showProjects() {
+  const list = byId('recent-projects');
+  const folders = [...new Set([settings.workspace, ...(settings.recent_workspaces ?? [])].filter(Boolean))].slice(0, 10);
+  list.replaceChildren();
+  for (const path of folders) {
+    const option = button('', 'switch-project', 'folder');
+    option.classList.add('project-option');
+    option.dataset.path = path;
+    option.disabled = path === settings.workspace;
+    const description = make('span', 'project-description');
+    description.append(make('strong', '', folderName(path)), make('small', '', path));
+    option.append(description);
+    if (path === settings.workspace) option.append(make('span', 'key-primary', 'Текущая'));
+    list.append(option);
+  }
+  if (!folders.length) list.append(make('p', 'secondary', 'Недавних рабочих папок пока нет'));
+  showNotice('projects-message', '');
+  if (!projectsDialog.open) projectsDialog.showModal();
+}
+
+async function chooseWorkspace(recentPath?: string) {
+  if (choosingWorkspace) return;
   if (active()) {
-    toast('Дождитесь завершения задачи', true);
+    if (projectsDialog.open) showNotice('projects-message', 'Дождитесь завершения задачи', true);
+    else toast('Дождитесь завершения задачи', true);
     return;
   }
+  choosingWorkspace = true;
   try {
-    const path = await invoke<string | null>('choose_workspace');
+    const path = recentPath ?? await invoke<string | null>('choose_workspace');
     if (!path) return;
-    await saveSettings({ workspace: path });
+    const recent = (settings.recent_workspaces ?? []).filter((entry) => entry !== path);
+    await saveSettings({ workspace: path, recent_workspaces: [path, ...recent].slice(0, 10) });
+    if (projectsDialog.open) projectsDialog.close();
     if (onboarding.open) {
       onboarding.close();
       writeLocal('onboarded', true);
@@ -407,7 +545,10 @@ async function chooseWorkspace() {
     else renderInspector();
     toast('Рабочая папка выбрана');
   } catch (error) {
-    toast(describe(error), true);
+    if (projectsDialog.open) showNotice('projects-message', describe(error), true);
+    else toast(describe(error), true);
+  } finally {
+    choosingWorkspace = false;
   }
 }
 
@@ -440,7 +581,22 @@ function renderAttachments() {
   });
 }
 
-async function startRun(resumeId?: string) {
+type Continuation = { extraSteps?: number; extraTokens?: number; continuationNote?: string };
+
+function showResume() {
+  const run = selected();
+  if (!run || active()) return;
+  resumeForm.reset();
+  const permitted = run.mode === 'agent' && settings.permission_profile !== 'read_only';
+  byId('resume-permissions').hidden = !permitted;
+  resumeChecks.checked = permitted && Boolean(run.allow_checks);
+  resumeCommands.checked = permitted && Boolean(run.allow_commands);
+  resumeGit.checked = permitted && Boolean(run.allow_git_write);
+  showNotice('resume-message', '');
+  resumeDialog.showModal();
+}
+
+async function startRun(resumeId?: string, continuation: Continuation = {}) {
   if (active()) return;
   if (!resumeId && modeField.value === 'computer') { openComputer(); return; }
   const previous = resumeId ? selected() : undefined;
@@ -450,56 +606,87 @@ async function startRun(resumeId?: string) {
     return;
   }
   if (!connected || !settings.model) {
+    if (resumeDialog.open) resumeDialog.close();
     showSettings('provider');
     showNotice('provider-message', 'Подключите провайдера, чтобы запустить задачу');
     return;
   }
   const mode = previous?.mode ?? modeField.value as Mode;
   if (!settings.workspace && ['plan', 'agent', 'review'].includes(mode)) {
+    if (resumeDialog.open) resumeDialog.close();
     showNotice('composer-notice', 'Выберите рабочую папку проекта', true);
     byId('workspace-button').focus();
     return;
   }
   const context = (!resumeId && attachments.length) ? '\n\n--- Контекст из приложенных файлов ---\n' + attachments.map(({ name, text }) => '[' + name + ']\n' + text).join('\n\n') : '';
   const task = input + context;
-  if (task.length > 16000) {
+  if (!resumeId && task.length > 16000) {
     showNotice('composer-notice', 'Задание и файлы вместе должны занимать до 16 000 символов', true);
     return;
   }
   showNotice('composer-notice', '');
+  showNotice('resume-message', '');
+  const submitResume = resumeForm.querySelector<HTMLButtonElement>('[type=submit]')!;
+  const studioKeyId = !resumeId ? chosenStudioKey() : undefined;
+  const useComputer = !resumeId && mode === 'agent' && !allowComputer.disabled && allowComputer.checked;
+  const useBrowser = !resumeId && mode === 'agent' && !allowBrowser.disabled && allowBrowser.checked;
+  const useMcp = !resumeId && mode === 'agent' && !allowMcp.disabled && allowMcp.checked;
+  const access = {
+    allowChecks: mode === 'agent' && (resumeId ? resumeChecks.checked : allowChecks.checked),
+    allowCommands: mode === 'agent' && (resumeId ? resumeCommands.checked : allowCommands.checked),
+    allowGitWrite: mode === 'agent' && (resumeId ? resumeGit.checked : allowGitWrite.checked),
+  };
+  if (resumeId) submitResume.disabled = true;
   starting = true;
+  startingResumeId = resumeId;
   renderStatus();
   try {
     const id = await invoke<string>('start_task', {
       task,
       mode,
-      allowChecks: mode === 'agent' && allowChecks.checked,
-      allowCommands: mode === 'agent' && allowCommands.checked,
-      allowGitWrite: mode === 'agent' && allowGitWrite.checked,
+      ...access,
+      allowComputer: useComputer,
+      allowBrowser: useBrowser,
+      allowMcp: useMcp,
       confirmInteractive: true,
-      ...(resumeId ? { resumeId } : {}),
+      ...(resumeId ? { resumeId, ...continuation } : { studioKeyId }),
     });
-    const run: Run = { id, task, mode, status: 'running', answer: '', events: resumeId ? previous?.events ?? [] : [], changed_files: resumeId ? previous?.changed_files : undefined, tokens: resumeId ? previous?.tokens : undefined };
+    if (resumeId && resumeDialog.open) resumeDialog.close();
+    const run: Run = {
+      ...previous, id, task, mode, status: 'running', answer: '', events: [...previous?.events ?? []],
+      studio_key_id: previous?.studio_key_id ?? studioKeyId,
+      allow_checks: access.allowChecks, allow_commands: access.allowCommands, allow_git_write: access.allowGitWrite,
+    };
     runs = [run, ...runs.filter((entry) => entry.id !== id)];
     activeId = id;
     setSelected(id);
+    startingResumeId = undefined;
     for (const event of pendingEvents.get(id) ?? []) consumeEvent(id, event);
-    pendingEvents.clear();
     if (!resumeId) taskField.value = '';
+    if (!resumeId && computerTarget()) void clearComputerTarget();
     attachments = [];
     allowChecks.checked = false;
+    allowCommands.checked = false;
+    allowGitWrite.checked = false;
+    allowBrowser.checked = false;
+    allowMcp.checked = false;
+    allowComputer.checked = false;
     renderAttachments();
   } catch (error) {
-    showNotice('composer-notice', describe(error), true);
+    showNotice(resumeDialog.open ? 'resume-message' : 'composer-notice', describe(error), true);
   } finally {
     starting = false;
+    startingResumeId = undefined;
+    pendingEvents.clear();
+    submitResume.disabled = false;
     renderStatus();
+    if (!active() && selectedId && resumable.has(selected()?.status ?? '')) byId('resume-run').hidden = false;
   }
 }
 
 function consumeEvent(id: string, event: RunEvent) {
   const run = runs.find((entry) => entry.id === id);
-  if (!run) {
+  if (!run || id === startingResumeId) {
     if (starting && pendingEvents.size < 10) {
       const pending = pendingEvents.get(id) ?? [];
       if (pending.length < 500) pending.push(event);
@@ -507,63 +694,98 @@ function consumeEvent(id: string, event: RunEvent) {
     }
     return;
   }
-  const maintainScroll = keepFeedAtBottom();
+  if (event.kind === 'progress') {
+    try {
+      const progress = JSON.parse(event.text) as Progress;
+      for (const key of ['steps_used', 'max_steps', 'steps_remaining', 'token_limit', 'tokens', 'estimated_tokens', 'tokens_used', 'tokens_remaining'] as const) {
+        const value = progress[key];
+        if (typeof value === 'number' && Number.isFinite(value) && value >= 0) run[key] = value;
+      }
+      if (id === selectedId) renderProgress(run);
+    } catch { /* Older providers and unrelated event senders may omit progress metadata. */ }
+    return;
+  }
+  if (event.kind === 'plan_snapshot') {
+    try {
+      const items = JSON.parse(event.text) as PlanStep[];
+      if (Array.isArray(items)) {
+        run.structured_plan = true;
+        run.plan = items.filter((step) => typeof step?.title === 'string' && typeof step?.status === 'string');
+      }
+      if (id === selectedId) scheduleDetails();
+    } catch { /* Older sessions retain textual plan events. */ }
+    return;
+  }
   if (event.kind === 'delta') {
     run.answer += event.text;
-    if (id === selectedId) {
-      const body = document.getElementById('response-body');
-      if (body) body.textContent = run.answer;
+    if (id === selectedId && !answerFrame) {
+      answerFrame = window.requestAnimationFrame(() => {
+        answerFrame = 0;
+        const body = document.getElementById('response-body');
+        if (!body || id !== selectedId) return;
+        const maintainScroll = keepFeedAtBottom();
+        body.textContent = run.answer;
+        maintainScroll();
+      });
     }
-  } else {
-    run.events.push(event);
-    if (run.events.length > 600) run.events.shift();
-    switch (event.kind) {
-      case 'final':
-        run.answer = event.text || run.answer;
-        run.status = 'completed';
-        break;
-      case 'error':
-        run.status = 'error';
-        break;
-      case 'cancelled':
-        run.status = 'cancelled';
-        break;
-      case 'tokens': {
-        const usage = Number(event.text);
-        if (Number.isFinite(usage)) run.tokens = usage;
-        break;
-      }
-    }
-    if (activeId === id && (completed.has(run.status) || resumable.has(run.status))) {
-      activeId = undefined;
-      cancelling = false;
-      void invoke<Boot>('bootstrap').then((boot) => {
-        if (activeId === id) return;
-        const persisted = boot.runs.find((entry) => entry.id === id);
-        if (!persisted) return;
-        const local = runs.find((entry) => entry.id === id);
-        if (!local) return;
-        local.changed_files = persisted.changed_files;
-        if (selectedId === id) {
-          byId('undo-run').hidden = !local.changed_files?.length || !completed.has(local.status) || active();
-          scheduleDetails();
-        }
-      }).catch(() => undefined);
-    }
-    if (id === selectedId) {
-      if (event.kind === 'final' || event.kind === 'error' || event.kind === 'cancelled') renderFeed();
-      else if (['plan', 'tool', 'output', 'result'].includes(event.kind)) {
-        const trace = conversation.querySelector('.trace');
-        if (trace) {
-          trace.append(eventRow(event));
-          if (trace.childElementCount > 100) trace.firstElementChild?.remove();
-        }
-      }
-      scheduleDetails();
-    }
-    renderStatus();
+    return;
   }
-  maintainScroll();
+  const maintainScroll = id === selectedId ? keepFeedAtBottom() : undefined;
+  run.events.push(event);
+  if (run.events.length > 600) run.events.shift();
+  switch (event.kind) {
+    case 'final':
+      run.answer = event.text || run.answer;
+      run.status = 'completed';
+      break;
+    case 'error':
+      run.status = 'error';
+      break;
+    case 'cancelled':
+      run.status = 'cancelled';
+      break;
+    case 'paused':
+      run.status = 'paused';
+      break;
+    case 'tokens': {
+      const usage = Number(event.text);
+      if (Number.isFinite(usage)) run.tokens = usage;
+      break;
+    }
+  }
+  if (activeId === id && (completed.has(run.status) || resumable.has(run.status))) {
+    activeId = undefined;
+    cancelling = false;
+    if (settings.source === 'studio') void refreshStudioKeys();
+    void refreshStoredRun(run);
+  }
+  if (id === selectedId) {
+    if (['final', 'error', 'cancelled', 'paused'].includes(event.kind)) renderFeed();
+    else if (traceKinds.includes(event.kind)) {
+      const trace = conversation.querySelector('.trace');
+      if (trace) {
+        trace.append(eventRow(event, findTool(run.events, run.events.length - 1)));
+        if (trace.childElementCount > 100) trace.firstElementChild?.remove();
+      }
+    }
+    scheduleDetails();
+  }
+  renderStatus();
+  maintainScroll?.();
+}
+
+async function refreshStoredRun(run: Run) {
+  try {
+    const boot = await invoke<Boot>('bootstrap');
+    const persisted = boot.runs.find((entry) => entry.id === run.id);
+    if (!persisted || !runs.includes(run) || startingResumeId === run.id) return;
+    if (persisted.status !== run.status && !(completed.has(persisted.status) && completed.has(run.status))) return;
+    run.changed_files = persisted.changed_files;
+    run.studio_key_id = persisted.studio_key_id;
+    if (selectedId !== run.id) return;
+    byId('undo-run').hidden = !run.changed_files?.length || run.mode !== 'agent' || !completed.has(run.status) || active();
+    scheduleDetails();
+  } catch { /* The returned terminal event still reflects the run's completion. */ }
 }
 
 async function cancelRun() {
@@ -679,6 +901,9 @@ async function undoSelected() {
 const actionHandlers: Record<string, (control: HTMLElement) => void> = {
   new: newTask,
   workspace: () => void chooseWorkspace(),
+  projects: showProjects,
+  'close-projects': () => projectsDialog.close(),
+  'switch-project': (control) => { if (control.dataset.path) void chooseWorkspace(control.dataset.path); },
   provider: () => showSettings('provider'),
   settings: () => showSettings('provider'),
   'close-settings': () => settingsDialog.close(),
@@ -729,7 +954,10 @@ const actionHandlers: Record<string, (control: HTMLElement) => void> = {
     renderHistory();
     renderFeed();
   },
-  resume: () => void startRun(selectedId),
+  resume: showResume,
+  'close-resume': () => resumeDialog.close(),
+  'close-tool': () => toolDialog.close(),
+  'copy-tool': () => void copyToolOutput(),
   undo: () => void undoSelected(),
   stop: () => void cancelRun(),
   attach: () => attachmentsField.click(),
@@ -749,7 +977,7 @@ document.addEventListener('click', (event) => {
     return;
   }
   const settingsTab = event.target.closest<HTMLElement>('button[data-settings]');
-  if (settingsTab) showSettings(settingsTab.dataset.settings as 'provider' | 'theme');
+  if (settingsTab) showSettings(settingsTab.dataset.settings as SettingsSection);
   const inspectorTab = event.target.closest<HTMLElement>('button[data-inspector]');
   if (inspectorTab) {
     activeInspector = inspectorTab.dataset.inspector ?? 'plan';
@@ -776,8 +1004,56 @@ document.addEventListener('keydown', (event) => {
 });
 
 byId('composer').addEventListener('submit', (event) => { event.preventDefault(); void startRun(); });
+resumeForm.addEventListener('submit', (event) => {
+  event.preventDefault();
+  if (!selectedId) return;
+  const continuationNote = byId<HTMLTextAreaElement>('resume-note').value.trim();
+  if (new TextEncoder().encode(continuationNote).length > 4000) {
+    showNotice('resume-message', 'Уточнение должно занимать до 4 000 байт', true);
+    return;
+  }
+  void startRun(selectedId, {
+    extraSteps: byId<HTMLInputElement>('resume-steps').valueAsNumber || undefined,
+    extraTokens: byId<HTMLInputElement>('resume-tokens').valueAsNumber || undefined,
+    continuationNote: continuationNote || undefined,
+  });
+});
+limitsForm.addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const submit = limitsForm.querySelector<HTMLButtonElement>('[type=submit]')!;
+  submit.disabled = true;
+  try {
+    await saveSettings({ max_steps: maxStepsField.valueAsNumber, token_limit: tokenLimitField.valueAsNumber });
+    showNotice('limits-message', 'Лимиты сохранены');
+  } catch (error) {
+    showNotice('limits-message', describe(error), true);
+  } finally {
+    submit.disabled = false;
+  }
+});
+instructionsForm.addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const instructions = instructionsField.value.trim();
+  if (new TextEncoder().encode(instructions).length > 4000) {
+    showNotice('instructions-message', 'Инструкции должны занимать до 4 000 байт', true);
+    return;
+  }
+  const submit = instructionsForm.querySelector<HTMLButtonElement>('[type=submit]')!;
+  submit.disabled = true;
+  try {
+    await saveSettings({ instructions });
+    showNotice('instructions-message', 'Инструкции сохранены');
+  } catch (error) {
+    showNotice('instructions-message', describe(error), true);
+  } finally {
+    submit.disabled = false;
+  }
+});
 modeField.addEventListener('change', () => { renderStatus(); if (modeField.value === 'computer') openComputer(); });
 byId('history-filter').addEventListener('input', () => { historyLimit = 50; renderHistory(); });
+byId('inspector-content').addEventListener('focusout', () => {
+  if (!toolDialog.open && activeInspector === 'tools') scheduleDetails();
+});
 providerForm.addEventListener('submit', (event) => { event.preventDefault(); void connect(providerSource); });
 providerForm.addEventListener('change', (event) => {
   if (event.target instanceof HTMLInputElement && event.target.name === 'source') syncProvider(event.target.value as Source);
@@ -801,7 +1077,7 @@ generationForm.addEventListener('submit', async (event) => {
     byId('generation-message').textContent = describe(error);
   }
 });
-settingsDialog.addEventListener('close', () => { keyField.value = ''; taskField.focus(); });
+settingsDialog.addEventListener('close', () => { keyField.value = ''; clearStudioKeyForm(); taskField.focus(); });
 onboarding.addEventListener('close', () => writeLocal('onboarded', true));
 attachmentsField.addEventListener('change', async () => {
   const files = Array.from(attachmentsField.files ?? []);
@@ -868,7 +1144,20 @@ permissionProfileField.addEventListener('change', async () => {
 async function init() {
   fillIcons();
   initTheme();
-  initComputer();
+  initComputer((title) => {
+    if (title) modeField.value = 'agent';
+    allowComputer.checked = Boolean(title);
+    renderStatus();
+    if (title) taskField.focus();
+  });
+  initStudioKeys(async () => {
+    const boot = await invoke<Boot>('bootstrap');
+    settings = boot.settings;
+    connected = boot.connected;
+    models = boot.models ?? [];
+    renderModels();
+    renderStatus();
+  });
   resizePanels();
   mobileNav.addEventListener('change', applyLayout);
   applyLayout();
@@ -888,11 +1177,30 @@ async function init() {
     runs = boot.runs;
     activeId = runs.find((run) => run.status === 'running')?.id;
     renderModels();
-    setSelected(activeId);
+    setSelected(activeId ?? runs.find((run) => ['paused', 'interrupted'].includes(run.status))?.id);
+    if (settings.source === 'studio') void refreshStudioKeys();
     if (!connected && !readLocal('onboarded', false)) onboarding.showModal();
   } catch (error) {
     showNotice('composer-notice', describe(error), true);
   }
+  try { initWindow((error) => toast(describe(error), true)); } catch (error) { console.warn('Оконные действия недоступны', error); }
+}
+
+async function copyToolOutput() {
+  const output = byId('tool-output');
+  const copy = toolDialog.querySelector<HTMLButtonElement>('[data-action="copy-tool"]')!;
+  try {
+    await navigator.clipboard.writeText(output.textContent ?? '');
+    copy.textContent = 'Скопировано';
+  } catch {
+    const selection = window.getSelection();
+    const range = document.createRange();
+    range.selectNodeContents(output);
+    selection?.removeAllRanges();
+    selection?.addRange(range);
+    copy.textContent = 'Текст выделен · Ctrl+C';
+  }
+  window.setTimeout(() => copy.replaceChildren(icon('copy'), 'Копировать вывод'), 1600);
 }
 
 void init();

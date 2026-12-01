@@ -3,16 +3,27 @@ import { expect, test } from '@playwright/test';
 test.beforeEach(async ({ page }) => {
   await page.addInitScript(() => {
     Object.defineProperty(globalThis, 'isTauri', { value: true });
+    const scenario = new URLSearchParams(location.search).get('scenario');
     const seed = {
-      settings: { source: 'mock', model: 'test-model', workspace: 'C:/Fixture', theme: 'obsidian', scope: 'GIGACHAT_API_PERS', options: { streaming: true } },
+      settings: {
+        source: 'mock', model: 'test-model', workspace: 'C:/Fixture', theme: 'obsidian', scope: 'GIGACHAT_API_PERS',
+        options: { streaming: true }, recent_workspaces: scenario === 'projects' ? ['C:/Fixture', 'C:/Other'] : [],
+      },
       connected: true,
       models: ['test-model'],
       runs: [],
     };
     let respond: ((e: unknown) => void) | undefined;
     let callbackId = 0;
+    let maximized = false;
+    let studioKeys = scenario === 'keys' ? [{
+      id: 'existing', name: 'Основной профиль', is_primary: true, checked_at: 1700000000,
+      requests: 17, failed_requests: 1, tokens: 2000, usage_reports: 16, cooldown_until: null,
+    }] : [];
+    if (scenario === 'keys') seed.settings.source = 'studio';
     const callbacks = new Map<number, (e: unknown) => void>();
     Object.defineProperty(window, '__TAURI_INTERNALS__', { value: {
+      metadata: { currentWindow: { label: 'main' } },
       transformCallback: (callback: (e: unknown) => void) => {
         callbacks.set(++callbackId, callback);
         return callbackId;
@@ -23,7 +34,24 @@ test.beforeEach(async ({ page }) => {
             respond = callbacks.get(Number(args.handler));
             return 1;
           case 'bootstrap': return seed;
-          case 'save_settings': return;
+          case 'save_settings':
+            if (scenario === 'limits') {
+              const settings = args.settings as { max_steps: number; token_limit: number };
+              if (settings.max_steps !== 12 || settings.token_limit !== 3000) throw Error('Wrong limits');
+            }
+            if (scenario === 'projects') {
+              const settings = args.settings as typeof seed.settings & { instructions?: string };
+              if (settings.workspace !== 'C:/Other' || settings.recent_workspaces[0] !== 'C:/Other') throw Error('Wrong recent project');
+              if (settings.instructions && settings.instructions !== 'Пиши итог по-русски') throw Error('Wrong agent instructions');
+            }
+            return;
+          case 'studio_keys': return studioKeys;
+          case 'studio_key_add':
+            if (args.name !== 'Резервный профиль' || args.key !== 'fixture-key') throw Error('Wrong new profile');
+            studioKeys = [...studioKeys, { id: 'new-key', name: String(args.name), is_primary: false, checked_at: 1700000000, requests: 1, failed_requests: 0, tokens: 0, usage_reports: 0, cooldown_until: null }];
+            return studioKeys;
+          case 'plugin:window|is_maximized': return maximized;
+          case 'plugin:window|toggle_maximize': maximized = !maximized; return;
           case 'git_view': return '## main';
           case 'computer_windows':
             return [{ handle: '9', pid: 7, title: 'Тестовое окно' }];
@@ -37,6 +65,27 @@ test.beforeEach(async ({ page }) => {
             return;
           case 'computer_clear': return;
           case 'start_task':
+            if (scenario === 'keys' && args.studioKeyId !== 'new-key') throw Error('Wrong selected key ID');
+            if (scenario === 'handoff' && (!args.allowComputer || !args.allowBrowser || !args.allowMcp)) throw Error('Missing explicit tool permissions');
+            const emit = (kind: string, text: string) => respond?.({ payload: { id: 'test-1', kind, text } });
+            if (scenario === 'limits' && !args.resumeId) {
+              window.setTimeout(() => {
+                emit('started', 'Новая задача');
+                emit('progress', '{"steps_used":2,"max_steps":2,"tokens_used":2000,"token_limit":3000,"estimated_tokens":800}');
+                emit('warning', 'Остался один шаг');
+                emit('plan_snapshot', '[{"title":"Проверить сборку","status":"done"}]');
+                emit('tool', 'Проверка результата');
+                emit('result', 'Вывод в начале\n\n' + 'a'.repeat(350) + '\nКод завершения 0');
+                emit('paused', 'Достигнут лимит шагов');
+              }, 45);
+              return 'test-1';
+            }
+            if (scenario === 'limits' && args.resumeId) {
+              if (args.resumeId !== 'test-1' || args.extraSteps !== 5 || args.extraTokens !== 5000 || args.continuationNote !== 'Продолжай проверку' || args.allowComputer) throw Error('Wrong continuation');
+              // An event with the existing task ID can arrive before IPC resolves.
+              emit('started', 'Контекст восстановлен');
+              emit('progress', '{"steps_used":3,"max_steps":7,"tokens_used":2100,"token_limit":8000}');
+            }
             window.setTimeout(() => {
               respond?.({ payload: { id: 'test-1', kind: 'tool', text: 'Чтение файла' } });
               respond?.({ payload: { id: 'test-1', kind: 'delta', text: 'Тестовый ' } });
@@ -48,6 +97,107 @@ test.beforeEach(async ({ page }) => {
       },
     } });
   });
+});
+
+test('budget pause exposes progress, tool output and resumes the same run', async ({ page }) => {
+  await page.goto('/?scenario=limits');
+  await page.getByRole('button', { name: 'Настройки', exact: true }).click();
+  await page.getByRole('button', { name: 'Лимиты задач' }).click();
+  await page.getByRole('spinbutton', { name: 'Максимум шагов' }).fill('12');
+  await page.getByRole('spinbutton', { name: 'Бюджет токенов' }).fill('3000');
+  await page.getByRole('button', { name: 'Сохранить лимиты' }).click();
+  await expect(page.getByText('Лимиты сохранены')).toBeVisible();
+  await page.keyboard.press('Escape');
+
+  await page.getByRole('textbox', { name: 'Задание' }).fill('Выполни первый этап');
+  await page.getByRole('button', { name: 'Запустить задачу' }).click();
+  await expect(page.locator('#steps-count')).toHaveText('2 / 2');
+  await expect(page.locator('#tokens-label')).toContainText('Токены (с оценкой)');
+  await expect(page.locator('#run-warning')).toHaveText('Достигнут лимит шагов');
+  await expect(page.locator('.plan-step')).toHaveText('Проверить сборкуГотово');
+  await page.getByRole('button', { name: 'Открыть полностью · Проверка результата' }).first().click();
+  await expect(page.getByRole('dialog', { name: 'Результат' })).toContainText('Код завершения 0');
+  await page.keyboard.press('Escape');
+
+  await page.getByRole('button', { name: 'Продолжить', exact: true }).click();
+  await page.getByRole('spinbutton', { name: 'Добавить шаги' }).fill('5');
+  await page.getByRole('spinbutton', { name: 'Добавить токены' }).fill('5000');
+  await page.getByRole('textbox', { name: 'Уточнение агенту' }).fill('Продолжай проверку');
+  await page.getByRole('button', { name: 'Продолжить выполнение' }).click();
+  await expect(page.getByText('Тестовый результат')).toBeVisible();
+  await expect(page.locator('#steps-count')).toHaveText('3 / 7');
+  await expect(page.locator('#run-warning')).toBeHidden();
+  await expect(page.getByRole('button', { name: 'Выполни первый этап', exact: true })).toHaveCount(1);
+});
+
+test('AI Studio profiles are usable for a task without exposing the secret', async ({ page }) => {
+  await page.goto('/?scenario=keys');
+  await page.getByRole('button', { name: 'Настройки', exact: true }).click();
+  await page.getByRole('button', { name: 'Ключи AI Studio' }).click();
+  await expect(page.getByRole('heading', { name: 'Основной профиль', exact: true })).toBeVisible();
+  await page.getByLabel('Название профиля').fill('Резервный профиль');
+  await page.getByLabel('Ключ AI Studio', { exact: true }).fill('fixture-key');
+  await page.getByRole('button', { name: 'Проверить и добавить' }).click();
+  await expect(page.getByText('Профиль добавлен')).toBeVisible();
+  await expect(page.getByLabel('Ключ AI Studio', { exact: true })).toHaveValue('');
+  await page.keyboard.press('Escape');
+  await page.getByRole('combobox', { name: 'Профиль ключа AI Studio' }).selectOption('new-key');
+  await page.getByRole('textbox', { name: 'Задание' }).fill('Проверь новый профиль');
+  await page.getByRole('button', { name: 'Запустить задачу' }).click();
+  await expect(page.getByText('Тестовый результат')).toBeVisible();
+});
+
+test('window controls and themed picker retain keyboard interaction', async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await page.goto('/');
+  await page.getByRole('button', { name: 'Развернуть', exact: true }).click();
+  await page.getByRole('button', { name: 'Восстановить размер' }).click();
+  await expect(page.getByRole('button', { name: 'Развернуть', exact: true })).toBeVisible();
+  const picker = page.getByRole('combobox', { name: 'Режим работы' });
+  await expect(picker).toHaveCSS('appearance', 'base-select');
+  await picker.focus();
+  await page.keyboard.press('Space');
+  await expect(picker).toHaveJSProperty('value', 'agent');
+  await page.keyboard.press('ArrowDown');
+  await page.keyboard.press('Enter');
+  await expect(picker).toHaveValue('chat');
+});
+
+test('selected test window is handed to one agent run explicitly', async ({ page }) => {
+  await page.goto('/?scenario=handoff');
+  const picker = page.getByRole('combobox', { name: 'Режим работы' });
+  await picker.selectOption('computer');
+  await page.getByRole('button', { name: 'Получить список окон' }).click();
+  await page.getByRole('button', { name: 'Тестовое окно' }).click();
+  await page.getByRole('button', { name: 'Передать выбранное окно агенту' }).click();
+  await expect(picker).toHaveValue('agent');
+  await expect(page.getByRole('checkbox', { name: 'Тестовое окно' })).toBeChecked();
+  await page.getByRole('checkbox', { name: 'Локальный сайт' }).check();
+  await page.getByRole('checkbox', { name: 'MCP' }).check();
+  await page.getByRole('textbox', { name: 'Задание' }).fill('Прочитай тестовое окно');
+  await page.getByRole('button', { name: 'Запустить задачу' }).click();
+  await expect(page.getByText('Тестовый результат')).toBeVisible();
+  await expect(page.getByRole('checkbox', { name: 'Тестовое окно' })).toBeHidden();
+  await expect(page.getByRole('checkbox', { name: 'Локальный сайт' })).not.toBeChecked();
+  await expect(page.getByRole('checkbox', { name: 'MCP' })).not.toBeChecked();
+});
+
+test('recent folder selection and agent instructions use persisted settings', async ({ page }) => {
+  await page.goto('/?scenario=projects');
+  await page.locator('#workspace-button').click();
+  const projects = page.getByRole('dialog', { name: 'Рабочие папки' });
+  await projects.getByRole('button', { name: /Other/ }).click();
+  await expect(page.locator('#workspace-name')).toHaveText('Other');
+  await page.getByRole('button', { name: 'Настройки', exact: true }).click();
+  await page.getByRole('button', { name: 'Лимиты задач' }).click();
+  const instructions = page.getByRole('textbox', { name: 'Инструкции агента' });
+  await instructions.fill('Пиши итог по-русски');
+  await page.getByRole('button', { name: 'Сохранить инструкции' }).click();
+  await expect(page.getByText('Инструкции сохранены')).toBeVisible();
+  await page.keyboard.press('Escape');
+  await page.getByRole('button', { name: 'Настройки', exact: true }).click();
+  await page.getByRole('button', { name: 'Лимиты задач' }).click();
+  await expect(instructions).toHaveValue('Пиши итог по-русски');
 });
 
 test('task shows tool output and final streaming answer from IPC', async ({ page }) => {
@@ -83,7 +233,7 @@ test('Windows inspector requests explicit selection before applying an action', 
   await expect(page.getByRole('dialog')).toHaveCount(0);
 });
 
-test('wallpaper is restored from local storage after reload', async ({ page }) => {
+test('wallpaper, panel transparency, blur and text color persist after reload', async ({ page }) => {
   await page.goto('/');
   await page.getByRole('button', { name: 'Настройки' }).click();
   await page.getByRole('button', { name: 'Оформление' }).click();
@@ -98,9 +248,17 @@ test('wallpaper is restored from local storage after reload', async ({ page }) =
   const png = Buffer.from(image, 'base64');
   await page.locator('#wallpaper-input').setInputFiles({ name: 'wallpaper.png', mimeType: 'image/png', buffer: png });
   await expect(page.getByText('Фон сохранён на устройстве')).toBeVisible();
+  await page.getByRole('slider', { name: 'Размытие', exact: true }).fill('12');
+  await page.getByRole('slider', { name: 'Прозрачность панелей' }).fill('76');
+  const textColor = page.getByRole('textbox', { name: 'Текст, HEX или RGB', exact: true });
+  await textColor.fill('#eeeeee');
+  await textColor.press('Tab');
   await expect(page.locator('#wallpaper')).toHaveCSS('background-image', /blob:/);
   await page.reload();
   await expect(page.locator('#wallpaper')).toHaveCSS('background-image', /blob:/);
+  await expect(page.locator('#wallpaper')).toHaveCSS('filter', /blur\(12px\)/);
+  await expect(page.locator('html')).toHaveCSS('--surface-opacity', '76%');
+  await expect(page.locator('html')).toHaveCSS('--text', '#eeeeee');
 });
 
 test('desktop layout keeps primary controls visible when panels resize', async ({ page }) => {

@@ -12,7 +12,10 @@ const notice = byId('computer-message');
 const title = byId('computer-selection');
 const scan = byId<HTMLButtonElement>('computer-scan');
 const refresh = byId<HTMLButtonElement>('computer-refresh');
+const handoff = byId<HTMLButtonElement>('computer-handoff');
 let selected: WindowInfo | undefined;
+let handedOff: WindowInfo | undefined;
+let delegate: ((title: string) => void) | undefined;
 let busy = false;
 
 function message(text: string, error = false) {
@@ -32,6 +35,7 @@ async function perform(operation: () => Promise<void>) {
   busy = true;
   refresh.disabled = true;
   scan.disabled = true;
+  handoff.disabled = true;
   try {
     await operation();
   } catch (error) {
@@ -40,6 +44,7 @@ async function perform(operation: () => Promise<void>) {
     busy = false;
     refresh.disabled = false;
     scan.disabled = !selected;
+    handoff.disabled = !selected;
   }
 }
 
@@ -119,20 +124,47 @@ function reloadWindows() {
 
 export function openComputer() {
   if (dialog.open) return;
+  scan.disabled = !selected;
+  handoff.disabled = !selected;
   dialog.showModal();
 }
 
-export function initComputer() {
+export function computerTarget() {
+  return handedOff?.title || (handedOff ? 'Окно без названия' : '');
+}
+
+export async function clearComputerTarget() {
+  handedOff = undefined;
+  selected = undefined;
+  title.textContent = 'Окно не выбрано';
+  list.replaceChildren();
+  tree.replaceChildren();
+  scan.disabled = true;
+  handoff.disabled = true;
+  message('');
+  await invoke('computer_clear').catch(() => undefined);
+}
+
+export function initComputer(onDelegate: (title: string) => void) {
+  delegate = onDelegate;
   byId('computer-close').addEventListener('click', () => dialog.close());
   refresh.addEventListener('click', reloadWindows);
   scan.addEventListener('click', inspect);
+  handoff.addEventListener('click', () => {
+    if (!selected) return;
+    handedOff = selected;
+    dialog.close('handoff');
+    delegate?.(computerTarget());
+  });
   dialog.addEventListener('close', () => {
-    void invoke('computer_clear').catch(() => undefined);
-    selected = undefined;
-    title.textContent = 'Окно не выбрано';
-    list.replaceChildren();
-    tree.replaceChildren();
-    scan.disabled = true;
-    message('');
+    if (dialog.returnValue === 'handoff') {
+      dialog.returnValue = '';
+      return;
+    }
+    if (handedOff && (selected?.handle !== handedOff.handle || selected.pid !== handedOff.pid)) {
+      handedOff = undefined;
+      delegate?.('');
+    }
+    if (!handedOff) void clearComputerTarget();
   });
 }

@@ -39,6 +39,11 @@ const paths: Record<string, string> = {
   history: 'M3 12a9 9 0 1 1 2.4 6M3 6v6h6m3-5v5l3 2',
   refresh: 'M20 5v5h-5M4 19v-5h5m10-4a7 7 0 0 0-12-3m-2 7a7 7 0 0 0 12 3',
   check: 'm5 12 4 4 10-10',
+  minimize: 'M6 12h12',
+  maximize: 'M6 6h12v12H6z',
+  restore: 'M9 6h9v9m-3 3H6V9h9z',
+  key: 'M14 10a4 4 0 1 1-8 0 4 4 0 0 1 8 0Zm-1 3 6 6m-2-2 2-2',
+  copy: 'M8 8h11v12H8z M5 16V4h11',
 };
 
 export function icon(name: string): SVGSVGElement {

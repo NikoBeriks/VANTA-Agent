@@ -11,12 +11,18 @@
   <div id="wallpaper" aria-hidden="true"></div>
   <div class="shell" id="app">
     <header class="topbar">
-      <div class="identity"><img src="/mark.svg" alt="" width="31" height="31"><span>Giga Harness</span></div>
+      <div class="identity" data-tauri-drag-region><img src="/mark.svg" alt="" width="28" height="28"><span>Giga Harness</span></div>
       <button type="button" class="icon-button" id="toggle-nav" data-action="toggle-nav" aria-expanded="true" data-icon="left" title="Боковая панель" aria-label="Боковая панель"></button>
-      <button type="button" id="workspace-button" class="workspace-button" data-action="workspace"><span data-icon="folder"></span><span id="workspace-name">Рабочая папка</span><span data-icon="chevron"></span></button>
+      <button type="button" id="workspace-button" class="workspace-button" data-action="projects" aria-haspopup="dialog"><span data-icon="folder"></span><span id="workspace-name">Рабочая папка</span><span data-icon="chevron"></span></button>
+      <div class="window-drag" data-tauri-drag-region aria-hidden="true"></div>
       <div class="top-actions">
         <button type="button" id="connect-indicator" class="connection-button" data-action="provider"><span class="status-dot"></span><span>Нет подключения</span></button>
         <button type="button" id="toggle-inspector" class="icon-button" data-action="toggle-inspector" data-icon="right" title="Инспектор" aria-label="Инспектор" aria-expanded="true"></button>
+      </div>
+      <div id="window-controls" class="window-controls" role="group" aria-label="Управление окном" hidden>
+        <button id="window-minimize" type="button" data-icon="minimize" aria-label="Свернуть" title="Свернуть"></button>
+        <button id="window-maximize" type="button" data-icon="maximize" aria-label="Развернуть" title="Развернуть"></button>
+        <button id="window-close" type="button" data-icon="close" aria-label="Закрыть окно" title="Закрыть окно"></button>
       </div>
     </header>
 
@@ -24,7 +30,7 @@
       <button type="button" class="new-task" data-action="new"><span data-icon="plus"></span><span>Новая задача</span><kbd>Ctrl N</kbd></button>
       <div class="nav-group">
         <p>Проект</p>
-        <button type="button" data-action="workspace"><span data-icon="folder"></span>Рабочая папка</button>
+        <button type="button" data-action="projects" aria-haspopup="dialog"><span data-icon="folder"></span>Рабочая папка</button>
         <button type="button" data-action="git"><span data-icon="branch"></span>Изменения Git</button>
       </div>
       <div class="nav-group history-group">
@@ -46,6 +52,13 @@
           <button type="button" id="undo-run" class="button subtle" hidden data-action="undo"><span data-icon="undo"></span>Отменить правки</button>
         </div>
       </header>
+      <div id="run-progress" class="run-progress" hidden>
+        <div class="run-progress-meters">
+          <label><span>Шаги <output id="steps-count"></output></span><progress id="steps-meter" max="1" value="0"></progress></label>
+          <label><span id="tokens-label">Токены <output id="tokens-count"></output></span><progress id="tokens-meter" max="1" value="0"></progress></label>
+        </div>
+        <p id="run-warning" class="run-warning" role="status" hidden></p>
+      </div>
 
       <div id="feed" class="feed">
         <section id="empty" class="empty">
@@ -76,9 +89,15 @@
                 <option value="agent">Агент</option><option value="chat">Чат</option><option value="plan">План</option><option value="review">Проверка</option><option value="computer">Компьютер</option>
               </select><span data-icon="chevron"></span></label>
               <label class="select-pill model-pill"><select id="model" aria-label="Модель"><option value="">Модель</option></select><span data-icon="chevron"></span></label>
+              <label class="select-pill model-pill" id="run-key-wrap" hidden><select id="run-key" aria-label="Профиль ключа AI Studio"><option value="">Автовыбор профиля</option></select><span data-icon="chevron"></span></label>
+            </div>
+            <div class="composer-permissions" id="composer-permissions" role="group" aria-label="Доступы для задачи">
               <label id="allow-checks-wrap" class="checks-toggle" title="Разрешает запуск проектных проверок в выбранной папке"><input id="allow-checks" type="checkbox">Запуск проверок</label>
               <label id="allow-commands-wrap" class="checks-toggle" title="Разрешает выполнение команд терминала (с подтверждением)"><input id="allow-commands" type="checkbox">Терминал</label>
               <label id="allow-git-wrap" class="checks-toggle" title="Разрешает создание веток, коммитов и откат файлов Git (с подтверждением)"><input id="allow-git-write" type="checkbox">Git-запись</label>
+              <label id="allow-browser-wrap" class="checks-toggle" title="Разрешает работу с настроенным локальным тестовым сайтом"><input id="allow-browser" type="checkbox">Локальный сайт</label>
+              <label id="allow-mcp-wrap" class="checks-toggle" title="Разрешает вызовы инструментов из настроенного списка MCP"><input id="allow-mcp" type="checkbox">MCP</label>
+              <label id="allow-computer-wrap" class="checks-toggle" hidden><input id="allow-computer" type="checkbox"><span id="allow-computer-label">Выбранное окно</span></label>
             </div>
             <button type="submit" class="run-button" id="start" data-icon="up" title="Запустить задачу (Ctrl+Enter)" aria-label="Запустить задачу"></button>
             <button type="button" class="run-button stop-button" hidden id="stop" data-action="stop" data-icon="stop" title="Остановить задачу" aria-label="Остановить задачу"></button>
@@ -124,6 +143,8 @@
     <div class="dialog-layout">
       <nav class="settings-nav" aria-label="Разделы настроек">
         <button type="button" data-settings="provider" aria-pressed="true"><span data-icon="link"></span>Подключение</button>
+        <button type="button" data-settings="keys" aria-pressed="false"><span data-icon="key"></span>Ключи AI Studio</button>
+        <button type="button" data-settings="limits" aria-pressed="false"><span data-icon="bolt"></span>Лимиты задач</button>
         <button type="button" data-settings="theme" aria-pressed="false"><span data-icon="palette"></span>Оформление</button>
       </nav>
       <div class="settings-content">
@@ -135,11 +156,13 @@
               <legend>Источник ключа</legend>
               <label><input type="radio" name="source" value="studio"><span><strong>AI Studio</strong><small>Ключ из GigaChat AI Studio</small></span></label>
               <label><input type="radio" name="source" value="developers"><span><strong>Developers</strong><small>Ключ авторизации GigaChat API</small></span></label>
+              <label><input type="radio" name="source" value="custom"><span><strong>Совместимый API</strong><small>Свой HTTPS-адрес</small></span></label>
             </fieldset>
             <label id="key-wrap" class="field">API-ключ<input id="api-key" name="api-key" type="password" placeholder="Вставьте ключ" autocomplete="off" spellcheck="false"></label>
             <label id="scope-wrap" class="field" hidden>Тип доступа
               <select id="scope"><option value="GIGACHAT_API_PERS">Для физлиц</option><option value="GIGACHAT_API_B2B">Для организаций</option><option value="GIGACHAT_API_CORP">Корпоративный</option></select>
             </label>
+            <label id="custom-base-wrap" class="field" hidden>Базовый HTTPS-адрес<input id="custom-base-url" type="url" autocomplete="off" placeholder="https://example.com/v1" disabled></label>
             <p class="notice" role="status" id="provider-message" hidden></p>
             <div class="form-actions"><button type="submit" class="button primary" id="connect">Подключить</button><button type="button" class="button subtle" data-action="demo">Подключить тестовый провайдер</button></div>
           </form>
@@ -161,6 +184,36 @@
               <span id="generation-message" role="status"></span>
             </form>
           </details>
+        </section>
+        <section id="keys-settings" hidden>
+          <h3>Ключи AI Studio</h3>
+          <p class="secondary">Основной профиль используется по умолчанию. Другой профиль можно выбрать перед запуском задачи.</p>
+          <div id="studio-key-list" class="studio-key-list" aria-label="Сохранённые профили"></div>
+          <form id="studio-key-form" class="settings-form">
+            <h4>Добавить профиль</h4>
+            <label class="field">Название профиля<input id="studio-key-name" required maxlength="128" autocomplete="off"></label>
+            <label class="field">Ключ AI Studio<input id="studio-key-secret" type="password" required autocomplete="off" spellcheck="false"></label>
+            <div class="form-actions"><button type="submit" class="button primary">Проверить и добавить</button></div>
+          </form>
+          <p id="studio-key-message" class="notice" role="status" hidden></p>
+        </section>
+        <section id="limits-settings" hidden>
+          <h3>Лимиты новых задач</h3>
+          <p class="secondary">Агент сохраняет ход выполнения при достижении лимита. Задачу можно продолжить из истории.</p>
+          <form id="limits-form" class="settings-form">
+            <div class="field-grid">
+              <label class="field">Максимум шагов<input id="limit-steps" type="number" min="1" max="200" required></label>
+              <label class="field">Бюджет токенов<input id="limit-tokens" type="number" min="1000" max="500000" required></label>
+            </div>
+            <div class="form-actions"><button type="submit" class="button primary">Сохранить лимиты</button></div>
+            <p id="limits-message" class="notice" role="status" hidden></p>
+          </form>
+          <form id="instructions-form" class="settings-form instructions-form">
+            <label class="field">Инструкции агента<textarea id="agent-instructions" rows="5" maxlength="4000" placeholder="Например, язык ответов и требования к проверкам"></textarea></label>
+            <p class="secondary">Приложение добавляет эти инструкции к задачам агента.</p>
+            <div class="form-actions"><button type="submit" class="button">Сохранить инструкции</button></div>
+            <p id="instructions-message" class="notice" role="status" hidden></p>
+          </form>
         </section>
         <section id="theme-settings" hidden>
           <h3>Оформление</h3>
@@ -194,6 +247,40 @@
       </div>
     </div>
   </dialog>
+  <dialog id="projects-dialog" class="task-dialog" aria-labelledby="projects-heading">
+    <header class="dialog-header"><h2 id="projects-heading">Рабочие папки</h2><button type="button" class="icon-button" data-action="close-projects" data-icon="close" aria-label="Закрыть"></button></header>
+    <div class="task-dialog-body">
+      <div id="recent-projects" class="recent-projects" aria-label="Недавние рабочие папки"></div>
+      <p class="notice" id="projects-message" role="status" hidden></p>
+      <div class="form-actions"><button type="button" class="button primary" data-action="workspace"><span data-icon="folder"></span>Выбрать другую папку</button></div>
+    </div>
+  </dialog>
+  <dialog id="resume-dialog" class="task-dialog" aria-labelledby="resume-heading">
+    <header class="dialog-header"><h2 id="resume-heading">Продолжить задачу</h2><button type="button" class="icon-button" data-action="close-resume" data-icon="close" aria-label="Закрыть"></button></header>
+    <form id="resume-form" class="task-dialog-body">
+      <p class="secondary">Агент использует сохранённый контекст и состояние проекта.</p>
+      <div class="field-grid">
+        <label class="field">Добавить шаги<input id="resume-steps" type="number" min="1" max="200" placeholder="По необходимости"></label>
+        <label class="field">Добавить токены<input id="resume-tokens" type="number" min="1000" max="500000" placeholder="По необходимости"></label>
+      </div>
+      <label class="field">Уточнение агенту<textarea id="resume-note" rows="3" maxlength="4000" placeholder="Что учесть при продолжении"></textarea></label>
+      <div id="resume-permissions" class="resume-permissions" role="group" aria-label="Доступы при продолжении" hidden>
+        <label class="checks-toggle"><input id="resume-checks" type="checkbox">Запуск проверок</label>
+        <label class="checks-toggle"><input id="resume-commands" type="checkbox">Терминал</label>
+        <label class="checks-toggle"><input id="resume-git" type="checkbox">Git-запись</label>
+      </div>
+      <p id="resume-message" class="notice error" role="alert" hidden></p>
+      <div class="form-actions"><button type="submit" class="button primary"><span data-icon="play"></span>Продолжить выполнение</button><button type="button" class="button subtle" data-action="close-resume">Отмена</button></div>
+    </form>
+  </dialog>
+  <dialog id="tool-dialog" class="task-dialog tool-dialog" aria-labelledby="tool-heading">
+    <header class="dialog-header"><h2 id="tool-heading">Результат инструмента</h2><button type="button" class="icon-button" data-action="close-tool" data-icon="close" aria-label="Закрыть"></button></header>
+    <div class="task-dialog-body">
+      <p id="tool-summary" class="secondary"></p>
+      <pre id="tool-output" tabindex="0"></pre>
+      <div class="form-actions"><button type="button" class="button" data-action="copy-tool" data-icon="copy">Копировать вывод</button></div>
+    </div>
+  </dialog>
   <dialog id="onboarding" aria-labelledby="onboarding-heading">
     <div class="onboarding-content">
       <img src="/mark.svg" width="56" height="56" alt="">
@@ -217,6 +304,7 @@
         <h3 id="computer-selection">Окно не выбрано</h3>
         <p class="secondary">Нажатия и ввод применяются к выбранному локальному окну.</p>
         <button id="computer-scan" type="button" class="button" disabled><span data-icon="refresh"></span>Обновить элементы</button>
+        <button id="computer-handoff" type="button" class="button" disabled><span data-icon="play"></span>Передать выбранное окно агенту</button>
         <p class="notice" role="status" id="computer-message"></p>
         <div id="computer-tree"></div>
       </section>

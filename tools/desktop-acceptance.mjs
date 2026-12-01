@@ -1,10 +1,11 @@
 import { chromium } from '@playwright/test';
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import assert from 'node:assert/strict';
+import { promisify } from 'node:util';
 
 const exe = resolve(process.argv[2] ?? 'src-tauri/target/release/giga-harness.exe');
 const screenshots = resolve(process.argv[3] ?? 'docs/screenshots');
@@ -22,6 +23,7 @@ await writeFile(join(workspace, 'test_answer.py'), [
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const active = [];
 const errors = [];
+const runFile = promisify(execFile);
 
 async function unusedPort() {
   const listener = createServer();
@@ -74,12 +76,58 @@ async function close(instance) {
 }
 const button = (page, name) => page.getByRole('button', { name, exact: true });
 
+async function nativeWindow() {
+  const { hwnd, pid } = JSON.parse(await readFile(join(profile, 'desktop.owner.json'), 'utf8'));
+  assert(Number.isSafeInteger(hwnd) && hwnd > 0, 'Ожидался HWND тестового окна');
+  assert(active.some((instance) => instance.pid === pid), 'Владелец HWND должен быть тестовым процессом');
+  const script = [
+    'Add-Type -Name GigaAcceptance -Namespace Giga -MemberDefinition @\'',
+    '[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool IsIconic(System.IntPtr hwnd);',
+    '[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool IsZoomed(System.IntPtr hwnd);',
+    '\'@',
+    '$hwnd = [IntPtr]' + hwnd,
+    '[PSCustomObject]@{ minimized = [Giga.GigaAcceptance]::IsIconic($hwnd); maximized = [Giga.GigaAcceptance]::IsZoomed($hwnd) } | ConvertTo-Json -Compress',
+  ].join('\n');
+  const { stdout } = await runFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { windowsHide: true });
+  return JSON.parse(stdout);
+}
+
+async function verifyWindowControls(page) {
+  await button(page, 'Развернуть').click();
+  await button(page, 'Восстановить размер').waitFor();
+  assert.equal((await nativeWindow()).maximized, true, 'Развёртывание должно изменить HWND');
+  await button(page, 'Восстановить размер').click();
+  await button(page, 'Развернуть').waitFor();
+  assert.equal((await nativeWindow()).maximized, false, 'Восстановление должно изменить HWND');
+  await button(page, 'Свернуть').click();
+  assert.equal((await nativeWindow()).minimized, true, 'Сворачивание должно изменить HWND');
+  const duplicate = spawn(exe, [], {
+    env: { ...process.env, GIGA_HARNESS_PROFILE: profile, GIGA_HARNESS_NO_DIALOG: '1' },
+    stdio: 'ignore',
+  });
+  active.push(duplicate);
+  const exit = new Promise((resolve, reject) => {
+    duplicate.once('exit', resolve);
+    duplicate.once('error', reject);
+  });
+  assert.equal(await Promise.race([exit, pause(10_000)]), 0, 'Повторный запуск должен восстановить свёрнутое окно');
+  assert.equal((await nativeWindow()).minimized, false);
+}
+
+async function closeByWindowButton(instance) {
+  const exit = new Promise((resolve) => instance.process.once('exit', resolve));
+  await instance.page.locator('#window-close').evaluate((control) => control.click()).catch(() => undefined);
+  assert.equal(await Promise.race([exit, pause(10_000)]), 0, 'Кнопка закрытия должна завершить процесс');
+  await instance.browser.close().catch(() => undefined);
+}
+
 try {
   const first = await start();
   const { page } = first;
   await page.getByRole('dialog', { name: 'Настройка Giga Harness' }).waitFor();
   await page.screenshot({path:join(screenshots, 'windows-onboarding.png')});
   await button(page, 'Перейти в приложение').click();
+  await verifyWindowControls(page);
   await button(page, 'Настройки').click();
   await page.locator('[data-action="demo"]').click();
   await page.locator('#provider-message').getByText('Подключено.', {exact:false}).waitFor();
@@ -106,9 +154,9 @@ try {
   await second.page.waitForFunction(() => document.querySelector('#model').value === 'giga-harness-mock');
   assert.equal(await second.page.locator('html').evaluate((node) => getComputedStyle(node).getPropertyValue('--accent').trim()), '#c4a8f4');
   await second.page.getByText('GIGA_FIXTURE_TEST исправь тест', {exact:false}).first().waitFor();
-  await close(second);
+  await closeByWindowButton(second);
   assert.deepEqual(errors, []);
-  console.log(JSON.stringify({ status:'passed', startup_ms:first.startupMs, restart_ms:second.startupMs, screenshots }));
+  console.log(JSON.stringify({ status:'passed', startup_ms:first.startupMs, restart_ms:second.startupMs, window_controls:'passed', screenshots }));
 } finally {
   for (const process of active) if (process.exitCode === null) process.kill();
   await rm(temporary, { recursive:true, force:true, maxRetries:8, retryDelay:400 });

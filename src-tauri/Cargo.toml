@@ -1,6 +1,6 @@
 [package]
 name = "giga-harness"
-version = "0.1.0"
+version = "0.2.0"
 description = "Автономная среда разработки для Windows"
 edition = "2021"
 default-run = "giga-harness"
