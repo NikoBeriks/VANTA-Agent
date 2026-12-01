@@ -27,7 +27,8 @@ function Get-AppTree([int]$Root) {
 function Snapshot([int]$Root) {
   $processes = @(Get-AppTree $Root)
   $ids = @($processes.Id)
-  $privateWorking = @(Get-CimInstance Win32_PerfFormattedData_PerfProc_Process | Where-Object { $_.IDProcess -in $ids })
+  $filter = ($ids | ForEach-Object { "IDProcess = $_" }) -join ' OR '
+  $privateWorking = if ($filter) { @(Get-CimInstance -ClassName Win32_PerfFormattedData_PerfProc_Process -Filter $filter -OperationTimeoutSec 5 -ErrorAction SilentlyContinue) } else { @() }
   $running = $processes | Measure-Object CPU -Sum
   [ordered]@{
     timestamp = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
