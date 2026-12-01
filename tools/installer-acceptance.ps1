@@ -1,6 +1,7 @@
 ﻿param(
   [Parameter(Mandatory=$true)][string]$Installer,
-  [switch]$Desktop
+  [switch]$Desktop,
+  [string]$Screenshots = (Join-Path (Split-Path $PSScriptRoot) 'docs/screenshots')
 )
 $ErrorActionPreference = 'Stop'
 $setup = (Resolve-Path -LiteralPath $Installer).Path
@@ -18,8 +19,7 @@ try {
   & node (Join-Path $PSScriptRoot 'worker-acceptance.mjs') $worker
   if ($LASTEXITCODE -ne 0) { throw 'Установленный Worker не прошёл приёмку' }
   if ($Desktop) {
-    $repo = Split-Path $PSScriptRoot
-    & node (Join-Path $PSScriptRoot 'desktop-acceptance.mjs') $app (Join-Path $repo 'docs/screenshots')
+    & node (Join-Path $PSScriptRoot 'desktop-acceptance.mjs') $app $Screenshots
     if ($LASTEXITCODE -ne 0) { throw 'Установленное настольное приложение не прошло приёмку' }
   }
   $verification = [ordered]@{

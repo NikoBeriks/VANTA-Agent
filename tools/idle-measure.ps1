@@ -27,9 +27,10 @@ function Get-AppTree([int]$Root) {
 function Snapshot([int]$Root) {
   $processes = @(Get-AppTree $Root)
   $ids = @($processes.Id)
-  $filter = ($ids | ForEach-Object { "IDProcess = $_" }) -join ' OR '
-  $privateWorking = if ($filter) { @(Get-CimInstance -ClassName Win32_PerfFormattedData_PerfProc_Process -Filter $filter -OperationTimeoutSec 5 -ErrorAction SilentlyContinue) } else { @() }
+  $privateWorking = @(Get-CimInstance -ClassName Win32_PerfFormattedData_PerfProc_Process -OperationTimeoutSec 5 -ErrorAction SilentlyContinue |
+    Where-Object { $ids -contains $_.IDProcess })
   $running = $processes | Measure-Object CPU -Sum
+  $rootProcess = $processes | Where-Object Id -eq $Root | Select-Object -First 1
   [ordered]@{
     timestamp = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
     names = @($processes | Group-Object ProcessName | ForEach-Object { "$($_.Name) x$($_.Count)" })
@@ -37,7 +38,10 @@ function Snapshot([int]$Root) {
     cpu_seconds = [double]$running.Sum
     working_set_mib = [math]::Round((($processes | Measure-Object WorkingSet64 -Sum).Sum / 1MB),2)
     private_bytes_mib = [math]::Round((($processes | Measure-Object PrivateMemorySize64 -Sum).Sum / 1MB),2)
-    private_working_set_mib = [math]::Round((($privateWorking | Measure-Object WorkingSetPrivate -Sum).Sum / 1MB),2)
+    root_private_bytes_mib = [math]::Round(($rootProcess.PrivateMemorySize64 / 1MB),2)
+    private_working_set_mib = if ($privateWorking.Count -eq $ids.Count) {
+      [math]::Round((($privateWorking | Measure-Object WorkingSetPrivate -Sum).Sum / 1MB),2)
+    } else { $null }
   }
 }
 try {
@@ -49,7 +53,7 @@ try {
   $duration = ($last.timestamp - $first.timestamp)/1000.0
   [ordered]@{
     duration_seconds = [math]::Round($duration,2)
-    average_cpu_percent_of_one_core = [math]::Round([math]::Max(0,100*($last.cpu_seconds-$first.cpu_seconds)/$duration),2)
+    average_cpu_percent_of_one_core = [math]::Round([math]::Max(0.0,100.0*($last.cpu_seconds-$first.cpu_seconds)/$duration),2)
     first = $first
     last = $last
   } | ConvertTo-Json -Depth 5
