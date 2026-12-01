@@ -7,6 +7,202 @@ use std::thread;
 const KEY: &str = "test-key-not-a-secret";
 type FixtureReply = (&'static str, &'static str, &'static str);
 
+#[tokio::test]
+async fn malformed_native_calls_switch_once_to_text_without_executing_them() {
+    use crate::{
+        agent::{self, Execution, Mode},
+        store::{Run, Settings, Store},
+    };
+    use tokio_util::sync::CancellationToken;
+
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    let store = Store::open(temp.path().join("state.db")).unwrap();
+    let response_header = "Content-Type: application/json\r\n";
+    let (base, requests) = http_fixture(vec![
+        (
+            "200 OK",
+            response_header,
+            r#"{"choices":[{"message":{"tool_calls":[{"id":"call-1","type":"function","function":{"name":"giga_list","arguments":"{\"value\":\".\"}"}}]}}]}"#,
+        ),
+        (
+            "200 OK",
+            response_header,
+            r#"{"choices":[{"message":{"tool_calls":[{"id":"call-2","type":"function","function":{"name":"giga_write","arguments":"{\"value\":\"bad.txt\",\"text\":\"should not be written\"}"}}]}}]}"#,
+        ),
+        (
+            "200 OK",
+            response_header,
+            r#"{"choices":[{"message":{"content":"{\"tool\":\"write\",\"path\":\"good.txt\",\"text\":\"written in text mode\"}"}}]}"#,
+        ),
+        (
+            "200 OK",
+            response_header,
+            r#"{"choices":[{"message":{"content":"{\"final\":\"Готово\"}"}}]}"#,
+        ),
+    ]);
+    let provider = fixture_provider(Source::Studio, base);
+    let settings = Settings {
+        source: Source::Studio,
+        model: "GigaChat-4-708B-A41B".into(),
+        workspace: workspace.display().to_string(),
+        options: Options {
+            streaming: false,
+            ..Options::default()
+        },
+        ..Settings::default()
+    };
+    let run = Run::new(
+        "Запиши тестовый файл".into(),
+        Mode::Agent,
+        settings.workspace.clone(),
+    );
+    let finished = agent::execute(
+        &store,
+        run,
+        &settings,
+        provider,
+        Execution::current_process(false).unwrap(),
+        CancellationToken::new(),
+        &mut |_| {},
+    )
+    .await;
+    assert_eq!(finished.status, "done", "{:?}", finished.events);
+    assert_eq!(finished.steps_used, 4);
+    assert!(!workspace.join("bad.txt").exists());
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("good.txt")).unwrap(),
+        "written in text mode"
+    );
+    let read_body = || {
+        let request = received(&requests);
+        serde_json::from_str::<Value>(request.split_once("\r\n\r\n").unwrap().1).unwrap()
+    };
+    let first = read_body();
+    let list_tool = first["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["function"]["name"] == "giga_list")
+        .unwrap();
+    assert_eq!(
+        list_tool["function"]["parameters"]["properties"],
+        json!({"path":{"type":"string"}})
+    );
+    assert_eq!(
+        list_tool["function"]["parameters"]["required"],
+        json!(["path"])
+    );
+    assert!(read_body()["tools"].is_array());
+    let third = read_body();
+    assert!(third.get("tools").is_none());
+    assert!(third["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|message| message.get("tool_calls").is_none()));
+    assert!(read_body().get("tools").is_none());
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn studio_explicit_key_is_used_and_records_reported_tokens() {
+    let profile = tempfile::tempdir().unwrap();
+    let store = crate::store::Store::open(profile.path().join("profile.db")).unwrap();
+    let models = ["GigaChat-4-708B-A41B".to_owned()];
+    store.add_studio_key("Main", KEY, &models).unwrap();
+    let backup = store
+        .add_studio_key("Worker", "test-backup", &models)
+        .unwrap();
+    let (base, requests) = http_fixture(vec![(
+        "200 OK",
+        "Content-Type: application/json\r\n",
+        r#"{"choices":[{"message":{"content":"готово"}}],"usage":{"total_tokens":47}}"#,
+    )]);
+    let mut provider = fixture_provider(Source::Studio, base);
+    provider.studio = Some(
+        store
+            .studio_access(Some(&backup), Some(&models[0]))
+            .unwrap(),
+    );
+    let reply = provider
+        .complete(
+            &models[0],
+            &[json!({"role":"user","content":"test"})],
+            &Options {
+                streaming: false,
+                ..Options::default()
+            },
+            &mut |_| {},
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply.tokens, Some(47));
+    assert!(received(&requests).contains("authorization: Bearer test-backup\r\n"));
+    let profiles = store.studio_keys().unwrap();
+    assert_eq!(profiles[0].requests, 0);
+    assert_eq!(profiles[1].requests, 1);
+    assert_eq!(profiles[1].tokens, 47);
+    assert_eq!(profiles[1].usage_reports, 1);
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn studio_rate_limit_cools_down_all_keys_and_never_uses_backup() {
+    let profile = tempfile::tempdir().unwrap();
+    let store = crate::store::Store::open(profile.path().join("profile.db")).unwrap();
+    let models = ["GigaChat-4-708B-A41B".to_owned()];
+    store.add_studio_key("Main", KEY, &models).unwrap();
+    store
+        .add_studio_key("Reserve", "test-backup", &models)
+        .unwrap();
+    let (base, requests) =
+        http_fixture(vec![("429 Too Many Requests", "Retry-After: 120\r\n", KEY)]);
+    let mut provider = fixture_provider(Source::Studio, base);
+    provider.studio = Some(store.studio_access(None, None).unwrap());
+    assert!(provider.models().await.unwrap_err().contains("429"));
+    assert!(received(&requests).contains("authorization: Bearer test-key-not-a-secret\r\n"));
+    assert!(provider.models().await.is_err());
+    let profiles = store.studio_keys().unwrap();
+    assert_eq!(profiles[0].failed_requests, 1);
+    assert_eq!(profiles[1].requests, 0);
+    assert!(profiles
+        .iter()
+        .all(|profile| profile.cooldown_until.is_some()));
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn studio_uses_one_reserve_after_rejected_primary_and_remembers_cooldown() {
+    let profile = tempfile::tempdir().unwrap();
+    let store = crate::store::Store::open(profile.path().join("profile.db")).unwrap();
+    let models = ["GigaChat-4-708B-A41B".to_owned()];
+    let main = store.add_studio_key("Main", KEY, &models).unwrap();
+    store
+        .add_studio_key("Reserve", "test-backup", &models)
+        .unwrap();
+    let ok = (
+        "200 OK",
+        "Content-Type: application/json\r\n",
+        r#"{"data":[{"id":"GigaChat-4-708B-A41B"}]}"#,
+    );
+    let (base, requests) = http_fixture(vec![("401 Unauthorized", "", KEY), ok, ok]);
+    let mut provider = fixture_provider(Source::Studio, base);
+    provider.studio = Some(store.studio_access(None, None).unwrap());
+    assert_eq!(provider.models().await.unwrap(), models);
+    assert_eq!(provider.models().await.unwrap(), models);
+    assert!(received(&requests).contains("authorization: Bearer test-key-not-a-secret\r\n"));
+    for _ in 0..2 {
+        assert!(received(&requests).contains("authorization: Bearer test-backup\r\n"));
+    }
+    provider.studio = Some(store.studio_access(Some(&main), None).unwrap());
+    assert!(provider.models().await.is_err());
+    let profiles = store.studio_keys().unwrap();
+    assert_eq!(profiles[0].failed_requests, 1);
+    assert_eq!(profiles[1].requests, 2);
+}
+
 fn http_fixture(responses: Vec<FixtureReply>) -> (String, Receiver<String>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();

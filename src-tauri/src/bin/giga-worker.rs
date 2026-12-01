@@ -24,14 +24,26 @@ struct Task {
     task: String,
     #[serde(default)]
     allow_checks: bool,
+    #[serde(default)]
+    studio_key_id: Option<String>,
+    max_steps: Option<u32>,
+    token_limit: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Resume {
+    id: String,
+    extra_steps: Option<u32>,
+    extra_tokens: Option<u64>,
+    continuation_note: Option<String>,
 }
 
 #[derive(Clone)]
 struct Worker {
     store: Store,
     settings: Settings,
-    provider: Provider,
-    key: Option<String>,
+    provider: Option<Provider>,
     allow_checks: bool,
 }
 impl Worker {
@@ -46,44 +58,69 @@ impl Worker {
             settings.workspace = workspace;
         }
         agent::validate_mode(Mode::Worker, &settings.workspace)?;
-        let key = if mock {
+        if mock {
             settings.source = Source::Mock;
             settings.model = "giga-harness-mock".into();
-            None
-        } else {
-            if !connected || matches!(settings.source, Source::Mock) {
-                return Err(
-                    "Подключите GigaChat в настройках или явно запустите Worker с --mock".into(),
-                );
-            }
-            store.key()?
-        };
-        let provider = Provider::new_with_base(
-            settings.source,
-            key.clone().unwrap_or_default(),
-            Some(settings.scope.clone()),
-            settings.custom_base_url.clone(),
-        )?;
+        } else if !connected || matches!(settings.source, Source::Mock) {
+            return Err(
+                "Подключите GigaChat в настройках или явно запустите Worker с --mock".into(),
+            );
+        }
+        let provider = (settings.source != Source::Studio)
+            .then(|| store.configured_provider(&settings, None))
+            .transpose()?;
         Ok(Self {
             store,
             settings,
             provider,
-            key,
             allow_checks,
         })
     }
     fn prepare(&self, task: &Task) -> Result<Run, String> {
         agent::validate_task(&task.task)?;
+        agent::validate_budgets(task.max_steps, task.token_limit, None)?;
+        let keys = self.store.redaction_keys()?;
         let mut run = Run::new(
-            agent::scrub(&task.task, self.key.as_deref(), 32_000),
+            agent::scrub_with_keys(&task.task, &keys, 32_000),
             Mode::Worker,
             self.settings.workspace.clone(),
         );
+        run.max_steps = task.max_steps.unwrap_or_default();
+        run.token_limit = task.token_limit.unwrap_or_default();
+        run.allow_checks = self.allow_checks && task.allow_checks;
+        run.studio_key_id = task.studio_key_id.clone();
+        if run.studio_key_id.is_some() && self.settings.source != Source::Studio {
+            return Err("Профили ключей доступны при подключении AI Studio".into());
+        }
+        if run
+            .studio_key_id
+            .as_deref()
+            .is_some_and(|id| uuid::Uuid::parse_str(id).is_err())
+        {
+            return Err("Укажите идентификатор сохранённого профиля AI Studio".into());
+        }
         run.status = "queued".into();
         self.store.save_run(&run)?;
         Ok(run)
     }
-    async fn execute(&self, mut run: Run, allow_checks: bool, cancel: CancellationToken) {
+    fn prepare_resume(&self, resume: &Resume) -> Result<Run, String> {
+        agent::validate_budgets(
+            resume.extra_steps,
+            resume.extra_tokens,
+            resume.continuation_note.as_deref(),
+        )?;
+        let run = self.store.get_run(&resume.id)?;
+        if run.mode != Mode::Worker || run.workspace != self.settings.workspace || !run.resumable()
+        {
+            return Err("Эту задачу нельзя продолжить в текущей рабочей папке Worker".into());
+        }
+        let mut queued = run.clone();
+        queued.status = "queued".into();
+        self.store.save_run(&queued)?;
+        Ok(run)
+    }
+
+    async fn execute(&self, mut run: Run, resume: Option<Resume>, cancel: CancellationToken) {
         let lease = if cancel.is_cancelled() {
             Err("Задача отменена".into())
         } else {
@@ -103,12 +140,29 @@ impl Worker {
                 return;
             }
         };
-        run.status = "running".into();
-        if self.store.save_run(&run).is_err() {
-            return;
+        let mut execution =
+            match agent::Execution::current_process(self.allow_checks && run.allow_checks) {
+                Ok(execution) => execution,
+                Err(error) => {
+                    run.status = "error".into();
+                    run.answer = error;
+                    let _ = self.store.save_run(&run);
+                    return;
+                }
+            };
+        if let Some(resume) = resume {
+            execution.extra_steps = resume.extra_steps;
+            execution.extra_tokens = resume.extra_tokens;
+            execution.continuation_note = resume.continuation_note;
         }
-        let execution = match agent::Execution::current_process(self.allow_checks && allow_checks) {
-            Ok(execution) => execution,
+        let provider = match (&self.provider, &run.studio_key_id) {
+            (Some(provider), None) => Ok(provider.clone()),
+            _ => self
+                .store
+                .configured_provider(&self.settings, run.studio_key_id.as_deref()),
+        };
+        let provider = match provider {
+            Ok(provider) => provider,
             Err(error) => {
                 run.status = "error".into();
                 run.answer = error;
@@ -120,13 +174,20 @@ impl Worker {
             &self.store,
             run,
             &self.settings,
-            self.provider.clone(),
+            provider,
             execution,
             cancel,
             &mut |_| {},
         )
         .await;
     }
+}
+
+fn status(run: &Run) -> Value {
+    let mut value = run.progress();
+    value["id"] = json!(run.id);
+    value["status"] = json!(run.status);
+    value
 }
 
 fn result(run: &Run) -> Value {
@@ -137,12 +198,19 @@ fn result(run: &Run) -> Value {
             .map(|e| e.text.as_str())
             .collect::<Vec<_>>()
     };
-    json!({
-        "id": run.id, "status": run.status, "report": run.answer, "tokens":run.tokens, "git_diff":run.git_diff,
-        "changed_files":run.changes.iter().map(|change| &change.path).collect::<Vec<_>>(),
-        "tools":events("tool"),"check_output":events("output"),"issues":events("error"),
-        "events":run.events
-    })
+    let mut result = status(run);
+    result.as_object_mut().unwrap().extend(
+        json!({
+            "report": run.answer, "git_diff":run.git_diff,
+            "changed_files":run.changes.iter().map(|change| &change.path).collect::<Vec<_>>(),
+            "tools":events("tool"),"check_output":events("output"),"issues":events("error"),
+            "events":run.events,"studio_key_id":run.studio_key_id
+        })
+        .as_object()
+        .unwrap()
+        .clone(),
+    );
+    result
 }
 fn response(value: &Value) -> Result<(), String> {
     let mut output = std::io::stdout().lock();
@@ -194,14 +262,23 @@ async fn serve(worker: Worker) -> Result<(), String> {
                     .ok_or("Нужен params.id".to_owned())
             };
             match request.method.as_str() {
-                "submit" => {
-                    let task: Task = serde_json::from_value(request.params.clone())
-                        .map_err(|_| "Некорректное задание")?;
+                "submit" | "resume" => {
                     let mut queue = active.lock().map_err(|e| e.to_string())?;
                     if queue.len() >= 8 {
                         return Err("Очередь заполнена".into());
                     }
-                    let run = worker.prepare(&task)?;
+                    let (run, resume) = if request.method == "resume" {
+                        let resume: Resume = serde_json::from_value(request.params.clone())
+                            .map_err(|_| "Некорректные параметры продолжения")?;
+                        if queue.contains_key(&resume.id) {
+                            return Err("Задача уже выполняется или ожидает запуска".into());
+                        }
+                        (worker.prepare_resume(&resume)?, Some(resume))
+                    } else {
+                        let task: Task = serde_json::from_value(request.params.clone())
+                            .map_err(|_| "Некорректное задание")?;
+                        (worker.prepare(&task)?, None)
+                    };
                     let id = run.id.clone();
                     let cancel = CancellationToken::new();
                     queue.insert(id.clone(), cancel.clone());
@@ -209,7 +286,7 @@ async fn serve(worker: Worker) -> Result<(), String> {
                     jobs.spawn(async move {
                         let job_id = run.id.clone();
                         if let Ok(_permit) = limit.acquire().await {
-                            worker.execute(run, task.allow_checks, cancel).await;
+                            worker.execute(run, resume, cancel).await;
                         }
                         if let Ok(mut active) = active.lock() {
                             active.remove(&job_id);
@@ -219,7 +296,7 @@ async fn serve(worker: Worker) -> Result<(), String> {
                 }
                 "status" => {
                     let run = worker.store.get_run(run_id()?)?;
-                    Ok(json!({"id":run.id,"status":run.status}))
+                    Ok(status(&run))
                 }
                 "result" => Ok(result(&worker.store.get_run(run_id()?)?)),
                 "cancel" => {
@@ -230,7 +307,7 @@ async fn serve(worker: Worker) -> Result<(), String> {
                     cancel.cancel();
                     Ok(json!({"cancellation_requested":true}))
                 }
-                _ => Err("Доступны submit, status, result и cancel".into()),
+                _ => Err("Доступны submit, resume, status, result и cancel".into()),
             }
         })();
         response(&match reply {
@@ -265,7 +342,7 @@ async fn cli() -> Result<i32, String> {
     let mut args = std::env::args().skip(1);
     let command = args.next().unwrap_or_else(|| "--help".into());
     if ["--help", "-h"].contains(&command.as_str()) {
-        println!("giga-worker run task.json | serve | status ID | result ID\nПараметры run и serve: --workspace DIR --mock --allow-checks");
+        println!("giga-worker run task.json | resume ID | serve | status ID | result ID\nПараметры run, resume и serve: --workspace DIR --mock --allow-checks\nПараметры resume: --extra-steps N --extra-tokens N --note ТЕКСТ");
         return Ok(0);
     }
     let profile = store::default_dir()?;
@@ -274,18 +351,28 @@ async fn cli() -> Result<i32, String> {
         let id = args.next().ok_or("Укажите идентификатор задачи")?;
         let run = store.get_run(&id)?;
         let output = if command == "status" {
-            json!({"id":run.id,"status":run.status})
+            status(&run)
         } else {
             result(&run)
         };
         response(&output)?;
         return Ok(0);
     }
+    let mut resume = None;
     let path = match command.as_str() {
         "run" => Some(PathBuf::from(
             args.next().ok_or("Укажите JSON-файл задания")?,
         )),
         "serve" => None,
+        "resume" => {
+            resume = Some(Resume {
+                id: args.next().ok_or("Укажите идентификатор задачи")?,
+                extra_steps: None,
+                extra_tokens: None,
+                continuation_note: None,
+            });
+            None
+        }
         _ => return Err("Неизвестный режим. См. --help".into()),
     };
     let (mut workspace, mut mock, mut allow_checks) = (None, false, false);
@@ -294,13 +381,31 @@ async fn cli() -> Result<i32, String> {
             "--workspace" => workspace = Some(args.next().ok_or("Укажите рабочую папку")?),
             "--mock" => mock = true,
             "--allow-checks" => allow_checks = true,
+            "--extra-steps" if resume.is_some() => {
+                resume.as_mut().unwrap().extra_steps = Some(
+                    args.next()
+                        .and_then(|value| value.parse().ok())
+                        .ok_or("Укажите число дополнительных шагов")?,
+                );
+            }
+            "--extra-tokens" if resume.is_some() => {
+                resume.as_mut().unwrap().extra_tokens = Some(
+                    args.next()
+                        .and_then(|value| value.parse().ok())
+                        .ok_or("Укажите число дополнительных токенов")?,
+                );
+            }
+            "--note" if resume.is_some() => {
+                resume.as_mut().unwrap().continuation_note =
+                    Some(args.next().ok_or("Укажите уточнение к задаче")?);
+            }
             _ => return Err(format!("Неизвестный параметр {flag}")),
         }
     }
     let _worker_lease = store::lease_file(&profile.join("worker.lock"))?;
     store.mark_worker_interrupted()?;
     let worker = Worker::open(store, workspace, mock, allow_checks)?;
-    if let Some(path) = path {
+    let run = if let Some(path) = path {
         let mut text = Vec::new();
         tokio::fs::File::open(path)
             .await
@@ -313,7 +418,14 @@ async fn cli() -> Result<i32, String> {
             return Err("Файл задания слишком большой".into());
         }
         let task: Task = serde_json::from_slice(&text).map_err(|_| "Некорректный JSON задания")?;
-        let run = worker.prepare(&task)?;
+        Some(worker.prepare(&task)?)
+    } else {
+        resume
+            .as_ref()
+            .map(|options| worker.prepare_resume(options))
+            .transpose()?
+    };
+    if let Some(run) = run {
         let id = run.id.clone();
         let cancel = CancellationToken::new();
         let interrupt = cancel.clone();
@@ -322,7 +434,7 @@ async fn cli() -> Result<i32, String> {
                 interrupt.cancel();
             }
         });
-        worker.execute(run, task.allow_checks, cancel).await;
+        worker.execute(run, resume, cancel).await;
         signal.abort();
         let run = worker.store.get_run(&id)?;
         response(&result(&run))?;

@@ -1,8 +1,9 @@
 pub mod agent;
+pub mod browser;
 pub mod checks;
+pub mod mcp;
 pub mod provider;
 pub mod store;
-pub mod terminal;
 pub mod workspace;
 
 #[cfg(windows)]

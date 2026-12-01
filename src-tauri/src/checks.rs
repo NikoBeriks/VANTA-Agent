@@ -12,6 +12,17 @@ use tokio_util::sync::CancellationToken;
 
 const FLAG: &str = "--giga-check-helper";
 const LIMIT: usize = 32_000;
+const CHECKS: &[&str] = &["python_test", "cargo_test", "npm_test"];
+const TERMINAL_RECIPES: &[&str] = &[
+    "python_version",
+    "node_version",
+    "rust_version",
+    "python_test",
+    "cargo_test",
+    "npm_test",
+    "cargo_build",
+    "npm_build",
+];
 
 fn recipe(name: &str, workspace: &Path) -> Result<(PathBuf, Vec<std::ffi::OsString>), String> {
     let (binary, mut args): (&str, Vec<std::ffi::OsString>) = match name {
@@ -29,10 +40,18 @@ fn recipe(name: &str, workspace: &Path) -> Result<(PathBuf, Vec<std::ffi::OsStri
                 .map(Into::into)
                 .collect(),
         ),
-        "npm_test" => ("node.exe", ["--test"].into_iter().map(Into::into).collect()),
-        _ => {
-            return Err("Неизвестная проверка. Доступны python_test, cargo_test и npm_test".into())
-        }
+        "cargo_build" => (
+            "cargo.exe",
+            ["build", "--offline", "--locked"]
+                .into_iter()
+                .map(Into::into)
+                .collect(),
+        ),
+        "npm_test" | "npm_build" => ("node.exe", Vec::new()),
+        "python_version" => ("python.exe", vec!["--version".into()]),
+        "node_version" => ("node.exe", vec!["--version".into()]),
+        "rust_version" => ("rustc.exe", vec!["--version".into()]),
+        _ => return Err("Неизвестная команда".into()),
     };
     let executable = std::env::var_os("PATH")
         .into_iter()
@@ -41,20 +60,22 @@ fn recipe(name: &str, workspace: &Path) -> Result<(PathBuf, Vec<std::ffi::OsStri
         .filter_map(|path| path.join(binary).canonicalize().ok())
         .find(|path| !path.starts_with(workspace) && path.is_file())
         .ok_or_else(|| format!("{binary} не найден вне рабочей папки"))?;
-    if name == "npm_test" {
-        args.clear();
+    if matches!(name, "npm_test" | "npm_build") {
         let npm_script = executable
             .parent()
             .unwrap()
             .join("node_modules/npm/bin/npm-cli.js");
-        if !npm_script.is_file() {
-            return Err("npm-cli.js не найден рядом с Node.js".into());
+        let npm_script = npm_script
+            .canonicalize()
+            .ok()
+            .filter(|path| path.is_file() && !path.starts_with(workspace))
+            .ok_or("npm-cli.js не найден вне рабочей папки рядом с Node.js")?;
+        args.extend([npm_script.into_os_string(), "--offline".into()]);
+        if name == "npm_test" {
+            args.push("test".into());
+        } else {
+            args.extend(["run".into(), "build".into()]);
         }
-        args.extend([
-            npm_script.into_os_string(),
-            "--offline".into(),
-            "test".into(),
-        ]);
     }
     Ok((executable, args))
 }
@@ -93,8 +114,10 @@ pub(crate) fn environment() -> impl Iterator<Item = (std::ffi::OsString, std::ff
 
 pub fn helper() -> Option<i32> {
     let mut args = std::env::args_os().skip(1);
-    if args.next().as_deref() != Some(std::ffi::OsStr::new(FLAG)) {
-        return None;
+    match args.next().as_deref().and_then(std::ffi::OsStr::to_str) {
+        Some(crate::browser::FLAG) => return Some(crate::browser::helper(args)),
+        Some(FLAG) => {}
+        _ => return None,
     }
     let result = (|| {
         let mut gate = [0];
@@ -132,6 +155,41 @@ pub async fn run(
     cancel: &CancellationToken,
     emit: &mut (dyn FnMut(String) + Send),
 ) -> Result<String, String> {
+    if !CHECKS.contains(&name) {
+        return Err("Неизвестная проверка. Доступны python_test, cargo_test и npm_test".into());
+    }
+    let result = run_recipe(name, workspace, helper_exe, cancel, emit).await?;
+    Ok(format!(
+        "{name}: код выхода {}\n{}",
+        result.exit_code, result.output
+    ))
+}
+
+pub struct TerminalOutcome {
+    pub exit_code: i32,
+    pub output: String,
+}
+
+pub async fn run_terminal(
+    name: &str,
+    workspace: &Path,
+    helper_exe: &Path,
+    cancel: &CancellationToken,
+    emit: &mut (dyn FnMut(String) + Send),
+) -> Result<TerminalOutcome, String> {
+    if !TERMINAL_RECIPES.contains(&name) {
+        return Err("Неизвестная команда терминала".into());
+    }
+    run_recipe(name, workspace, helper_exe, cancel, emit).await
+}
+
+async fn run_recipe(
+    name: &str,
+    workspace: &Path,
+    helper_exe: &Path,
+    cancel: &CancellationToken,
+    emit: &mut (dyn FnMut(String) + Send),
+) -> Result<TerminalOutcome, String> {
     let workspace = workspace.canonicalize().map_err(|e| e.to_string())?;
     recipe(name, &workspace)?;
     let mut command = Command::new(helper_exe);
@@ -151,7 +209,10 @@ pub async fn run(
         emit,
     )
     .await?;
-    Ok(format!("{name}: код выхода {code}\n{tail}"))
+    Ok(TerminalOutcome {
+        exit_code: code,
+        output: tail,
+    })
 }
 
 pub(crate) async fn run_managed(
@@ -257,12 +318,12 @@ fn append(
 }
 
 #[cfg(windows)]
-struct Job(windows_sys::Win32::Foundation::HANDLE);
+pub(crate) struct Job(windows_sys::Win32::Foundation::HANDLE);
 #[cfg(windows)]
 unsafe impl Send for Job {}
 #[cfg(windows)]
 impl Job {
-    fn attach(child: &tokio::process::Child) -> Result<Self, String> {
+    pub(crate) fn attach(child: &tokio::process::Child) -> Result<Self, String> {
         use windows_sys::Win32::System::JobObjects::*;
         let raw = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
         if raw.is_null() {
@@ -289,6 +350,7 @@ impl Job {
         Ok(job)
     }
 }
+
 #[cfg(windows)]
 impl Drop for Job {
     fn drop(&mut self) {
@@ -298,10 +360,38 @@ impl Drop for Job {
     }
 }
 #[cfg(not(windows))]
-struct Job;
+pub(crate) struct Job;
 #[cfg(not(windows))]
 impl Job {
-    fn attach(_: &tokio::process::Child) -> Result<Self, String> {
+    pub(crate) fn attach(_: &tokio::process::Child) -> Result<Self, String> {
         Err("Управление деревом процессов требует Windows".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terminal_recipes_use_fixed_argv() {
+        let dir = tempfile::tempdir().unwrap();
+        let (executable, args) = recipe("node_version", dir.path()).unwrap();
+        assert_eq!(executable.file_name().unwrap(), "node.exe");
+        assert_eq!(args, ["--version"]);
+        assert!(recipe("node_version & whoami", dir.path()).is_err());
+    }
+
+    #[tokio::test]
+    async fn check_permission_cannot_call_terminal_only_recipes() {
+        let dir = tempfile::tempdir().unwrap();
+        let result = run(
+            "node_version",
+            dir.path(),
+            Path::new("unused.exe"),
+            &CancellationToken::new(),
+            &mut |_| {},
+        )
+        .await;
+        assert!(result.unwrap_err().contains("Неизвестная проверка"));
     }
 }

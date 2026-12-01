@@ -10,6 +10,10 @@ use std::{
     time::Duration,
 };
 
+mod studio;
+pub use studio::StudioKeyProfile;
+pub(crate) use studio::{StudioAccess, StudioAttempt, MAX_QUEUE_WAIT};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum PermissionProfile {
@@ -20,11 +24,11 @@ pub enum PermissionProfile {
     Trusted,
 }
 
-fn default_max_steps() -> u32 {
+pub fn default_max_steps() -> u32 {
     40
 }
 
-fn default_token_limit() -> u64 {
+pub fn default_token_limit() -> u64 {
     200_000
 }
 
@@ -100,6 +104,12 @@ pub struct Run {
     pub status: String,
     pub answer: String,
     pub tokens: Option<u64>,
+    #[serde(default)]
+    pub estimated_tokens: u64,
+    #[serde(default)]
+    pub studio_key_id: Option<String>,
+    #[serde(default)]
+    pub(crate) continuation_note: Option<String>,
     pub events: Vec<Event>,
     #[serde(default)]
     pub(crate) context: Vec<serde_json::Value>,
@@ -142,6 +152,9 @@ impl Run {
             status: "running".into(),
             answer: String::new(),
             tokens: None,
+            estimated_tokens: 0,
+            studio_key_id: None,
+            continuation_note: None,
             events: vec![],
             context: vec![],
             changes: vec![],
@@ -161,19 +174,68 @@ impl Run {
         }
     }
     pub fn view(&self) -> serde_json::Value {
-        serde_json::json!({"id":self.id,"task":self.task,"mode":self.mode,"status":self.status,
-            "answer":self.answer,"tokens":self.tokens,"events":self.events,
-            "changed_files":self.changes.iter().map(|change| &change.path).collect::<Vec<_>>(),
-            "plan":self.plan,"commands_run":self.commands_run,"test_results":self.test_results,
-            "summary":self.summary,
+        let mut view = self.progress();
+        view.as_object_mut()
+            .unwrap()
+            .extend(serde_json::Map::from_iter([
+                ("id".into(), serde_json::json!(self.id)),
+                ("task".into(), serde_json::json!(self.task)),
+                ("mode".into(), serde_json::json!(self.mode)),
+                ("status".into(), serde_json::json!(self.status)),
+                ("answer".into(), serde_json::json!(self.answer)),
+                ("events".into(), serde_json::json!(self.events)),
+                (
+                    "changed_files".into(),
+                    serde_json::json!(self
+                        .changes
+                        .iter()
+                        .map(|change| &change.path)
+                        .collect::<Vec<_>>()),
+                ),
+                ("plan".into(), serde_json::json!(self.plan)),
+                ("commands_run".into(), serde_json::json!(self.commands_run)),
+                ("test_results".into(), serde_json::json!(self.test_results)),
+                ("summary".into(), serde_json::json!(self.summary)),
+                ("allow_checks".into(), serde_json::json!(self.allow_checks)),
+                (
+                    "allow_commands".into(),
+                    serde_json::json!(self.allow_commands),
+                ),
+                (
+                    "allow_git_write".into(),
+                    serde_json::json!(self.allow_git_write),
+                ),
+                (
+                    "studio_key_id".into(),
+                    serde_json::json!(self.studio_key_id),
+                ),
+            ]));
+        view
+    }
+
+    pub fn tokens_used(&self) -> u64 {
+        self.tokens
+            .unwrap_or(0)
+            .saturating_add(self.estimated_tokens)
+    }
+
+    pub fn resumable(&self) -> bool {
+        matches!(
+            self.status.as_str(),
+            "interrupted" | "cancelled" | "error" | "paused"
+        )
+    }
+
+    pub fn progress(&self) -> serde_json::Value {
+        serde_json::json!({"tokens":self.tokens,
+            "estimated_tokens":self.estimated_tokens,
+            "tokens_used":self.tokens_used(),
+            "tokens_remaining":self.token_limit.saturating_sub(self.tokens_used()),
             "steps_used":self.steps_used,
             "max_steps":self.max_steps,
             "steps_remaining":self.max_steps.saturating_sub(self.steps_used),
             "token_limit":self.token_limit,
-            "stop_reason":self.stop_reason,
-            "allow_checks":self.allow_checks,
-            "allow_commands":self.allow_commands,
-            "allow_git_write":self.allow_git_write})
+            "stop_reason":self.stop_reason})
     }
 }
 
@@ -197,6 +259,7 @@ impl Store {
              CREATE TABLE IF NOT EXISTS runs (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL, status TEXT NOT NULL, value TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS project_memory (workspace TEXT PRIMARY KEY, content TEXT NOT NULL, updated_at INTEGER NOT NULL);",
         ).map_err(local_error)?;
+        studio::init(&store)?;
         Ok(store)
     }
 
@@ -211,7 +274,10 @@ impl Store {
         let row: Option<(String, String, bool)> = self
             .connection()?
             .query_row(
-                "SELECT settings, models, secret IS NOT NULL FROM prefs WHERE id=1",
+                "SELECT settings, models, secret IS NOT NULL OR
+                    (json_extract(settings,'$.source')='studio' AND EXISTS(
+                        SELECT 1 FROM studio_keys WHERE is_primary=1
+                    )) FROM prefs WHERE id=1",
                 [],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
@@ -244,6 +310,9 @@ impl Store {
         models: &[String],
         key: Option<&str>,
     ) -> Result<(), String> {
+        if let (Source::Studio, Some(key)) = (settings.source, key) {
+            return self.save_studio_connection(settings.clone(), key, models);
+        }
         let settings = serde_json::to_string(settings).map_err(local_error)?;
         let models = serde_json::to_string(models).map_err(local_error)?;
         let secret = key.map(|value| crypt(value.as_bytes(), true)).transpose()?;
@@ -257,7 +326,13 @@ impl Store {
     pub fn key(&self) -> Result<Option<String>, String> {
         let value: Option<Vec<u8>> = self
             .connection()?
-            .query_row("SELECT secret FROM prefs WHERE id=1", [], |r| r.get(0))
+            .query_row(
+                "SELECT CASE WHEN json_extract(settings,'$.source')='studio'
+                    THEN coalesce((SELECT secret FROM studio_keys WHERE is_primary=1), secret)
+                    ELSE secret END FROM prefs WHERE id=1",
+                [],
+                |r| r.get(0),
+            )
             .optional()
             .map_err(local_error)?
             .flatten();
@@ -284,7 +359,7 @@ impl Store {
         serde_json::from_str(&value.ok_or("Задача не найдена")?).map_err(local_error)
     }
 
-    pub fn recent(&self) -> Result<Vec<Run>, String> {
+    pub fn recent_views(&self) -> Result<Vec<serde_json::Value>, String> {
         let db = self.connection()?;
         let mut stmt = db
             .prepare("SELECT value FROM runs ORDER BY seq DESC LIMIT 50")
@@ -292,8 +367,11 @@ impl Store {
         let rows = stmt
             .query_map([], |r| r.get::<_, String>(0))
             .map_err(local_error)?;
-        rows.map(|row| serde_json::from_str(&row.map_err(local_error)?).map_err(local_error))
-            .collect()
+        rows.map(|row| {
+            let run: Run = serde_json::from_str(&row.map_err(local_error)?).map_err(local_error)?;
+            Ok(run.view())
+        })
+        .collect()
     }
 
     pub fn mark_interrupted(&self) -> Result<(), String> {
@@ -503,7 +581,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().join("db.sqlite3")).unwrap();
         assert_eq!(store.get_memory("C:\\RepoA").unwrap(), "");
-        store.save_memory("C:\\RepoA", "Uses cargo nextest").unwrap();
+        store
+            .save_memory("C:\\RepoA", "Uses cargo nextest")
+            .unwrap();
         store.save_memory("C:\\RepoB", "Python unittest").unwrap();
         assert_eq!(store.get_memory("C:\\RepoA").unwrap(), "Uses cargo nextest");
         assert_eq!(store.get_memory("C:\\RepoB").unwrap(), "Python unittest");

@@ -6,7 +6,7 @@ use giga_harness::{
     agent::{self, ConfirmDecision, ConfirmRequest, ContextPreview, Mode},
     checks, computer,
     provider::{ModelInfo, Provider, Source},
-    store::{self, PermissionProfile, Run, Settings, Store},
+    store::{self, PermissionProfile, Run, Settings, Store, StudioKeyProfile},
     workspace::{GitFileDiff, Workspace},
 };
 use serde::Serialize;
@@ -47,12 +47,33 @@ struct Connected {
     recommended: String,
 }
 
+struct ConnectionChange(Arc<Mutex<Session>>);
+
+impl ConnectionChange {
+    fn begin(desktop: &Desktop) -> Result<Self, String> {
+        let mut session = desktop.session.lock().map_err(|e| e.to_string())?;
+        if session.connecting || session.active.is_some() {
+            return Err("Дождитесь завершения текущей операции".into());
+        }
+        session.connecting = true;
+        Ok(Self(desktop.session.clone()))
+    }
+}
+
+impl Drop for ConnectionChange {
+    fn drop(&mut self) {
+        if let Ok(mut session) = self.0.lock() {
+            session.connecting = false;
+        }
+    }
+}
+
 #[tauri::command]
 fn bootstrap(state: State<'_, Desktop>) -> Result<Boot, String> {
     let (settings, models, connected) = state.store.settings()?;
     Ok(Boot {
         settings,
-        runs: state.store.recent()?.iter().map(Run::view).collect(),
+        runs: state.store.recent_views()?,
         connected,
         models,
     })
@@ -66,24 +87,28 @@ async fn connect(
     custom_base_url: Option<String>,
     state: State<'_, Desktop>,
 ) -> Result<Connected, String> {
+    let _change = ConnectionChange::begin(&state)?;
     {
-        let mut session = state.session.lock().map_err(|e| e.to_string())?;
-        if session.connecting || session.active.is_some() {
-            return Err("Дождитесь завершения текущей операции".into());
-        }
-        session.connecting = true;
-    }
-    let outcome = async {
         let (mut settings, _, _) = state.store.settings()?;
         let scope = scope.unwrap_or_else(|| settings.scope.clone());
         let custom_base = custom_base_url.or_else(|| settings.custom_base_url.clone());
-        let provider = Provider::new_with_base(
-            source,
-            key.trim().to_owned(),
-            Some(scope.clone()),
-            custom_base.clone(),
-        )?;
-        let models = provider.models().await?;
+        let key = key.trim();
+        let (provider, models) = if source == Source::Studio {
+            let provider = state
+                .store
+                .studio_key_provider(None, Some(key.to_owned()))?;
+            let models = provider.validated_studio_models().await?;
+            (None, models)
+        } else {
+            let provider = Provider::new_with_base(
+                source,
+                key.to_owned(),
+                Some(scope.clone()),
+                custom_base.clone(),
+            )?;
+            let models = provider.models().await?;
+            (Some(provider), models)
+        };
         let recommended = [
             "GigaChat-4-708B-A41B",
             "GigaChat-4-37B-A4B",
@@ -103,23 +128,100 @@ async fn connect(
             settings.custom_base_url = custom_base;
         }
         settings.model = recommended.clone();
-        let secret = (!matches!(source, Source::Mock)).then_some(key.trim());
-        state.store.save_connection(&settings, &models, secret)?;
-        state.session.lock().map_err(|e| e.to_string())?.provider = Some(provider);
+        if source == Source::Studio {
+            state.store.save_studio_connection(settings, key, &models)?;
+        } else {
+            let secret = (!matches!(source, Source::Mock)).then_some(key);
+            state.store.save_connection(&settings, &models, secret)?;
+        }
+        state.session.lock().map_err(|e| e.to_string())?.provider = provider;
         Ok(Connected {
             models,
             recommended,
         })
     }
-    .await;
-    if let Ok(mut session) = state.session.lock() {
-        session.connecting = false;
-    }
-    outcome
+}
+
+#[tauri::command]
+fn studio_keys(state: State<'_, Desktop>) -> Result<Vec<StudioKeyProfile>, String> {
+    state.store.studio_keys()
+}
+
+#[tauri::command]
+async fn studio_key_add(
+    name: String,
+    key: String,
+    state: State<'_, Desktop>,
+) -> Result<Vec<StudioKeyProfile>, String> {
+    let _change = ConnectionChange::begin(&state)?;
+    let models = state
+        .store
+        .studio_key_provider(None, Some(key.trim().to_owned()))?
+        .validated_studio_models()
+        .await?;
+    state.store.add_studio_key(&name, &key, &models)?;
+    state.store.studio_keys()
+}
+
+#[tauri::command]
+async fn studio_key_check(
+    id: String,
+    state: State<'_, Desktop>,
+) -> Result<Vec<StudioKeyProfile>, String> {
+    let _change = ConnectionChange::begin(&state)?;
+    let models = state
+        .store
+        .studio_key_provider(Some(&id), None)?
+        .validated_studio_models()
+        .await?;
+    state.store.update_checked_studio_key(&id, &models)?;
+    state.store.studio_keys()
+}
+
+#[tauri::command]
+fn studio_key_rename(
+    id: String,
+    name: String,
+    state: State<'_, Desktop>,
+) -> Result<Vec<StudioKeyProfile>, String> {
+    let _change = ConnectionChange::begin(&state)?;
+    state.store.rename_studio_key(&id, &name)?;
+    state.store.studio_keys()
+}
+
+#[tauri::command]
+fn studio_key_primary(
+    id: String,
+    state: State<'_, Desktop>,
+) -> Result<Vec<StudioKeyProfile>, String> {
+    let _change = ConnectionChange::begin(&state)?;
+    state.store.make_studio_key_primary(&id)?;
+    state.store.studio_keys()
+}
+
+#[tauri::command]
+fn studio_key_remove(
+    id: String,
+    state: State<'_, Desktop>,
+) -> Result<Vec<StudioKeyProfile>, String> {
+    let _change = ConnectionChange::begin(&state)?;
+    state.store.remove_studio_key(&id)?;
+    state.store.studio_keys()
 }
 
 #[tauri::command]
 async fn model_catalog(state: State<'_, Desktop>) -> Result<Vec<ModelInfo>, String> {
+    let (settings, _, connected) = state.store.settings()?;
+    if !connected {
+        return Err("Подключите провайдер и модель в настройках".into());
+    }
+    if settings.source == Source::Studio {
+        return state
+            .store
+            .studio_key_provider(None, None)?
+            .model_catalog()
+            .await;
+    }
     let provider = {
         let session = state.session.lock().map_err(|e| e.to_string())?;
         session.provider.clone()
@@ -127,16 +229,7 @@ async fn model_catalog(state: State<'_, Desktop>) -> Result<Vec<ModelInfo>, Stri
     let provider = match provider {
         Some(provider) => provider,
         None => {
-            let (settings, _, connected) = state.store.settings()?;
-            if !connected {
-                return Err("Подключите провайдер и модель в настройках".into());
-            }
-            let client = Provider::new_with_base(
-                settings.source,
-                state.store.key()?.unwrap_or_default(),
-                Some(settings.scope.clone()),
-                settings.custom_base_url.clone(),
-            )?;
+            let client = state.store.configured_provider(&settings, None)?;
             state.session.lock().map_err(|e| e.to_string())?.provider = Some(client.clone());
             client
         }
@@ -157,22 +250,23 @@ fn save_settings(mut settings: Settings, state: State<'_, Desktop>) -> Result<()
         settings.custom_base_url = old.custom_base_url;
     }
     if settings.max_steps == 0 {
-        settings.max_steps = 24;
+        settings.max_steps = store::default_max_steps();
     }
     if settings.token_limit == 0 {
-        settings.token_limit = 64_000;
+        settings.token_limit = store::default_token_limit();
     }
-    if !(1..=200).contains(&settings.max_steps) || !(1_000..=500_000).contains(&settings.token_limit)
-    {
-        return Err("Проверьте ограничения шагов и токенов".into());
-    }
+    agent::validate_budgets(Some(settings.max_steps), Some(settings.token_limit), None)?;
     if connected && !models.contains(&settings.model) {
         return Err("Модель отсутствует в каталоге подключения".into());
     }
     if !settings.workspace.is_empty() {
         Workspace::new(&settings.workspace)?;
-        settings.recent_workspaces.retain(|w| w != &settings.workspace);
-        settings.recent_workspaces.insert(0, settings.workspace.clone());
+        settings
+            .recent_workspaces
+            .retain(|w| w != &settings.workspace);
+        settings
+            .recent_workspaces
+            .insert(0, settings.workspace.clone());
         settings.recent_workspaces.truncate(10);
     }
     if settings
@@ -213,6 +307,13 @@ fn start_task(
     allow_commands: Option<bool>,
     allow_git_write: Option<bool>,
     confirm_interactive: Option<bool>,
+    extra_steps: Option<u32>,
+    extra_tokens: Option<u64>,
+    continuation_note: Option<String>,
+    allow_computer: Option<bool>,
+    allow_browser: Option<bool>,
+    allow_mcp: Option<bool>,
+    studio_key_id: Option<String>,
     state: State<'_, Desktop>,
 ) -> Result<String, String> {
     let store = state.store.clone();
@@ -227,50 +328,87 @@ fn start_task(
     if mode == Mode::Worker {
         return Err("Используйте giga-worker.exe для внешних задач".into());
     }
+    let resuming = resume_id.is_some();
+    if resuming && studio_key_id.is_some() {
+        return Err("При продолжении используется профиль исходной задачи".into());
+    }
+    let allow_computer = allow_computer.unwrap_or(false);
+    let allow_browser = allow_browser.unwrap_or(false);
+    let allow_mcp = allow_mcp.unwrap_or(false);
+    if (allow_computer || allow_browser || allow_mcp)
+        && (mode != Mode::Agent
+            || resuming
+            || settings.permission_profile == PermissionProfile::ReadOnly)
+    {
+        return Err("Внешние инструменты доступны для новой задачи агента с интерфейсом разрешений на действия".into());
+    }
+    if !resuming && (extra_steps.is_some() || extra_tokens.is_some() || continuation_note.is_some())
+    {
+        return Err("Дополнительный бюджет и уточнение относятся к продолжению задачи".into());
+    }
+    agent::validate_budgets(extra_steps, extra_tokens, continuation_note.as_deref())?;
     agent::validate_mode(mode, &settings.workspace)?;
     let lease = if mode == Mode::Chat {
         None
     } else {
         Some(store::workspace_lease(&settings.workspace)?)
     };
-    let provider = match session.provider.clone() {
-        Some(provider) => provider,
-        None => {
-            let client = Provider::new_with_base(
-                settings.source,
-                store.key()?.unwrap_or_default(),
-                Some(settings.scope.clone()),
-                settings.custom_base_url.clone(),
-            )?;
-            session.provider = Some(client.clone());
-            client
-        }
-    };
-    let mut run = if let Some(resume_id) = resume_id {
+    let run = if let Some(resume_id) = resume_id {
         let previous = store.get_run(&resume_id)?;
         if previous.mode != mode
             || previous.workspace != settings.workspace
-            || !matches!(
-                previous.status.as_str(),
-                "interrupted" | "cancelled" | "error"
-            )
+            || !previous.resumable()
         {
             return Err("Эту задачу нельзя продолжить с текущими настройками".into());
         }
         previous
     } else {
         agent::validate_task(&task)?;
-        let key = store.key()?;
-        Run::new(
-            agent::scrub(&task, key.as_deref(), 32_000),
+        let keys = store.redaction_keys()?;
+        let mut run = Run::new(
+            agent::scrub_with_keys(&task, &keys, 32_000),
             mode,
             settings.workspace.clone(),
-        )
+        );
+        run.studio_key_id = studio_key_id;
+        run
     };
-    run.status = "running".into();
+    let provider = if settings.source == Source::Studio || run.studio_key_id.is_some() {
+        store.configured_provider(&settings, run.studio_key_id.as_deref())?
+    } else {
+        match session.provider.clone() {
+            Some(provider) => provider,
+            None => {
+                let client = store.configured_provider(&settings, None)?;
+                session.provider = Some(client.clone());
+                client
+            }
+        }
+    };
     let mut execution = agent::Execution::current_process(
         allow_checks && settings.permission_profile != PermissionProfile::ReadOnly,
     )?;
+    execution.extra_steps = extra_steps;
+    execution.extra_tokens = extra_tokens;
+    execution.continuation_note = continuation_note;
+    if allow_computer {
+        execution.computer = Some(
+            session
+                .target
+                .clone()
+                .ok_or("Сначала выберите окно Windows")?,
+        );
+    }
+    if allow_browser {
+        execution.browser = Some(giga_harness::browser::Browser::from_environment(
+            &settings.workspace,
+        )?);
+    }
+    if allow_mcp {
+        execution.mcp = Some(giga_harness::mcp::Mcp::from_environment(
+            &settings.workspace,
+        )?);
+    }
     match settings.permission_profile {
         PermissionProfile::ReadOnly => {
             execution.allow_checks = false;
@@ -287,8 +425,11 @@ fn start_task(
         }
     }
     let desktop = state.inner().clone();
-    if confirm_interactive.unwrap_or(false)
-        && settings.permission_profile != PermissionProfile::Trusted
+    if allow_computer
+        || allow_browser
+        || allow_mcp
+        || (confirm_interactive.unwrap_or(false)
+            && settings.permission_profile != PermissionProfile::Trusted)
     {
         let app_confirm = app.clone();
         let desktop_confirm = desktop.clone();
@@ -324,9 +465,9 @@ fn start_task(
                     }
                     return ConfirmDecision::Deny("Не удалось запросить подтверждение".into());
                 }
-                let result = rx
-                    .await
-                    .unwrap_or_else(|_| ConfirmDecision::Deny("Запрос подтверждения отменён".into()));
+                let result = rx.await.unwrap_or_else(|_| {
+                    ConfirmDecision::Deny("Запрос подтверждения отменён".into())
+                });
                 if let Ok(mut guard) = desktop_ref.session.lock() {
                     guard.pending_confirm.remove(&request_id);
                 }
@@ -334,28 +475,43 @@ fn start_task(
             })
         }));
     }
-    store.save_run(&run)?;
+    let mut pending = run.clone();
+    pending.status = "running".into();
+    store.save_run(&pending)?;
     let id = run.id.clone();
     let cancel = CancellationToken::new();
     session.active = Some((id.clone(), cancel.clone()));
     tauri::async_runtime::spawn(async move {
-        let _lease = lease;
-        let mut notify = |event| {
-            let _ = app.emit("giga:event", event);
-        };
-        agent::execute(
-            &store,
-            run,
-            &settings,
-            provider,
-            execution,
-            cancel,
-            &mut notify,
-        )
-        .await;
+        let mut terminal_event = None;
+        {
+            let _lease = lease;
+            let mut notify = |event: store::Event| {
+                if matches!(
+                    event.kind.as_str(),
+                    "final" | "paused" | "cancelled" | "error"
+                ) {
+                    terminal_event = Some(event);
+                } else {
+                    let _ = app.emit("giga:event", event);
+                }
+            };
+            agent::execute(
+                &store,
+                run,
+                &settings,
+                provider,
+                execution,
+                cancel,
+                &mut notify,
+            )
+            .await;
+        }
         if let Ok(mut session) = desktop.session.lock() {
             session.active = None;
             session.pending_confirm.clear();
+        }
+        if let Some(event) = terminal_event {
+            let _ = app.emit("giga:event", event);
         }
     });
     Ok(id)
@@ -394,17 +550,17 @@ fn cancel_task(id: String, state: State<'_, Desktop>) -> Result<(), String> {
 async fn git_view(action: String, state: State<'_, Desktop>) -> Result<String, String> {
     let (settings, _, _) = state.store.settings()?;
     let result = Workspace::git(&settings.workspace, &action).await?;
-    let key = state.store.key()?;
-    Ok(agent::scrub(&result, key.as_deref(), 64_000))
+    let keys = state.store.redaction_keys()?;
+    Ok(agent::scrub_with_keys(&result, &keys, 64_000))
 }
 
 #[tauri::command]
 async fn git_diff_files(state: State<'_, Desktop>) -> Result<Vec<GitFileDiff>, String> {
     let (settings, _, _) = state.store.settings()?;
     let mut diffs = Workspace::git_diff_files(&settings.workspace).await?;
-    let key = state.store.key()?;
+    let keys = state.store.redaction_keys()?;
     for item in &mut diffs {
-        item.diff = agent::scrub(&item.diff, key.as_deref(), 48_000);
+        item.diff = agent::scrub_with_keys(&item.diff, &keys, 48_000);
     }
     Ok(diffs)
 }
@@ -547,6 +703,12 @@ fn main() {
             bootstrap,
             connect,
             model_catalog,
+            studio_keys,
+            studio_key_add,
+            studio_key_check,
+            studio_key_rename,
+            studio_key_primary,
+            studio_key_remove,
             save_settings,
             choose_workspace,
             start_task,

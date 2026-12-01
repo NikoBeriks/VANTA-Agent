@@ -12,6 +12,12 @@ fn fixture_execution() -> agent::Execution {
         allow_git_write: false,
         check_helper: env!("CARGO_BIN_EXE_giga-worker").into(),
         confirm: None,
+        extra_steps: None,
+        extra_tokens: None,
+        continuation_note: None,
+        computer: None,
+        browser: None,
+        mcp: None,
     }
 }
 
@@ -164,4 +170,193 @@ async fn cancellation_kills_check_and_its_child_process() {
     assert_eq!(outcome.unwrap_err(), "Проверка отменена");
     tokio::time::sleep(std::time::Duration::from_millis(3200)).await;
     assert!(!dir.path().join("child_survived").exists());
+}
+
+#[tokio::test]
+async fn exhausted_step_budget_persists_progress_and_resumes_same_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().join("workspace");
+    std::fs::create_dir(&work).unwrap();
+    std::fs::write(work.join("answer.txt"), "bad\n").unwrap();
+    let store = Store::open(dir.path().join("db")).unwrap();
+    let provider = Provider::new(Source::Mock, String::new(), None).unwrap();
+    let settings = Settings {
+        source: Source::Mock,
+        model: "giga-harness-mock".into(),
+        workspace: work.display().to_string(),
+        max_steps: 2,
+        ..Settings::default()
+    };
+    let run = Run::new(
+        "GIGA_FIXTURE_TEST".into(),
+        Mode::Worker,
+        settings.workspace.clone(),
+    );
+    let run = agent::execute(
+        &store,
+        run,
+        &settings,
+        provider.clone(),
+        fixture_execution(),
+        CancellationToken::new(),
+        &mut |_| {},
+    )
+    .await;
+    assert_eq!(run.status, "paused", "{:?}", run.events);
+    assert_eq!(run.stop_reason.as_deref(), Some("step_limit"));
+    assert_eq!(
+        std::fs::read_to_string(work.join("answer.txt")).unwrap(),
+        "good\n"
+    );
+    assert!(run.events.iter().any(|e| e.kind == "warning"));
+    assert!(run.events.iter().any(|e| e.kind == "progress"));
+    let persisted = store.get_run(&run.id).unwrap();
+    assert_eq!(persisted.steps_used, 2);
+    assert_eq!(persisted.changes.len(), 1);
+    let mut execution = fixture_execution();
+    execution.allow_checks = false;
+    execution.extra_steps = Some(2);
+    let resumed = agent::execute(
+        &store,
+        persisted,
+        &settings,
+        provider,
+        execution,
+        CancellationToken::new(),
+        &mut |_| {},
+    )
+    .await;
+    assert_eq!(resumed.id, run.id);
+    assert_eq!(resumed.status, "done", "{:?}", resumed.events);
+    assert_eq!(resumed.steps_used, 4);
+    assert_eq!(resumed.max_steps, 4);
+    assert_eq!(resumed.changes.len(), 1);
+    assert!(resumed
+        .events
+        .iter()
+        .any(|e| e.kind == "result" && e.text.contains("не разрешён")));
+}
+
+#[tokio::test]
+async fn token_budget_checks_prompt_when_provider_usage_is_unavailable() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("db")).unwrap();
+    let provider = Provider::new(Source::Mock, String::new(), None).unwrap();
+    let settings = Settings {
+        source: Source::Mock,
+        model: "giga-harness-mock".into(),
+        token_limit: 1_000,
+        ..Settings::default()
+    };
+    let run = Run::new("x".repeat(9000), Mode::Chat, String::new());
+    let run = agent::execute(
+        &store,
+        run,
+        &settings,
+        provider,
+        fixture_execution(),
+        CancellationToken::new(),
+        &mut |_| {},
+    )
+    .await;
+    assert_eq!(run.status, "paused");
+    assert_eq!(run.stop_reason.as_deref(), Some("token_limit"));
+    assert_eq!(run.steps_used, 0);
+    assert_eq!(run.tokens, None);
+}
+
+#[tokio::test]
+async fn alternating_actions_with_unchanged_results_warn_then_pause() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().join("workspace");
+    std::fs::create_dir(&work).unwrap();
+    std::fs::write(work.join("answer.txt"), "fixture").unwrap();
+    let store = Store::open(dir.path().join("db")).unwrap();
+    let provider = Provider::new(Source::Mock, String::new(), None).unwrap();
+    let settings = Settings {
+        source: Source::Mock,
+        model: "giga-harness-mock".into(),
+        workspace: work.display().to_string(),
+        ..Settings::default()
+    };
+    let run = Run::new(
+        "GIGA_LOOP_FIXTURE".into(),
+        Mode::Agent,
+        settings.workspace.clone(),
+    );
+    let mut warnings = Vec::new();
+    let run = agent::execute(
+        &store,
+        run,
+        &settings,
+        provider,
+        fixture_execution(),
+        CancellationToken::new(),
+        &mut |event| {
+            if event.kind == "warning" {
+                warnings.push(event.text);
+            }
+        },
+    )
+    .await;
+    assert_eq!(run.status, "paused", "{:?}", run.events);
+    assert_eq!(run.stop_reason.as_deref(), Some("repeated_actions"));
+    assert_eq!(run.steps_used, 6);
+    assert!(warnings
+        .iter()
+        .any(|message| message.contains("повторяющаяся последовательность")));
+}
+
+#[tokio::test]
+async fn terminal_recipe_runs_only_after_confirmation() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().join("workspace");
+    std::fs::create_dir(&work).unwrap();
+    let store = Store::open(dir.path().join("db")).unwrap();
+    let provider = Provider::new(Source::Mock, String::new(), None).unwrap();
+    let settings = Settings {
+        source: Source::Mock,
+        model: "giga-harness-mock".into(),
+        workspace: work.display().to_string(),
+        ..Settings::default()
+    };
+    for allow in [false, true] {
+        let run = Run::new(
+            "GIGA_TERMINAL_FIXTURE".into(),
+            Mode::Agent,
+            settings.workspace.clone(),
+        );
+        let mut execution = fixture_execution();
+        execution.allow_commands = true;
+        execution.confirm = Some(std::sync::Arc::new(move |_| {
+            Box::pin(async move {
+                if allow {
+                    agent::ConfirmDecision::AllowOnce
+                } else {
+                    agent::ConfirmDecision::Deny("Запрещено пользователем".into())
+                }
+            })
+        }));
+        let run = agent::execute(
+            &store,
+            run,
+            &settings,
+            provider.clone(),
+            execution,
+            CancellationToken::new(),
+            &mut |_| {},
+        )
+        .await;
+        assert_eq!(run.status, "done", "{:?}", run.events);
+        if allow {
+            assert_eq!(run.commands_run.len(), 1, "{:?}", run.events);
+            assert_eq!(run.commands_run[0].exit_code, 0, "{:?}", run.events);
+        } else {
+            assert!(run.commands_run.is_empty());
+            assert!(run
+                .events
+                .iter()
+                .any(|e| e.kind == "result" && e.text.contains("Запрещено")));
+        }
+    }
 }

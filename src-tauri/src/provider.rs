@@ -1,3 +1,4 @@
+use crate::store::{StudioAccess, StudioAttempt, MAX_QUEUE_WAIT};
 use reqwest::{
     header::{HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER},
     Client, Method, RequestBuilder, Response, StatusCode,
@@ -87,6 +88,7 @@ pub struct Provider {
     base: String,
     oauth: String,
     token: Arc<Mutex<Option<Token>>>,
+    studio: Option<StudioAccess>,
 }
 
 struct Token {
@@ -164,7 +166,29 @@ impl Provider {
             base,
             oauth: DEVELOPERS_OAUTH.into(),
             token: Arc::new(Mutex::new(None)),
+            studio: None,
         })
+    }
+
+    pub(crate) fn with_studio_access(access: StudioAccess) -> Result<Self, String> {
+        let secret = access
+            .credentials
+            .first()
+            .ok_or("Нет профиля AI Studio")?
+            .secret
+            .clone();
+        let mut provider = Self::new(Source::Studio, secret, None)?;
+        provider.studio = Some(access);
+        provider.authorization = None;
+        Ok(provider)
+    }
+
+    pub async fn validated_studio_models(&self) -> Result<Vec<String>, String> {
+        let models = self.model_catalog().await?;
+        if models.iter().any(|entry| !entry.verified_from_catalog) {
+            return Err("AI Studio не подтвердил доступ к каталогу моделей".into());
+        }
+        Ok(models.into_iter().map(|entry| entry.id).collect())
     }
 
     pub async fn models(&self) -> Result<Vec<String>, String> {
@@ -181,7 +205,12 @@ impl Provider {
             return Ok(vec![model_capabilities(Source::Mock, MOCK_MODEL, true)]);
         }
 
-        let response = match self.request(Method::GET, "models", None, false).await {
+        let deadline = Instant::now() + MAX_QUEUE_WAIT;
+        let _lease = self.acquire_studio_queue(deadline).await?;
+        let (response, attempt) = match self
+            .request(Method::GET, "models", None, false, deadline)
+            .await
+        {
             Ok(response) => response,
             Err(error)
                 if matches!(self.source, Source::Studio | Source::Developers)
@@ -222,6 +251,9 @@ impl Provider {
         }
 
         models.sort_by_key(|name| model_priority(self.source, name));
+        if let Some(attempt) = attempt {
+            attempt.finish(None)?;
+        }
         Ok(models
             .into_iter()
             .map(|id| model_capabilities(self.source, &id, true))
@@ -235,7 +267,7 @@ impl Provider {
         options: &Options,
         emit: &mut (dyn FnMut(String) + Send),
     ) -> Result<Reply, String> {
-        self.complete_with_mode(model, messages, options, false, emit)
+        self.complete_with_mode(model, messages, options, &[], emit)
             .await
     }
 
@@ -244,11 +276,10 @@ impl Provider {
         model: &str,
         messages: &[Value],
         options: &Options,
+        tools: &[Value],
         emit: &mut (dyn FnMut(String) + Send),
     ) -> Result<Reply, String> {
-        let native = self.source != Source::Mock
-            && model_capabilities(self.source, model, true).supports_tools;
-        self.complete_with_mode(model, messages, options, native, emit)
+        self.complete_with_mode(model, messages, options, tools, emit)
             .await
     }
 
@@ -257,7 +288,7 @@ impl Provider {
         model: &str,
         messages: &[Value],
         options: &Options,
-        native: bool,
+        tools: &[Value],
         emit: &mut (dyn FnMut(String) + Send),
     ) -> Result<Reply, String> {
         if model.trim().is_empty() || messages.is_empty() {
@@ -267,37 +298,23 @@ impl Provider {
         if self.source == Source::Mock {
             return mock_complete(model, messages, options.streaming, emit).await;
         }
-        if native {
-            let mut fields = serde_json::Map::new();
-            for name in [
-                "tool", "path", "query", "action", "text", "old", "new", "from", "to", "name",
-                "plan", "final", "command", "shell", "cwd", "message", "target", "selector",
-                "value", "url", "server", "title", "status", "button", "keys",
-            ] {
-                fields.insert(name.into(), json!({"type":"string"}));
-            }
-            for name in ["start_line", "line_count", "timeout_secs", "x", "y"] {
-                fields.insert(name.into(), json!({"type":"integer"}));
-            }
-            fields.insert(
-                "paths".into(),
-                json!({"type":"array","items":{"type":"string"}}),
-            );
-            fields.insert("args".into(), json!({"type":"object"}));
-            body["tools"] = json!([{"type":"function","function":{
-                "name":"giga_action",
-                "description":"Выполни одно действие согласно контракту системы. Передай поля одного объекта действия.",
-                "parameters":{"type":"object","properties":fields,"additionalProperties":false}
-            }}]);
+        if !tools.is_empty() {
+            body["tools"] = json!(tools);
             body["tool_choice"] = json!("auto");
+            if self.source == Source::Studio {
+                body["parallel_tool_calls"] = json!(false);
+            }
         }
 
-        let response = self
+        let deadline = Instant::now() + MAX_QUEUE_WAIT;
+        let _lease = self.acquire_studio_queue(deadline).await?;
+        let (response, attempt) = self
             .request(
                 Method::POST,
                 "chat/completions",
                 Some(&body),
                 options.streaming,
+                deadline,
             )
             .await?;
         let event_stream = response
@@ -305,17 +322,31 @@ impl Provider {
             .get(CONTENT_TYPE)
             .and_then(|value| value.to_str().ok())
             .is_some_and(|value| value.starts_with("text/event-stream"));
-        if event_stream {
-            return read_stream(response, emit).await;
-        }
-
-        let value = read_json(response).await?;
-        let mut reply = Reply::default();
-        apply_completion(&value, false, &mut reply, emit)?;
+        let reply = if event_stream {
+            read_stream(response, emit).await?
+        } else {
+            let value = read_json(response).await?;
+            let mut reply = Reply::default();
+            apply_completion(&value, false, &mut reply, emit)?;
+            reply
+        };
         if reply.text.is_empty() && reply.native_call.is_none() {
             return Err("API модели не вернуло текст ответа".into());
         }
+        if let Some(attempt) = attempt {
+            attempt.finish(reply.tokens)?;
+        }
         Ok(reply)
+    }
+
+    async fn acquire_studio_queue(
+        &self,
+        deadline: Instant,
+    ) -> Result<Option<std::fs::File>, String> {
+        match &self.studio {
+            Some(access) => Ok(Some(access.store.studio_queue(deadline).await?)),
+            None => Ok(None),
+        }
     }
 
     async fn request(
@@ -324,7 +355,8 @@ impl Provider {
         endpoint: &str,
         body: Option<&Value>,
         streaming: bool,
-    ) -> Result<Response, String> {
+        deadline: Instant,
+    ) -> Result<(Response, Option<StudioAttempt>), String> {
         let endpoint = format!("{}/{}", self.base, endpoint);
         let send = |authorization: &HeaderValue| {
             let mut request = self
@@ -345,6 +377,10 @@ impl Provider {
             request
         };
 
+        if let Some(access) = &self.studio {
+            return Self::request_studio(access, send, deadline).await;
+        }
+
         let mut authorization = self.active_authorization().await?;
         let mut response = send_with_retry(|| send(&authorization)).await?;
         if self.source == Source::Developers && response.status() == StatusCode::UNAUTHORIZED {
@@ -357,7 +393,83 @@ impl Provider {
             }
         }
 
-        check_status(response)
+        Ok((check_status(response)?, None))
+    }
+
+    async fn request_studio(
+        access: &StudioAccess,
+        send: impl Fn(&HeaderValue) -> RequestBuilder,
+        deadline: Instant,
+    ) -> Result<(Response, Option<StudioAttempt>), String> {
+        let mut rejected = 0;
+        for credential in &access.credentials {
+            if !access.ignore_auth_cooldown
+                && !access.store.studio_credential_available(credential)?
+            {
+                continue;
+            }
+            let authorization = secret_header("Bearer", &credential.secret)?;
+            for attempt_index in 0..MAX_ATTEMPTS {
+                let attempt = access.store.studio_attempt(credential, deadline).await?;
+                let fallback = Duration::from_millis(450 * 2u64.pow(attempt_index));
+                let response = match send(&authorization).send().await {
+                    Ok(response) => response,
+                    Err(error) if error.is_connect() && attempt_index + 1 < MAX_ATTEMPTS => {
+                        drop(attempt);
+                        sleep(fallback).await;
+                        continue;
+                    }
+                    Err(error) => return Err(network_error(&error)),
+                };
+                let status = response.status();
+                if status == StatusCode::UNAUTHORIZED {
+                    access.store.set_studio_auth_cooldown(credential)?;
+                    rejected += 1;
+                    break;
+                }
+                let requested = response
+                    .headers()
+                    .get(RETRY_AFTER)
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| retry_after(value, SystemTime::now()));
+                if status == StatusCode::SERVICE_UNAVAILABLE {
+                    if let Some(delay) = requested {
+                        access.store.set_studio_rate_cooldown(delay)?;
+                    }
+                }
+                if status == StatusCode::TOO_MANY_REQUESTS {
+                    let delay = requested.unwrap_or(Duration::from_secs(60));
+                    access.store.set_studio_rate_cooldown(delay)?;
+                    if attempt_index + 1 < MAX_ATTEMPTS
+                        && delay < deadline.saturating_duration_since(Instant::now())
+                    {
+                        drop(attempt);
+                        continue;
+                    }
+                }
+                if matches!(status.as_u16(), 500 | 502 | 503 | 504)
+                    && attempt_index + 1 < MAX_ATTEMPTS
+                {
+                    let delay = requested.unwrap_or(fallback);
+                    if delay < deadline.saturating_duration_since(Instant::now()) {
+                        drop(attempt);
+                        sleep(delay).await;
+                        continue;
+                    }
+                }
+                return Ok((check_status(response)?, Some(attempt)));
+            }
+            // A failed credential may use one reserve. Quota and administrative
+            // failures never reach another credential.
+            if rejected >= 2 {
+                break;
+            }
+        }
+        Err(if rejected > 0 {
+            "HTTP 401. Проверьте ключ AI Studio".into()
+        } else {
+            "Профили AI Studio ожидают повторной проверки ключа".into()
+        })
     }
 
     async fn active_authorization(&self) -> Result<HeaderValue, String> {
@@ -842,8 +954,14 @@ async fn mock_complete(
         }
     } else if task.starts_with("GIGA_TERMINAL_FIXTURE") {
         match requests.count() {
-            0 => r#"{"tool":"terminal","shell":"cmd","command":"echo giga-terminal-ok"}"#.into(),
+            0 => r#"{"tool":"terminal","name":"node_version"}"#.into(),
             _ => r#"{"final":"Команда терминала выполнена"}"#.into(),
+        }
+    } else if task.starts_with("GIGA_LOOP_FIXTURE") {
+        if requests.count() % 2 == 0 {
+            r#"{"tool":"read","path":"answer.txt"}"#.into()
+        } else {
+            r#"{"tool":"list","path":"."}"#.into()
         }
     } else if task.starts_with("GIGA_CANCEL_TEST") {
         sleep(Duration::from_secs(30)).await;
