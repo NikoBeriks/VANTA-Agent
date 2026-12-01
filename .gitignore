@@ -1,0 +1,12 @@
+/node_modules/
+/dist/
+/target/
+/src-tauri/target/
+/src-tauri/gen/
+/test-results/
+/playwright-report/
+/graphify-out/
+/.devtools/
+/release/
+*.sqlite3*
+.env*
