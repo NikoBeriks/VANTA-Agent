@@ -21,11 +21,11 @@ pub enum PermissionProfile {
 }
 
 fn default_max_steps() -> u32 {
-    24
+    40
 }
 
 fn default_token_limit() -> u64 {
-    64_000
+    200_000
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -117,6 +117,20 @@ pub struct Run {
     pub summary: String,
     #[serde(default)]
     pub images: Vec<String>,
+    #[serde(default)]
+    pub steps_used: u32,
+    #[serde(default)]
+    pub max_steps: u32,
+    #[serde(default)]
+    pub token_limit: u64,
+    #[serde(default)]
+    pub stop_reason: Option<String>,
+    #[serde(default)]
+    pub allow_checks: bool,
+    #[serde(default)]
+    pub allow_commands: bool,
+    #[serde(default)]
+    pub allow_git_write: bool,
 }
 impl Run {
     pub fn new(task: String, mode: Mode, workspace: String) -> Self {
@@ -137,6 +151,13 @@ impl Run {
             test_results: vec![],
             summary: String::new(),
             images: vec![],
+            steps_used: 0,
+            max_steps: 0,
+            token_limit: 0,
+            stop_reason: None,
+            allow_checks: false,
+            allow_commands: false,
+            allow_git_write: false,
         }
     }
     pub fn view(&self) -> serde_json::Value {
@@ -144,7 +165,15 @@ impl Run {
             "answer":self.answer,"tokens":self.tokens,"events":self.events,
             "changed_files":self.changes.iter().map(|change| &change.path).collect::<Vec<_>>(),
             "plan":self.plan,"commands_run":self.commands_run,"test_results":self.test_results,
-            "summary":self.summary})
+            "summary":self.summary,
+            "steps_used":self.steps_used,
+            "max_steps":self.max_steps,
+            "steps_remaining":self.max_steps.saturating_sub(self.steps_used),
+            "token_limit":self.token_limit,
+            "stop_reason":self.stop_reason,
+            "allow_checks":self.allow_checks,
+            "allow_commands":self.allow_commands,
+            "allow_git_write":self.allow_git_write})
     }
 }
 
@@ -449,11 +478,24 @@ mod tests {
         let legacy = r#"{"source":"studio","model":"GigaChat-4-708B-A41B","workspace":"C:\\Work","theme":"Obsidian","scope":"GIGACHAT_API_PERS","options":{"streaming":true}}"#;
         let parsed: Settings = serde_json::from_str(legacy).unwrap();
         assert_eq!(parsed.permission_profile, PermissionProfile::Workspace);
-        assert_eq!(parsed.max_steps, 24);
-        assert_eq!(parsed.token_limit, 64_000);
+        assert_eq!(parsed.max_steps, 40);
+        assert_eq!(parsed.token_limit, 200_000);
         assert!(parsed.extra_dirs.is_empty());
         assert!(parsed.instructions.is_empty());
         assert!(parsed.custom_base_url.is_none());
+    }
+
+    #[test]
+    fn run_deserializes_legacy_json_with_limit_defaults() {
+        let legacy = r#"{"id":"r1","task":"fix","mode":"agent","workspace":"C:\\Work","status":"error","answer":"","tokens":1200,"events":[]}"#;
+        let parsed: Run = serde_json::from_str(legacy).unwrap();
+        assert_eq!(parsed.steps_used, 0);
+        assert_eq!(parsed.max_steps, 0);
+        assert_eq!(parsed.token_limit, 0);
+        assert!(parsed.stop_reason.is_none());
+        let view = parsed.view();
+        assert_eq!(view["steps_used"], 0);
+        assert_eq!(view["steps_remaining"], 0);
     }
 
     #[test]

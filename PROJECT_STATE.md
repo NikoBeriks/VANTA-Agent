@@ -2,6 +2,11 @@
 
 ## Реализовано
 
+### В работе (гибкое управление лимитами и длительная автономность)
+- `src-tauri/src/store.rs`: обновлены значения по умолчанию (`max_steps = 40`, `token_limit = 200_000`), в `Run` и `Run::view()` добавлены поля отслеживания шагов и лимитов (`steps_used`, `max_steps`, `steps_remaining`, `token_limit`, `stop_reason`, `allow_checks`, `allow_commands`, `allow_git_write`) с обратной совместимостью JSON.
+- `src-tauri/src/workspace.rs`: расширен журнал изменений (`MAX_CHANGES = 256`, `MAX_JOURNAL = 8 MiB`), добавлен `restore_journal_resilient` для безопасного продолжения прерванной задачи.
+- Следующие шаги в рамках текущей задачи: `LoopDetector`, предупреждения перед лимитом и сохранение прогресса в `agent.rs`, расширение лимитов при продолжении в `main.rs` и `giga-worker.rs`, настройка лимитов и кнопка «Продолжить выполнение» в интерфейсе (`index.html`, `src/main.ts`, `src/style.css`).
+
 ### Этап 0 (исправление запуска Windows EXE и видимости окна)
 - Новый модуль диагностики запуска [startup.rs](src-tauri/src/startup.rs) + интеграция в [main.rs](src-tauri/src/main.rs):
   - Ранний `panic::set_hook` и запись всех ошибок запуска в `startup.log` внутри профиля (`%LOCALAPPDATA%\Giga Harness` или `GIGA_HARNESS_PROFILE`).

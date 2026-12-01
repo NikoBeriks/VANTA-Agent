@@ -16,8 +16,8 @@ use paths::{read_text, RelativePath};
 
 const MAX_FILE: usize = 128 * 1024;
 const MAX_OUTPUT: usize = 12 * 1024;
-const MAX_CHANGES: usize = 64;
-const MAX_JOURNAL: usize = 2 * 1024 * 1024;
+const MAX_CHANGES: usize = 256;
+const MAX_JOURNAL: usize = 8 * 1024 * 1024;
 const MAX_RESULTS: usize = 100;
 const MAX_SCAN_ENTRIES: usize = 3_000;
 const MAX_SCAN_BYTES: usize = 8 * 1024 * 1024;
@@ -360,6 +360,44 @@ impl Workspace {
         self.preflight(&changes)?;
         self.changes = changes;
         Ok(())
+    }
+
+    /// Restores the undo journal for task continuation, pruning only paths that
+    /// diverged on disk (e.g. via terminal commands) so resume never blocks.
+    pub fn restore_journal_resilient(&mut self, changes: Vec<Change>) -> Result<bool, String> {
+        if self.restore_journal(changes.clone()).is_ok() {
+            return Ok(true);
+        }
+        let mut last: HashMap<String, &Change> = HashMap::new();
+        for change in &changes {
+            if let Ok(path) = RelativePath::parse(&change.path, false) {
+                last.insert(path.key(), change);
+            }
+        }
+        let mut stale_keys = HashSet::new();
+        for (key, change) in &last {
+            let matches_disk = self
+                .inner
+                .resolve(&change.path, false)
+                .and_then(|resolved| snapshot(&resolved.path))
+                .is_ok_and(|disk| disk == change.after);
+            if !matches_disk {
+                stale_keys.insert(key.clone());
+            }
+        }
+        let filtered: Vec<Change> = changes
+            .into_iter()
+            .filter(|change| {
+                RelativePath::parse(&change.path, false)
+                    .is_ok_and(|path| !stale_keys.contains(&path.key()))
+            })
+            .collect();
+        if filtered.is_empty() || self.preflight(&filtered).is_err() {
+            self.changes.clear();
+            return Ok(false);
+        }
+        self.changes = filtered;
+        Ok(false)
     }
 
     fn preflight(&self, changes: &[Change]) -> Result<usize, String> {
