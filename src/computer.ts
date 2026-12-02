@@ -1,10 +1,10 @@
 import { invoke } from '@tauri-apps/api/core';
 import { byId, icon, make } from './dom';
+import { encodeVisionImage, type Monitor, type VisionInput } from './vision';
 
 type WindowInfo = { handle: string; pid: number; title: string };
 type Control = { id: string; name: string; kind: string; automation_id: string; depth: number; enabled: boolean; can_invoke: boolean; can_set_value: boolean };
 type Inspection = { elements: Control[]; truncated: boolean };
-type Monitor = { id: string; primary: boolean; x: number; y: number; width: number; height: number };
 
 const dialog = byId<HTMLDialogElement>('computer-dialog');
 const list = byId('computer-windows');
@@ -25,14 +25,23 @@ const inputButtons = [...dialog.querySelectorAll<HTMLButtonElement>(
   '#computer-point button, #computer-text-form button, #computer-key-form button',
 )];
 let monitors: Monitor[] = [];
+let loadingMonitors = false;
+let analyzeButton: HTMLButtonElement | undefined;
+let attachSnapshot: HTMLButtonElement | undefined;
 let previewUrl: string | undefined;
 let selected: WindowInfo | undefined;
 let handedOff: WindowInfo | undefined;
-let delegate: ((title: string) => void) | undefined;
+let delegate: ((title: string, image?: VisionInput) => void) | undefined;
+let visionAvailable = () => false;
 let busy = false;
 
 function updateControls() {
   refresh.disabled = busy;
+  if (analyzeButton) {
+    analyzeButton.disabled = busy || !previewUrl || !visionAvailable();
+    analyzeButton.title = visionAvailable() ? '' : 'Выберите модель AI Studio с пометкой «изображения»';
+  }
+  if (attachSnapshot) attachSnapshot.disabled = busy || !previewUrl;
   for (const control of [scan, handoff, focus, ...inputButtons]) {
     control.disabled = busy || !selected || (pointForm.contains(control) && !monitors.length);
   }
@@ -43,6 +52,8 @@ function clearPreview() {
   previewUrl = undefined;
   screenshot.hidden = true;
   screenshot.removeAttribute('src');
+  if (analyzeButton) analyzeButton.disabled = true;
+  if (attachSnapshot) attachSnapshot.disabled = true;
 }
 
 function currentMonitor() {
@@ -58,15 +69,22 @@ function monitorChanged() {
 }
 
 async function loadMonitors() {
-  const previous = monitorSelect.value;
-  monitors = await invoke<Monitor[]>('computer_monitors');
-  monitorSelect.replaceChildren(...monitors.map((monitor) => {
-    const option = make('option', '', `${monitor.primary ? 'Основной' : monitor.id} · ${monitor.width} × ${monitor.height}`);
-    option.value = monitor.id;
-    return option;
-  }));
-  if (monitors.some(({ id }) => id === previous)) monitorSelect.value = previous;
-  monitorChanged();
+  if (loadingMonitors) return;
+  loadingMonitors = true;
+  try {
+    const previous = monitorSelect.value;
+    monitors = await invoke<Monitor[]>('computer_monitors');
+    monitorSelect.replaceChildren(...monitors.map((monitor) => {
+      const option = make('option', '', `${monitor.primary ? 'Основной' : monitor.id} · ${monitor.width} × ${monitor.height}`);
+      option.value = monitor.id;
+      return option;
+    }));
+    if (monitors.some(({ id }) => id === previous)) monitorSelect.value = previous;
+    monitorChanged();
+  } finally {
+    loadingMonitors = false;
+    updateControls();
+  }
 }
 
 function message(text: string, error = false) {
@@ -190,8 +208,9 @@ export async function clearComputerTarget() {
   await invoke('computer_clear').catch(() => undefined);
 }
 
-export function initComputer(onDelegate: (title: string) => void) {
+export function initComputer(onDelegate: (title: string, image?: VisionInput) => void, supportsVision: () => boolean) {
   delegate = onDelegate;
+  visionAvailable = supportsVision;
   byId('computer-close').addEventListener('click', () => dialog.close());
   refresh.addEventListener('click', reloadWindows);
   scan.addEventListener('click', inspect);
@@ -208,7 +227,9 @@ export function initComputer(onDelegate: (title: string) => void) {
     });
   });
   screen.addEventListener('toggle', () => {
-    if (screen.open && !monitors.length) void perform(loadMonitors);
+    if (screen.open && !monitors.length) {
+      void loadMonitors().catch((error) => message(error instanceof Error ? error.message : String(error), true));
+    }
   });
   byId('computer-displays').addEventListener('click', () => void perform(loadMonitors));
   monitorSelect.addEventListener('change', monitorChanged);
@@ -221,7 +242,43 @@ export function initComputer(onDelegate: (title: string) => void) {
     previewUrl = URL.createObjectURL(new Blob([bytes], { type: 'image/bmp' }));
     screenshot.src = previewUrl;
     screenshot.hidden = false;
-    message('Снимок доступен в этом окне до закрытия');
+    message('Проверьте видимые данные на снимке перед отправкой');
+  }));
+  analyzeButton = button('Отправить снимок в AI Studio', 'eye');
+  analyzeButton.id = 'computer-analyze-snapshot';
+  analyzeButton.disabled = true;
+  attachSnapshot = button('Вложить снимок в задачу', 'file');
+  attachSnapshot.id = 'computer-attach-snapshot';
+  attachSnapshot.disabled = true;
+  screenshot.after(analyzeButton, attachSnapshot);
+  async function snapshotImage() {
+    const url = previewUrl;
+    const monitor = currentMonitor();
+    if (!url || !monitor) throw new Error('Сначала сделайте снимок выбранного монитора');
+    await screenshot.decode();
+    if (!dialog.open || url !== previewUrl) throw new Error('Снимок изменился. Сделайте новый снимок');
+    return { data_url: encodeVisionImage(screenshot, screenshot.naturalWidth, screenshot.naturalHeight), monitor };
+  }
+  analyzeButton.addEventListener('click', () => void perform(async () => {
+    const image = await snapshotImage();
+    message('Подтвердите отправку снимка для анализа');
+    const answer = await invoke<string>('computer_analyze_snapshot', {
+      image: image.data_url,
+      question: 'Кратко опиши видимые окна и основные элементы этого снимка экрана.',
+    });
+    if (dialog.open) message(answer);
+  }));
+  attachSnapshot.addEventListener('click', () => void perform(async () => {
+    const image = await snapshotImage();
+    const previous = handedOff;
+    handedOff = selected;
+    try {
+      delegate?.(computerTarget(), image);
+    } catch (error) {
+      handedOff = previous;
+      throw error;
+    }
+    dialog.close('handoff');
   }));
   screenshot.addEventListener('click', (event) => {
     const monitor = currentMonitor();

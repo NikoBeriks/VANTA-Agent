@@ -546,10 +546,17 @@ impl Provider {
     }
 }
 
+pub fn studio_snapshot_model(id: &str) -> bool {
+    matches!(
+        id,
+        "GigaChat-4-708B-A41B" | "GigaChat-4-37B-A4B" | "GigaChat-3.5-Omni-435B-A28B"
+    )
+}
+
 pub fn model_capabilities(source: Source, id: &str, verified_from_catalog: bool) -> ModelInfo {
     let lower = id.to_ascii_lowercase();
     let supports_reasoning = lower.contains("gigachat-4") || lower.contains("reasoning");
-    let supports_vision = lower.contains("omni")
+    let supports_vision = (source == Source::Studio && studio_snapshot_model(id)) || lower.contains("omni")
         || matches!(
             lower.as_str(),
             "gigachat-2-max" | "gigachat-2-pro" | "gigachat-max" | "gigachat-pro"
@@ -644,6 +651,14 @@ fn completion_body(
     source: Source,
     options: &Options,
 ) -> Result<Value, String> {
+    let has_image = messages.iter().any(|message| {
+        message["content"].as_array().is_some_and(|parts| {
+            parts.iter().any(|part| part["type"] == "image_url")
+        })
+    });
+    if has_image && (source != Source::Studio || !studio_snapshot_model(model)) {
+        return Err("Изображения можно отправлять только проверенным моделям AI Studio".into());
+    }
     let mut body = json!({"model":model, "messages":messages, "stream":options.streaming});
     if source == Source::Studio && options.streaming {
         body["stream_options"] = json!({"include_usage":true});

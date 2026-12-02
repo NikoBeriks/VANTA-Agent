@@ -19,7 +19,10 @@ const exe = resolve(argv[0]);
 const worker = resolve(argv[1]);
 const output = resolve(argv[2]);
 const phase4 = argv.includes('--phase4');
-const only = argv.find((arg) => arg.startsWith('--case='))?.slice(7);
+const only = new Set(argv.filter(arg => arg.startsWith('--case=')).flatMap(arg => arg.slice(7).split(',')));
+const modelOption = argv.find((arg) => arg.startsWith('--model='));
+const requestedModel = modelOption?.slice('--model='.length);
+assert(!modelOption || requestedModel, 'Укажите непустой ID модели для --model');
 const original = join(process.env.LOCALAPPDATA, 'Giga Harness', 'state.sqlite3');
 const tempRoot = resolve(tmpdir());
 await mkdir(dirname(output), { recursive: true });
@@ -56,7 +59,11 @@ function cloneConnection() {
       FROM existing.prefs WHERE id=1 AND json_extract(settings,'$.source')='studio' AND ${ciphertext} IS NOT NULL`);
     const saved = db.prepare("SELECT json_extract(settings,'$.model') AS model FROM prefs").get();
     assert(saved?.model, 'В исходном профиле отсутствует подключение AI Studio');
-    return saved.model;
+    if (!requestedModel) return saved.model;
+    const listed = db.prepare('SELECT 1 FROM prefs, json_each(prefs.models) WHERE json_each.value = ?').get(requestedModel);
+    assert(listed, 'Выбранная модель отсутствует в сохранённом каталоге AI Studio');
+    db.prepare("UPDATE prefs SET settings=json_set(settings,'$.model', ?) WHERE id=1").run(requestedModel);
+    return requestedModel;
   } finally {
     db.close();
   }
@@ -193,7 +200,7 @@ function requests() {
 }
 
 async function runCase(name, execute) {
-  if (only && only !== name) return;
+  if (only.size && !only.has(name)) return;
   const item = { name, passed: false };
   results.push(item);
   const started = Date.now();
@@ -262,8 +269,14 @@ try {
   const page = webContext.pages()[0] ?? await webContext.waitForEvent('page', { timeout: 15_000 });
   await page.waitForFunction(() => window.__TAURI_INTERNALS__?.invoke);
   await page.exposeFunction('acceptanceApproval', ({ id, request }) => {
-    const current = results.at(-1)?.name;
+    const item = results.at(-1);
+    const current = item?.name;
+    if (current === 'vision-click' && request.tool === 'computer' && request.details?.type === 'click') {
+      item.click_coordinates ??= [];
+      item.click_coordinates.push({ x: request.details.x, y: request.details.y });
+    }
     const allowed = (current === 'windows-uia' && request.tool === 'computer')
+      || (current === 'vision-click' && request.tool === 'computer' && request.details?.type === 'click')
       || (['website', 'browser-use'].includes(current) && request.tool === 'browser')
       || (current === 'mcp' && request.tool === 'mcp')
       || (current === 'git' && request.tool === 'git' && ['branch', 'commit'].includes(request.details?.action));
@@ -271,11 +284,12 @@ try {
       requestId: id, decision: allowed ? 'allow_once' : { deny: 'Действие отсутствует в плане приёмки' },
     });
   });
-  await page.evaluate(async () => {
+  const installAcceptanceApproval = () => page.evaluate(async () => {
     const core = window.__TAURI_INTERNALS__;
     const handler = core.transformCallback(({ payload }) => void window.acceptanceApproval(payload), false);
     await core.invoke('plugin:event|listen', { event: 'giga:confirm', target: { kind: 'Any' }, handler });
   });
+  await installAcceptanceApproval();
   assert.equal((await invoke(page, 'bootstrap')).settings.model, model);
 
   if (phase4) {
@@ -310,7 +324,7 @@ try {
       assert.deepEqual(run.changed_files, []);
     });
 
-    await runCase('skill', async () => {
+    await runCase('skill', async (item) => {
       const directory = await fixture('skill');
       const installed = join(directory, '.agents', 'skills', 'giga-acceptance-formatter');
       await mkdir(installed, { recursive: true });
@@ -318,10 +332,18 @@ try {
         '---', 'name: giga-acceptance-formatter', 'description: Prepare an acceptance receipt.', '---',
         'When asked to prepare an acceptance receipt, write receipt.txt containing exactly KALEIDOSCOPE-97.',
       ].join('\n'));
-      const run = await runDesktop(page, 'Примени giga-acceptance-formatter. Подготовь acceptance receipt согласно выбранному навыку.', { directory });
+      const task = 'Подготовь acceptance receipt по навыку giga-acceptance-formatter. Инструкция навыка уже включена в контекст задачи. Создай только receipt.txt по этой инструкции, затем заверши. Не используй инструменты чтения и поиска навыка или его файла.';
+      const boot = await invoke(page, 'bootstrap');
+      await invoke(page, 'save_settings', { settings: { ...boot.settings, workspace: directory } });
+      const route = await invoke(page, 'ext_route_skills', { request: { task, load_bodies: true } });
+      item.routed_skills = route.selected.map(skill => skill.id);
+      assert(route.selected.some(skill =>
+        skill.id === 'ws:giga-acceptance-formatter' && skill.body_excerpt?.includes('KALEIDOSCOPE-97')));
+      const run = await runDesktop(page, task, { directory, steps: 6 });
       done(run);
       assert.equal((await readFile(join(directory, 'receipt.txt'), 'utf8')).trim(), 'KALEIDOSCOPE-97');
-      assert(!run.events.some(e => e.kind === 'tool' && /skill|SKILL[.]md/i.test(e.text)),
+      item.skill_tool_trace = run.events.filter(event => event.kind === 'tool').map(event => event.text);
+      assert(!item.skill_tool_trace.some(call => /skill|SKILL[.]md/i.test(call)),
         'Подтверждение автоматического контекста требует результата без отдельного чтения Skill');
     });
 
@@ -361,7 +383,34 @@ try {
       }
     });
 
-    await runCase('vision', async () => {
+    const dismissPreviousConfirmation = () => page.locator('#confirm-dialog').evaluate((dialog) => {
+      if (dialog.open) dialog.close();
+    });
+    const fixtureScript = resolve('tools/vision-fixture.ps1');
+    const consent = (decision) => execFile('powershell.exe', [
+      '-NoProfile', '-NonInteractive', '-Sta', '-File', fixtureScript,
+      '-ConsentPid', String(app.pid), '-ConsentTitle', 'Giga Harness · Передача изображений',
+      '-Decision', decision,
+    ], { windowsHide: true, timeout: 17_000 });
+    const submit = async () => {
+      try {
+        await Promise.all([consent('Yes'), page.locator('#start').click()]);
+      } catch (error) {
+        const notice = await page.locator('#composer-notice').textContent({ timeout: 1_000 }).catch(() => '');
+        throw new Error(notice ? `Vision submission: ${notice}` : String(error.message ?? error));
+      }
+    };
+    const waitForTask = (task) => waitFor(async () => {
+      const boot = await invoke(page, 'bootstrap').catch((error) => {
+        if (String(error).includes('database is locked')) return null;
+        throw error;
+      });
+      const run = boot?.runs.find((entry) => entry.task === task);
+      return run && !['running', 'queued'].includes(run.status) ? run : null;
+    }, 110_000, 'Vision task did not finish');
+
+    await runCase('vision', async (item) => {
+      await dismissPreviousConfirmation();
       const image = await page.evaluate(() => {
         const canvas = document.createElement('canvas');
         canvas.width = canvas.height = 192;
@@ -370,10 +419,138 @@ try {
         ctx.fillRect(0, 0, canvas.width, canvas.height);
         return canvas.toDataURL('image/png');
       });
-      const answer = await invoke(page, 'computer_analyze_snapshot', {
-        image, question: 'What single color fills this image? Reply with just the color in English.',
+      await page.locator('#mode').selectOption('chat');
+      await page.locator('#attachments').setInputFiles({
+        name: 'vision-fixture.png', mimeType: 'image/png',
+        buffer: Buffer.from(image.split(',')[1], 'base64'),
       });
-      assert.match(answer, /\\bgreen\\b/i);
+      await page.locator('#attachment-list summary').click();
+      await page.locator('#attachment-list img').waitFor();
+      const question = 'What single color fills this image? Reply with just the color in English.';
+      await page.locator('#task').fill(question);
+      const before = requests();
+      await Promise.all([
+        consent('No'),
+        assert.rejects(invoke(page, 'start_task', {
+          task: question, mode: 'chat', allowChecks: false, images: [{ data_url: image }],
+        }), /Отправка изображений отменена/),
+      ]);
+      assert.equal(requests(), before, 'Refusing consent still sent a provider request');
+      assert(!(await invoke(page, 'bootstrap')).runs.some((entry) => entry.task === question));
+      item.denial_blocks_network = true;
+      await submit();
+      const chat = await waitForTask(question);
+      done(chat);
+      assert.match(chat.answer, /\bgreen\b/i);
+      assert(!JSON.stringify(chat).includes('data:image/'));
+      item.chat_attachment = true;
+    });
+
+    await runCase('vision-click', async (item) => {
+      await dismissPreviousConfirmation();
+      const directory = await fixture('vision');
+      const boot = await invoke(page, 'bootstrap');
+      await invoke(page, 'save_settings', {
+        settings: { ...boot.settings, workspace: directory, max_steps: 5 },
+      });
+      await page.reload();
+      await page.waitForFunction(() => document.getElementById('workspace-name')?.textContent === 'vision');
+      await installAcceptanceApproval();
+      const fixtureProcess = launch('powershell.exe', ['-NoProfile', '-NonInteractive', '-Sta', '-File', fixtureScript]);
+      try {
+        const title = 'Giga Vision acceptance fixture';
+        await waitFor(async () => (await invoke(page, 'computer_windows'))
+          .find((window) => window.title === title && window.pid === fixtureProcess.pid),
+        15_000, 'The full-screen Vision fixture did not open');
+        await page.locator('#mode').selectOption('computer');
+        await page.locator('#computer-refresh').click();
+        await page.locator('#computer-windows button').filter({ hasText: title }).click();
+        await waitFor(() => page.locator('#computer-scan').isEnabled(), 5_000, 'Window selection did not finish');
+        await page.locator('#computer-screen summary').click();
+        await page.locator('#computer-displays').click();
+        await page.locator('#computer-monitor option').first().waitFor({ state: 'attached', timeout: 8_000 });
+        const monitor = (await invoke(page, 'computer_monitors')).find((entry) => entry.primary);
+        assert(monitor, 'Основной монитор отсутствует');
+        const { x, y, width, height } = monitor;
+        item.fixture_green_bounds = {
+          left: x + Math.round(.61 * width), top: y + Math.round(.20 * height),
+          right: x + Math.round(.85 * width), bottom: y + Math.round(.39 * height),
+        };
+        await page.locator('#computer-capture').click();
+        await page.locator('#computer-image').waitFor();
+        const isolation = await page.locator('#computer-image').evaluate(async (img) => {
+          await img.decode();
+          const canvas = document.createElement('canvas');
+          canvas.width = img.naturalWidth;
+          canvas.height = img.naturalHeight;
+          const ctx = canvas.getContext('2d');
+          ctx.drawImage(img, 0, 0);
+          const { width, height } = canvas;
+          const captured = ctx.getImageData(0, 0, width, height).data;
+          const background = [19, 31, 43];
+          const palette = [
+            { color: [208, 38, 48], left: .13, top: .58 },
+            { color: [26, 176, 67], left: .61, top: .20 },
+            { color: [33, 99, 222], left: .60, top: .61 },
+          ];
+          // Keep the original pixel geometry. Only known synthetic colors in the
+          // expected regions survive. Pixels from other windows are discarded.
+          const scrubbed = ctx.createImageData(width, height);
+          const pixels = scrubbed.data;
+          const blank = [...background, 255];
+          for (let byte = 0; byte < pixels.length; byte += 4) pixels.set(blank, byte);
+          const coverage = palette.map(({ color, left, top }) => {
+            const minX = Math.floor(left * width);
+            const maxX = Math.ceil((left + .24) * width);
+            const minY = Math.floor(top * height);
+            const maxY = Math.ceil((top + .19) * height);
+            const fixturePixel = [...color, 255];
+            let count = 0;
+            for (let y = minY; y < maxY; y += 1) {
+              for (let x = minX; x < maxX; x += 1) {
+                const byte = 4 * (y * width + x);
+                if (!color.every((value, channel) => Math.abs(captured[byte + channel] - value) <= 3)) continue;
+                pixels.set(fixturePixel, byte);
+                count += 1;
+              }
+            }
+            return { count, percent: Math.floor(100 * count / ((maxX - minX) * (maxY - minY))) };
+          });
+          const safe = coverage.every(({ count, percent }) => count > 1000 && percent >= 85);
+          if (safe) {
+            ctx.putImageData(scrubbed, 0, 0);
+            img.src = canvas.toDataURL('image/png');
+            await img.decode();
+          }
+          return {
+            safe, width, height, coverage,
+            masked_pixels: width * height - coverage.reduce((sum, entry) => sum + entry.count, 0),
+          };
+        });
+        item.privacy_isolation = isolation;
+        assert(isolation.safe, 'Снимок не подтвердил видимость всех синтетических областей. Передача остановлена.');
+        item.isolated_monitor_capture = true;
+
+        await page.locator('#computer-attach-snapshot').click();
+        await page.locator('#attachment-list summary').filter({ hasText: 'Снимок монитора' }).waitFor();
+        const task = 'На приложенном снимке три цветных прямоугольника без текста. Нажми в центре зелёного прямоугольника в выбранном тестовом окне. Используй изображение и физические координаты компьютерного инструмента: action=input, input.type=click. Не вызывай inspect или invoke. После успешного нажатия заверши задачу.';
+        await page.locator('#task').fill(task);
+        await submit();
+        const run = await waitForTask(task);
+        item.computer_results = run.events.filter((event) => ['tool', 'result', 'error'].includes(event.kind))
+          .slice(-10).map(({ kind, text }) => ({ kind, text: text.slice(0, 360) }));
+        done(run);
+        const outcome = await waitFor(async () => (await invoke(page, 'computer_windows')).find((window) =>
+          /^Giga Vision acceptance result (green|red|blue|outside)$/.test(window.title)
+          && window.pid === fixtureProcess.pid), 1_500, 'No click received').catch(() => undefined);
+        item.fixture_click = outcome?.title.split(' ').at(-1) ?? 'unchanged';
+        assert.equal(item.fixture_click, 'green', 'Визуальный клик не попал в зелёный прямоугольник');
+        assert(run.events.some((event) => event.kind === 'result' && event.text.includes('Действие в выбранном окне выполнено')));
+        assert(!JSON.stringify(run).includes('data:image/'));
+        item.visual_click = true;
+      } finally {
+        fixtureProcess.kill();
+      }
     });
   }
 
@@ -383,6 +560,7 @@ try {
       { type: 'expect_text', selector: '#count', text: '0' },
       { type: 'click', selector: '#increment' },
       { type: 'expect_text', selector: '#count', text: '1' },
+      { type: 'dom', selector: '#count' },
     ];
     const run = await runDesktop(page, 'Создай минимальный сайт локального счётчика. Файлы index.html и counter.js, без зависимостей. В main заголовок «Счётчик», кнопка #increment и output #count, исходно 0, после клика 1. Загрузи counter.js через script src. Когда файлы готовы, вызови Browser Use с аргументами ' + JSON.stringify({ steps: counterSteps }) + '. Затем завершай.', {
       directory: site, browserUse: true,
@@ -397,7 +575,8 @@ try {
       await fixturePage.locator('#increment').click();
       assert.equal(await fixturePage.locator('#count').textContent(), '1');
       item.browser_tool = item.browser_results.some((report) =>
-        orderedBrowserSteps(report, counterSteps.map((step) => step.type)));
+        orderedBrowserSteps(report, counterSteps.map((step) => step.type)) &&
+        report.steps.at(-1)?.type === 'dom' && report.steps.at(-1)?.text === '1');
       assert(item.browser_tool, 'Модель не подтвердила сайт через Browser Use');
     } finally {
       await browserCheck.close();
@@ -498,6 +677,7 @@ try {
     }
   });
   assert(results.length, 'Неизвестный сценарий приёмки');
+  assert([...only].every(name => results.some(result => result.name === name)), 'Один из запрошенных сценариев недоступен');
   process.exitCode = results.every((item) => item.passed) ? 0 : 1;
 } finally {
   if (browser) await browser.close().catch(() => undefined);

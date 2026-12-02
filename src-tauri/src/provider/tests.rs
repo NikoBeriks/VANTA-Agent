@@ -8,6 +8,82 @@ const KEY: &str = "test-key-not-a-secret";
 type FixtureReply = (&'static str, &'static str, &'static str);
 
 #[tokio::test]
+async fn desktop_vision_sends_multipart_without_storing_the_input_pixels() {
+    use crate::{
+        agent::{self, Execution, Mode},
+        store::{Run, Settings, Store},
+        vision::{ImageInput, Images},
+    };
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use tokio_util::sync::CancellationToken;
+
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::open(temp.path().join("state.db")).unwrap();
+    let (base, requests) = http_fixture(vec![(
+        "200 OK",
+        "Content-Type: application/json\r\n",
+        r#"{"choices":[{"message":{"content":"green"},"finish_reason":"stop"}]}"#,
+    )]);
+    let provider = fixture_provider(Source::Studio, base);
+    let settings = Settings {
+        source: Source::Studio,
+        model: "GigaChat-4-708B-A41B".into(),
+        options: Options {
+            streaming: false,
+            ..Options::default()
+        },
+        ..Settings::default()
+    };
+    let mut png = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut png, 2, 1);
+        encoder.set_color(png::ColorType::Rgb);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&[0, 128, 0, 0, 128, 0]).unwrap();
+        writer.finish().unwrap();
+    }
+    let images = Images::prepare(vec![ImageInput {
+        data_url: format!("data:image/png;base64,{}", STANDARD.encode(png)),
+        monitor: None,
+    }])
+    .unwrap();
+    let execution = Execution {
+        images,
+        ..Execution::current_process(false).unwrap()
+    };
+    let run = Run::new("What color is shown?".into(), Mode::Chat, String::new());
+    let run = agent::execute(
+        &store,
+        run,
+        &settings,
+        provider,
+        execution,
+        CancellationToken::new(),
+        &mut |_| {},
+    )
+    .await;
+    assert_eq!(run.status, "done");
+    assert_eq!(run.answer, "green");
+    let request = received(&requests);
+    let body: Value = serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+    let content = &body["messages"][1]["content"];
+    assert_eq!(content[0]["text"], "What color is shown?");
+    assert_eq!(content[1]["type"], "image_url");
+    let url = content[1]["image_url"]["url"].as_str().unwrap();
+    assert!(url.starts_with("data:image/png;base64,"));
+    let saved = serde_json::to_string(&store.get_run(&run.id).unwrap()).unwrap();
+    assert!(!saved.contains(url));
+    assert!(!saved.contains("image_url"));
+    assert!(completion_body(
+        &settings.model,
+        body["messages"].as_array().unwrap(),
+        Source::Custom,
+        &settings.options
+    )
+    .is_err());
+}
+
+#[tokio::test]
 async fn malformed_native_calls_switch_once_to_text_without_executing_them() {
     use crate::{
         agent::{self, Execution, Mode},
@@ -536,7 +612,7 @@ fn model_capabilities_reflect_tools_reasoning_and_vision() {
     let g4 = model_capabilities(Source::Studio, "GigaChat-4-708B-A41B", true);
     assert!(g4.supports_tools);
     assert!(g4.supports_reasoning);
-    assert!(!g4.supports_vision);
+    assert!(g4.supports_vision);
 
     let omni = model_capabilities(Source::Studio, "GigaChat-3.5-Omni-435B-A28B", true);
     assert!(omni.supports_vision);

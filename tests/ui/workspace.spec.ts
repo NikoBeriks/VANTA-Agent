@@ -11,16 +11,22 @@ test.beforeEach(async ({ page }) => {
       },
       connected: true,
       models: ['test-model'],
+      vision_models: scenario === 'vision' ? ['test-model'] : [],
       runs: [],
     };
     let respond: ((e: unknown) => void) | undefined;
     let callbackId = 0;
     let maximized = false;
+    let minimized = false;
     let studioKeys = scenario === 'keys' ? [{
       id: 'existing', name: 'Основной профиль', is_primary: true, checked_at: 1700000000,
       requests: 17, failed_requests: 1, tokens: 2000, usage_reports: 16, cooldown_until: null,
     }] : [];
     if (scenario === 'keys') seed.settings.source = 'studio';
+    if (scenario === 'vision') {
+      seed.settings.source = 'studio';
+      seed.models.push('text-model');
+    }
     const callbacks = new Map<number, (e: unknown) => void>();
     Object.defineProperty(window, '__TAURI_INTERNALS__', { value: {
       metadata: { currentWindow: { label: 'main' } },
@@ -31,7 +37,7 @@ test.beforeEach(async ({ page }) => {
       invoke: async (name: string, args: Record<string, unknown> = {}) => {
         switch (name) {
           case 'plugin:event|listen':
-            respond = callbacks.get(Number(args.handler));
+            if (args.event === 'giga:event') respond = callbacks.get(Number(args.handler));
             return 1;
           case 'bootstrap': return seed;
           case 'save_settings':
@@ -51,6 +57,8 @@ test.beforeEach(async ({ page }) => {
             studioKeys = [...studioKeys, { id: 'new-key', name: String(args.name), is_primary: false, checked_at: 1700000000, requests: 1, failed_requests: 0, tokens: 0, usage_reports: 0, cooldown_until: null }];
             return studioKeys;
           case 'plugin:window|is_maximized': return maximized;
+          case 'plugin:window|is_minimized': return minimized;
+          case 'plugin:window|minimize': minimized = true; return;
           case 'plugin:window|toggle_maximize': maximized = !maximized; return;
           case 'git_view': return '## main';
           case 'computer_windows':
@@ -65,6 +73,12 @@ test.beforeEach(async ({ page }) => {
             return;
           case 'computer_clear': return;
           case 'start_task':
+            if (scenario === 'vision') {
+              const images = args.images as { data_url: string }[];
+              if (args.task !== 'Describe the color' || images?.length !== 1 || !images[0].data_url.startsWith('data:image/png;base64,')) {
+                throw Error('Wrong multipart submission');
+              }
+            }
             if (scenario === 'keys' && args.studioKeyId !== 'new-key') throw Error('Wrong selected key ID');
             if (scenario === 'handoff' && (!args.allowComputer || !args.allowBrowser || !args.allowMcp)) throw Error('Missing explicit tool permissions');
             const emit = (kind: string, text: string) => respond?.({ payload: { id: 'test-1', kind, text } });
@@ -97,6 +111,32 @@ test.beforeEach(async ({ page }) => {
       },
     } });
   });
+});
+
+test('vision composer previews images and requires an image-capable model', async ({ page }) => {
+  await page.goto('/?scenario=vision');
+  const image = await page.evaluate(() => {
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = 32;
+    const pixels = canvas.getContext('2d')!;
+    pixels.fillStyle = '#008000';
+    pixels.fillRect(0, 0, canvas.width, canvas.height);
+    return canvas.toDataURL('image/png').split(',')[1];
+  });
+  await page.locator('#attachments').setInputFiles({
+    name: 'fixture.png', mimeType: 'image/png', buffer: Buffer.from(image, 'base64'),
+  });
+  await page.locator('#attachment-list summary').click();
+  await expect(page.getByRole('img', { name: 'fixture.png' })).toBeVisible();
+  await page.locator('#mode').selectOption('chat');
+  await page.locator('#model').selectOption('text-model');
+  await page.locator('#task').fill('Describe the color');
+  await page.locator('#start').click();
+  await expect(page.locator('#composer-notice')).toContainText('модель AI Studio с пометкой');
+  await page.locator('#model').selectOption({ label: 'test-model · изображения' });
+  await page.locator('#start').click();
+  await expect(page.locator('#feed')).toContainText('Тестовый результат');
+  await expect(page.locator('#attachment-list')).toBeHidden();
 });
 
 test('budget pause exposes progress, tool output and resumes the same run', async ({ page }) => {
@@ -161,6 +201,19 @@ test('window controls and themed picker retain keyboard interaction', async ({ p
   await page.keyboard.press('ArrowDown');
   await page.keyboard.press('Enter');
   await expect(picker).toHaveValue('chat');
+});
+
+test('native window minimization stops Frost rendering while the page is visible', async ({ page }) => {
+  await page.goto('/');
+  await page.getByRole('button', { name: 'Настройки', exact: true }).click();
+  await page.getByRole('button', { name: 'Оформление', exact: true }).click();
+  await page.getByRole('button', { name: 'Frost Edition' }).click();
+  await page.keyboard.press('Escape');
+  await expect(page.locator('#frost-snow')).toBeVisible();
+  await page.getByRole('button', { name: 'Свернуть', exact: true }).click();
+  await expect(page.locator('html')).toHaveAttribute('data-window-hidden', 'true');
+  await expect(page.locator('#frost-snow')).toHaveCount(0);
+  expect(await page.evaluate(() => document.hidden)).toBe(false);
 });
 
 test('selected test window is handed to one agent run explicitly', async ({ page }) => {

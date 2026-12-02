@@ -5,6 +5,7 @@ pub mod extensions;
 pub mod mcp;
 pub mod provider;
 pub mod store;
+pub mod vision;
 pub mod workspace;
 
 #[cfg(windows)]

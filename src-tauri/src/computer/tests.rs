@@ -127,7 +127,7 @@ fn captures_a_real_bmp_from_each_monitor() {
         let height = i32::from_le_bytes(bmp[22..26].try_into().unwrap()).abs();
         assert_eq!(bmp.len(), 54 + (width * height * 4) as usize);
         assert!(width <= monitor.width && height <= monitor.height);
-        assert!(bmp[54..].chunks_exact(4).any(|pixel| pixel[..3] != [0; 3]));
+        assert!(bmp[54..].as_chunks::<4>().0.iter().any(|pixel| pixel[..3] != [0; 3]));
     }
     println!("Captured {} Windows monitor(s)", monitors.len());
 }

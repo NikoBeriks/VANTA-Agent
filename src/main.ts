@@ -5,6 +5,7 @@ import { byId, fillIcons, icon, make, readLocal, writeLocal } from './dom';
 import { initTheme, themeAction } from './theme';
 import { clearComputerTarget, computerTarget, initComputer, openComputer } from './computer';
 import { initWindow } from './window';
+import { maxImageAttachments, readVisionFile, type VisionInput } from './vision';
 import { chosenStudioKey, clearStudioKeyForm, initStudioKeys, refreshStudioKeys, updateKeyPicker } from './studio-keys';
 import { clearSelectedSkills, getExcludedSkills, getSelectedSkills, initExtensionsUi, refreshExtensionsSection, refreshMcpSection, scheduleSkillRoute } from './extensions';
 
@@ -35,8 +36,8 @@ type PlanStep = { title: string; status: string };
 type Progress = { steps_used?: number; max_steps?: number; steps_remaining?: number; token_limit?: number; tokens?: number; estimated_tokens?: number; tokens_used?: number; tokens_remaining?: number };
 type RunAccess = { allow_checks?: boolean; allow_commands?: boolean; allow_git_write?: boolean };
 type Run = Progress & RunAccess & { id: string; task: string; mode: Mode; status: string; answer: string; events: RunEvent[]; changed_files?: string[]; stop_reason?: string; studio_key_id?: string | null; plan?: PlanStep[]; structured_plan?: boolean };
-type Boot = { settings: Settings; runs: Run[]; connected: boolean; models?: string[] };
-type Attachment = { name: string; text: string };
+type Boot = { settings: Settings; runs: Run[]; connected: boolean; models?: string[]; vision_models?: string[] };
+type Attachment = { name: string; text: string } | { name: string; image: VisionInput };
 
 const sources: Record<Source, string> = { studio: 'AI Studio', developers: 'Developers', custom: 'Совместимый API', mock: 'Тестовый провайдер' };
 const modes: Record<Mode, string> = { chat: 'Чат', plan: 'План', agent: 'Агент', review: 'Проверка', computer: 'Компьютер' };
@@ -111,6 +112,7 @@ let answerFrame = 0;
 let providerSource: Source = 'studio';
 let pinned = new Set(readLocal<string[]>('pinned', []));
 let attachments: Attachment[] = [];
+let visionModels = new Set<string>();
 const narrowInspector = window.matchMedia('(max-width: 850px)');
 const mobileNav = window.matchMedia('(max-width: 610px)');
 let mobileNavOpen = false;
@@ -205,7 +207,7 @@ function renderModels() {
   modelField.replaceChildren();
   const list = [...new Set([settings.model, ...models].filter(Boolean))];
   for (const model of list) {
-    const option = make('option', '', model);
+    const option = make('option', '', visionModels.has(model) ? model + ' · изображения' : model);
     option.value = model;
     modelField.append(option);
   }
@@ -495,8 +497,9 @@ async function connect(source: Source) {
   const scope = source === 'developers' ? scopeField.value : fallback.scope;
   const customBaseUrl = source === 'custom' ? customBaseField.value.trim() : undefined;
   try {
-    const reply = await invoke<{ models: string[]; recommended: string }>('connect', { source, key, scope, customBaseUrl });
+    const reply = await invoke<{ models: string[]; recommended: string; vision_models?: string[] }>('connect', { source, key, scope, customBaseUrl });
     models = reply.models;
+    visionModels = new Set(reply.vision_models);
     settings = { ...settings, source, model: reply.recommended, scope, custom_base_url: customBaseUrl ?? settings.custom_base_url };
     connected = true;
     keyField.value = '';
@@ -582,7 +585,14 @@ function renderAttachments() {
     const preview = make('details', 'attachment-preview');
     const title = make('summary', '', attachment.name);
     title.title = 'Предпросмотр содержимого';
-    preview.append(title, make('pre', '', attachment.text));
+    if ('image' in attachment) {
+      const image = make('img', 'attachment-image');
+      image.alt = attachment.name;
+      image.src = attachment.image.data_url;
+      preview.append(title, image);
+    } else {
+      preview.append(title, make('pre', '', attachment.text));
+    }
     const remove = button('', 'remove-attachment', 'close');
     remove.classList.add('icon-button');
     remove.dataset.index = String(index);
@@ -590,6 +600,15 @@ function renderAttachments() {
     chip.append(icon('file'), preview, remove);
     list.append(chip);
   });
+}
+
+function addAttachments(next: Attachment[]) {
+  const all = [...attachments, ...next];
+  if (all.length > 4 || all.filter((file) => 'image' in file).length > maxImageAttachments) {
+    throw new Error('Доступно до четырёх вложений, из них до двух изображений');
+  }
+  attachments = all;
+  renderAttachments();
 }
 
 type Continuation = { extraSteps?: number; extraTokens?: number; continuationNote?: string };
@@ -633,7 +652,15 @@ async function startRun(resumeId?: string, continuation: Continuation = {}) {
     byId('workspace-button').focus();
     return;
   }
-  const context = (!resumeId && attachments.length) ? '\n\n--- Контекст из приложенных файлов ---\n' + attachments.map(({ name, text }) => '[' + name + ']\n' + text).join('\n\n') : '';
+  const files = resumeId ? [] : attachments;
+  const images = files.flatMap((file) => 'image' in file ? [file.image] : []);
+  if (images.length && !visionModels.has(settings.model)) {
+    showNotice('composer-notice', 'Выберите модель AI Studio с пометкой «изображения»', true);
+    modelField.focus();
+    return;
+  }
+  const attachedText = files.flatMap((file) => 'text' in file ? ['[' + file.name + ']\n' + file.text] : []);
+  const context = attachedText.length ? '\n\n--- Контекст из приложенных файлов ---\n' + attachedText.join('\n\n') : '';
   const task = input + context;
   if (!resumeId && task.length > 16000) {
     showNotice('composer-notice', 'Задание и файлы вместе должны занимать до 16 000 символов', true);
@@ -669,6 +696,7 @@ async function startRun(resumeId?: string, continuation: Continuation = {}) {
       confirmInteractive: true,
       selectedSkills: resumeId ? undefined : getSelectedSkills(),
       excludedSkills: resumeId ? undefined : getExcludedSkills(),
+      ...(images.length ? { images } : {}),
       ...(resumeId ? { resumeId, ...continuation } : { studioKeyId }),
     });
     if (resumeId && resumeDialog.open) resumeDialog.close();
@@ -1108,19 +1136,22 @@ onboarding.addEventListener('close', () => writeLocal('onboarded', true));
 attachmentsField.addEventListener('change', async () => {
   const files = Array.from(attachmentsField.files ?? []);
   attachmentsField.value = '';
-  if (attachments.length + files.length > 4 || files.some((file) => file.size > 12000)) {
-    toast('Доступно до четырёх текстовых файлов по 12 КБ', true);
+  if (attachments.length + files.length > 4) {
+    toast('Доступно до четырёх вложений', true);
     return;
   }
   try {
-    const next = await Promise.all(files.map(async (file) => {
+    const next = await Promise.all(files.map(async (file): Promise<Attachment> => {
+      const name = file.name.replace(/[\r\n]/g, ' ');
+      if (['image/png', 'image/jpeg'].includes(file.type) || /\.(?:png|jpe?g)$/i.test(name)) {
+        return { name, image: await readVisionFile(file) };
+      }
+      if (file.size > 12000) throw new Error('Текстовый файл должен занимать до 12 КБ');
       const text = await file.text();
       if (text.includes('\u0000') || /\ufffd/.test(text)) throw new Error('Вложения должны быть текстом в UTF-8');
-      return { name: file.name.replace(/[\r\n]/g, ' '), text };
+      return { name, text };
     }));
-    attachments.push(...next);
-    renderAttachments();
-    toast('Текст вложений будет передан провайдеру вместе с заданием');
+    addAttachments(next);
   } catch (error) {
     toast(describe(error), true);
   }
@@ -1173,17 +1204,20 @@ async function init() {
   initTheme();
   initExtensionsUi();
   taskField.addEventListener('input', () => scheduleSkillRoute(taskField.value, settings.workspace));
-  initComputer((title) => {
+  initComputer((title, image) => {
+    if (image) addAttachments([{ name: 'Снимок монитора', image }]);
     if (title) modeField.value = 'agent';
+    else if (image && modeField.value === 'computer') modeField.value = 'chat';
     allowComputer.checked = Boolean(title);
     renderStatus();
-    if (title) taskField.focus();
-  });
+    if (title || image) taskField.focus();
+  }, () => visionModels.has(settings.model));
   initStudioKeys(async () => {
     const boot = await invoke<Boot>('bootstrap');
     settings = boot.settings;
     connected = boot.connected;
     models = boot.models ?? [];
+    visionModels = new Set(boot.vision_models);
     renderModels();
     renderStatus();
   });
@@ -1203,6 +1237,7 @@ async function init() {
     settings = boot.settings;
     connected = boot.connected;
     models = boot.models ?? [];
+    visionModels = new Set(boot.vision_models);
     runs = boot.runs;
     activeId = runs.find((run) => run.status === 'running')?.id;
     renderModels();
