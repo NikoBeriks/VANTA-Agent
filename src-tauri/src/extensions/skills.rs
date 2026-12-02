@@ -1252,4 +1252,52 @@ mod tests {
             import_skill_from_folder(&store, junction.join("nested").to_str().unwrap()).is_err()
         );
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn legacy_skill_does_not_read_through_a_profile_junction() {
+        let temp = tempfile::tempdir().unwrap();
+        let profile = temp.path().join("profile");
+        let store = Store::open(profile.join("state.sqlite3")).unwrap();
+        let skill = temp.path().join("skill");
+        fs::create_dir(&skill).unwrap();
+        fs::write(skill.join("SKILL.md"), "# Safe skill").unwrap();
+        let record = import_skill_from_folder(&store, skill.to_str().unwrap()).unwrap();
+
+        let external = temp.path().join("external");
+        let external_skill = external.join("skills").join(&record.id);
+        fs::create_dir_all(&external_skill).unwrap();
+        fs::write(external_skill.join("SKILL.md"), "Outside the profile").unwrap();
+        let status = std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(profile.join("extensions"))
+            .arg(&external)
+            .output()
+            .unwrap();
+        assert!(status.status.success());
+        store
+            .connection()
+            .unwrap()
+            .execute_batch(
+                "DELETE FROM extension_skill_assets;
+             UPDATE extension_skills SET install_dir='legacy';",
+            )
+            .unwrap();
+        assert!(read_skill_detail(&store, &record.id, None).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "требуется возможность создания NTFS symlink"]
+    fn import_excludes_a_symbolic_skill_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::open(temp.path().join("profile/state.sqlite3")).unwrap();
+        let folder = temp.path().join("skill");
+        fs::create_dir(&folder).unwrap();
+        let outside = temp.path().join("outside.md");
+        fs::write(&outside, "# Outside").unwrap();
+        std::os::windows::fs::symlink_file(outside, folder.join("SKILL.md")).unwrap();
+        assert!(import_skill_from_folder(&store, folder.to_str().unwrap()).is_err());
+        assert!(list_skills(&store, None).unwrap().is_empty());
+    }
 }
