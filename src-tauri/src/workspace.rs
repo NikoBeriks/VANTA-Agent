@@ -147,64 +147,69 @@ impl Workspace {
         Ok(output)
     }
 
-    pub fn skill(&self, call: &Call) -> Result<String, String> {
-        const DIRECTORIES: &[&str] = &[".agents/skills", ".codex/skills", ".giga/skills"];
-        fn valid_name(name: &str) -> bool {
-            !name.is_empty()
-                && name.len() <= 64
-                && name
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-        }
+    const SKILL_DIRECTORIES: &[&str] = &[".agents/skills", ".codex/skills", ".giga/skills"];
 
+    fn valid_skill_name(name: &str) -> bool {
+        !name.is_empty()
+            && name.len() <= 64
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    }
+
+    pub(crate) fn skill_names(&self) -> Result<std::collections::BTreeSet<String>, String> {
+        let mut skills = std::collections::BTreeSet::new();
+        for directory in Self::SKILL_DIRECTORIES {
+            let Ok(parent) = self.inner.resolve(directory, false) else {
+                continue;
+            };
+            if parent.kind()? != Some(paths::Kind::Directory) {
+                continue;
+            }
+            for entry in fs::read_dir(&parent.path).map_err(safe_io)?.take(100) {
+                let name = entry.map_err(safe_io)?.file_name();
+                let Some(name) = name.to_str().filter(|name| Self::valid_skill_name(name)) else {
+                    continue;
+                };
+                let path = format!("{directory}/{name}/SKILL.md");
+                if let Ok(file) = self.inner.resolve(&path, false) {
+                    if file.kind().ok().flatten() == Some(paths::Kind::File) {
+                        skills.insert(name.to_owned());
+                    }
+                }
+            }
+        }
+        Ok(skills)
+    }
+
+    pub(crate) fn read_skill(&self, name: &str) -> Result<String, String> {
+        if !Self::valid_skill_name(name) {
+            return Err("Недопустимое имя Skill.".into());
+        }
+        for directory in Self::SKILL_DIRECTORIES {
+            let path = format!("{directory}/{name}/SKILL.md");
+            if let Ok(file) = self.inner.resolve(&path, false) {
+                if file.kind()? == Some(paths::Kind::File) {
+                    let text = read_text(&file.path)?;
+                    let end = text.floor_char_boundary(text.len().min(MAX_OUTPUT));
+                    let mut result = text[..end].to_owned();
+                    if end < text.len() {
+                        result
+                            .push_str("\n[Вывод сокращён. Используйте read для следующих строк.]");
+                    }
+                    return Ok(format!("{path}\n{result}"));
+                }
+            }
+        }
+        Err("Skill с этим именем отсутствует в рабочей папке.".into())
+    }
+
+    pub fn skill(&self, call: &Call) -> Result<String, String> {
         match call.text("action")? {
             "list" => {
-                let mut skills = std::collections::BTreeSet::new();
-                for directory in DIRECTORIES {
-                    let Ok(parent) = self.inner.resolve(directory, false) else {
-                        continue;
-                    };
-                    if parent.kind()? != Some(paths::Kind::Directory) {
-                        continue;
-                    }
-                    for entry in fs::read_dir(&parent.path).map_err(safe_io)?.take(100) {
-                        let name = entry.map_err(safe_io)?.file_name();
-                        let Some(name) = name.to_str().filter(|name| valid_name(name)) else {
-                            continue;
-                        };
-                        let path = format!("{directory}/{name}/SKILL.md");
-                        if let Ok(file) = self.inner.resolve(&path, false) {
-                            if file.kind().ok().flatten() == Some(paths::Kind::File) {
-                                skills.insert(name.to_owned());
-                            }
-                        }
-                    }
-                }
-                Ok(serde_json::to_string(&skills).map_err(|error| error.to_string())?)
+                serde_json::to_string(&self.skill_names()?).map_err(|error| error.to_string())
             }
-            "read" => {
-                let name = call.text("name")?;
-                if !valid_name(name) {
-                    return Err("Недопустимое имя Skill.".into());
-                }
-                for directory in DIRECTORIES {
-                    let path = format!("{directory}/{name}/SKILL.md");
-                    if let Ok(file) = self.inner.resolve(&path, false) {
-                        if file.kind()? == Some(paths::Kind::File) {
-                            let text = read_text(&file.path)?;
-                            let end = text.floor_char_boundary(text.len().min(MAX_OUTPUT));
-                            let mut result = text[..end].to_owned();
-                            if end < text.len() {
-                                result.push_str(
-                                    "\n[Вывод сокращён. Используйте read для следующих строк.]",
-                                );
-                            }
-                            return Ok(format!("{path}\n{result}"));
-                        }
-                    }
-                }
-                Err("Skill с этим именем отсутствует в рабочей папке.".into())
-            }
+            "read" => self.read_skill(call.text("name")?),
             _ => Err("Доступные операции Skill: list и read.".into()),
         }
     }
