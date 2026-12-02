@@ -1,6 +1,18 @@
 use crate::{
-    agent::Mode,
-    store::{PermissionProfile, Store},
+    agent::{Execution, Mode},
+    extensions::{
+        api_budget::{ApiBudgetConfig, ApiBudgetManager},
+        collaboration::{IsolatedWorkspace, ResourceLockManager},
+        contracts,
+        hooks_engine::HooksEngine,
+        plugin_runtime::{min_profile, PluginRuntime},
+        subagent_runtime::{
+            get_builtin_profile, SubagentRuntime, SubagentServices, SubagentStatus,
+            SubagentTaskRequest,
+        },
+    },
+    provider::Provider,
+    store::{PermissionProfile, Settings, Store},
 };
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -8,6 +20,7 @@ use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     future::Future,
+    path::Path,
     pin::Pin,
     sync::Arc,
     time::{Instant, SystemTime, UNIX_EPOCH},
@@ -114,8 +127,20 @@ pub struct WorkflowRunState {
     pub tokens_used: u64,
     pub max_tokens: u64,
     pub checkpoints: BTreeMap<String, StepCheckpoint>,
+    #[serde(default)]
+    pub approved_steps: BTreeSet<String>,
     pub created_at: i64,
     pub updated_at: i64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct WorkflowLogEntry {
+    pub id: i64,
+    pub instance_id: String,
+    pub step_id: Option<String>,
+    pub level: String,
+    pub message: String,
+    pub created_at: i64,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -738,6 +763,108 @@ impl WorkflowEngine {
         guard.insert(instance_id.to_string());
     }
 
+    pub fn list_runs(&self) -> Result<Vec<WorkflowRunState>, String> {
+        let db = self.store.connection()?;
+        let mut stmt = db
+            .prepare("SELECT state_json FROM workflow_runs ORDER BY updated_at DESC LIMIT 50")
+            .map_err(|e| format!("Ошибка чтения списка workflow: {e}"))?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for row in rows.flatten() {
+            if let Ok(state) = serde_json::from_str::<WorkflowRunState>(&row) {
+                out.push(state);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn list_logs(&self, instance_id: &str, limit: usize) -> Result<Vec<WorkflowLogEntry>, String> {
+        let db = self.store.connection()?;
+        let cap = i64::try_from(limit.clamp(1, 500)).unwrap_or(100);
+        let mut stmt = db
+            .prepare("SELECT id, instance_id, step_id, level, message, created_at FROM workflow_logs WHERE instance_id=?1 ORDER BY id DESC LIMIT ?2")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![instance_id, cap], |r| {
+                Ok(WorkflowLogEntry {
+                    id: r.get(0)?,
+                    instance_id: r.get(1)?,
+                    step_id: r.get(2)?,
+                    level: r.get(3)?,
+                    message: r.get(4)?,
+                    created_at: r.get(5)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(rows.flatten().collect())
+    }
+
+    pub fn approve_step(&self, instance_id: &str, step_id: &str) -> Result<WorkflowRunState, String> {
+        let Some((def, mut state)) = self.load_run(instance_id)? else {
+            return Err("Запуск workflow не найден".into());
+        };
+        if !def.steps.iter().any(|s| s.id == step_id) {
+            return Err(format!("Шаг '{step_id}' не найден в workflow"));
+        }
+        state.approved_steps.insert(step_id.to_string());
+        state.updated_at = now_epoch();
+        self.save_run(&def, &state)?;
+        self.log(instance_id, Some(step_id), "info", "Шаг подтверждён оператором");
+        Ok(state)
+    }
+
+    pub fn resolve_definition(&self, workflow_id: &str) -> Option<WorkflowDefinition> {
+        if let Some(def) = builtin_workflows().into_iter().find(|w| w.id == workflow_id) {
+            return Some(def);
+        }
+        if let Ok(bundle) = contracts::list_contracts(&self.store) {
+            if let Some(spec) = bundle
+                .workflows
+                .into_iter()
+                .find(|w| w.enabled && w.id == workflow_id)
+            {
+                let mut prev: Option<String> = None;
+                let steps = spec
+                    .steps
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, s)| {
+                        let id = format!("step_{}", idx + 1);
+                        let depends_on = prev.iter().cloned().collect();
+                        prev = Some(id.clone());
+                        WorkflowStep {
+                            id,
+                            title: s.title,
+                            prompt: s.prompt,
+                            mode: s.mode.or(Some(spec.mode)),
+                            role: None,
+                            depends_on,
+                            condition: StepCondition::Always,
+                            max_retries: 0,
+                            on_failure: FailurePolicy::FailWorkflow,
+                            requires_approval: false,
+                            token_budget: None,
+                            tool_hints: vec![],
+                        }
+                    })
+                    .collect();
+                return Some(WorkflowDefinition {
+                    id: spec.id,
+                    name: spec.name,
+                    description: spec.description,
+                    mode: spec.mode,
+                    permission_profile: spec.permission_profile,
+                    max_tokens: default_workflow_budget(),
+                    max_parallel: 1,
+                    steps,
+                });
+            }
+        }
+        None
+    }
+
     pub fn load_run(&self, instance_id: &str) -> Result<Option<(WorkflowDefinition, WorkflowRunState)>, String> {
         let db = self.store.connection()?;
         let row = db
@@ -833,6 +960,7 @@ impl WorkflowEngine {
             tokens_used: 0,
             max_tokens: def.max_tokens,
             checkpoints,
+            approved_steps: BTreeSet::new(),
             created_at: now,
             updated_at: now,
         };
@@ -946,13 +1074,15 @@ impl WorkflowEngine {
 
             // User approval gate for steps that require approval
             for step in &batch {
-                if step.requires_approval {
+                if step.requires_approval && !state.approved_steps.contains(&step.id) {
                     let approved = if let Some(cb) = &approval {
                         cb(instance_id.to_string(), step.clone()).await
                     } else {
                         false
                     };
-                    if !approved {
+                    if approved {
+                        state.approved_steps.insert(step.id.clone());
+                    } else {
                         state.status = WorkflowStatus::WaitingApproval;
                         state.updated_at = now_epoch();
                         self.save_run(def, &state)?;
@@ -1072,7 +1202,7 @@ impl WorkflowEngine {
     }
 
     fn condition_met(&self, cond: &StepCondition, state: &WorkflowRunState) -> bool {
-        match cond {
+        let cond_met = match cond {
             StepCondition::Always => true,
             StepCondition::OnSuccess { step_id } => state
                 .checkpoints
@@ -1090,7 +1220,146 @@ impl WorkflowEngine {
                 .and_then(|c| c.output.as_deref())
                 .map(|out| out.to_lowercase().contains(&text.to_lowercase()))
                 .unwrap_or(false),
+        };
+        cond_met
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_with_subagents(
+        &self,
+        instance_id: &str,
+        def: &WorkflowDefinition,
+        task: &str,
+        settings: &Settings,
+        execution: &Execution,
+        provider: Provider,
+        approval: Option<ApprovalCallback>,
+        cancel: CancellationToken,
+    ) -> Result<WorkflowRunState, String> {
+        let subagents = Arc::new(SubagentRuntime::new(self.store.clone())?);
+        let hooks = Arc::new(HooksEngine::new(self.store.clone())?);
+        let plugins = Arc::new(PluginRuntime::new(self.store.clone())?);
+        let locks = Arc::new(ResourceLockManager::new());
+
+        let mut wf_settings = settings.clone();
+        wf_settings.permission_profile = min_profile(def.permission_profile, settings.permission_profile);
+        let parallel = def.max_parallel > 1;
+        let budget_mgr = Arc::new(ApiBudgetManager::new(ApiBudgetConfig {
+            total_token_budget: def.max_tokens.min(settings.token_limit.max(def.max_tokens)),
+            max_concurrency: if parallel { def.max_parallel.clamp(1, 4) } else { 1 },
+            rpm_limit: 20,
+            ..ApiBudgetConfig::default()
+        }));
+        for step in &def.steps {
+            let _ = budget_mgr.allocate_subagent_budget(
+                &step.id,
+                step.token_budget.unwrap_or(def.max_tokens),
+            );
         }
+
+        let base_execution = execution.clone();
+        let base_provider = provider.clone();
+        let executor: StepExecutor = Arc::new(move |input, step_cancel| {
+            let subagents = subagents.clone();
+            let hooks = hooks.clone();
+            let plugins = plugins.clone();
+            let locks = locks.clone();
+            let budget_mgr = budget_mgr.clone();
+            let s_clone = wf_settings.clone();
+            let e_clone = base_execution.clone();
+            let p_clone = base_provider.clone();
+
+            Box::pin(async move {
+                let role_id = input.step.role.as_deref().unwrap_or("senior_developer");
+                let mut profile = subagents
+                    .resolve_profile(role_id)
+                    .or_else(|| get_builtin_profile("senior_developer"))
+                    .ok_or_else(|| "Профиль субагента не найден".to_string())?;
+                if let Some(m) = input.step.mode {
+                    profile.mode = m;
+                }
+                let effective_profile =
+                    min_profile(profile.permission_profile, s_clone.permission_profile);
+                let isolate = parallel
+                    && profile.mode == Mode::Agent
+                    && effective_profile != PermissionProfile::ReadOnly;
+                let iso = if isolate {
+                    Some(IsolatedWorkspace::create_temp_copy(Path::new(&s_clone.workspace))?)
+                } else {
+                    None
+                };
+                let run_ws = iso
+                    .as_ref()
+                    .map(|i| i.path.to_string_lossy().to_string())
+                    .unwrap_or_else(|| s_clone.workspace.clone());
+
+                let mut notes = String::new();
+                for (dep, out) in &input.dependency_outputs {
+                    notes.push_str(&format!("[Шаг {dep}]: {out}\n"));
+                }
+                let prompt = format!(
+                    "{}\n\nЗадача workflow: {}",
+                    input.step.prompt, input.task
+                );
+                let res = subagents
+                    .execute_subagent_with_services(
+                        &profile,
+                        &SubagentTaskRequest {
+                            parent_run_id: input.instance_id.clone(),
+                            profile_id: profile.id.clone(),
+                            task: prompt,
+                            workspace: run_ws,
+                            context_notes: (!notes.is_empty()).then_some(notes),
+                            max_steps_override: None,
+                            token_budget_override: Some(input.remaining_tokens.max(1_000)),
+                        },
+                        &s_clone,
+                        &e_clone,
+                        p_clone,
+                        SubagentServices {
+                            api_budget: Some((budget_mgr, input.step.id.clone())),
+                            hooks: Some(hooks),
+                            plugin_runtime: Some(plugins),
+                        },
+                        step_cancel,
+                    )
+                    .await?;
+
+                if let Some(mut iso_ws) = iso {
+                    if res.status == SubagentStatus::Completed && !res.changed_files.is_empty() {
+                        let merge_res = iso_ws.merge_changes_back(
+                            Path::new(&s_clone.workspace),
+                            &res.changed_files,
+                            &locks,
+                            &input.step.id,
+                        );
+                        locks.release_agent(&input.step.id);
+                        if let Err(conflict) = merge_res {
+                            let _ = iso_ws.rollback();
+                            return Err(conflict.reason);
+                        }
+                    }
+                    let _ = iso_ws.rollback();
+                }
+
+                Ok(StepExecutionOutput {
+                    ok: res.status == SubagentStatus::Completed,
+                    summary: if res.summary.is_empty() {
+                        res.stop_reason.unwrap_or_else(|| "Шаг не завершён".into())
+                    } else {
+                        res.summary
+                    },
+                    tokens_used: res.tokens_used,
+                    artifacts: serde_json::json!({
+                        "changed_files": res.changed_files,
+                        "subagent_run_id": res.subagent_run_id,
+                    }),
+                })
+            })
+        });
+
+        self.run(instance_id, def, task, executor, approval, cancel)
+            .await
     }
 }
 

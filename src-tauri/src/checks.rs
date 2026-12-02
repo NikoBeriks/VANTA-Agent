@@ -324,6 +324,20 @@ unsafe impl Send for Job {}
 #[cfg(windows)]
 impl Job {
     pub(crate) fn attach(child: &tokio::process::Child) -> Result<Self, String> {
+        Self::attach_internal(child, None)
+    }
+
+    pub(crate) fn attach_with_memory_limit(
+        child: &tokio::process::Child,
+        max_memory_mb: u64,
+    ) -> Result<Self, String> {
+        Self::attach_internal(child, Some(max_memory_mb))
+    }
+
+    fn attach_internal(
+        child: &tokio::process::Child,
+        max_memory_mb: Option<u64>,
+    ) -> Result<Self, String> {
         use windows_sys::Win32::System::JobObjects::*;
         let raw = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
         if raw.is_null() {
@@ -332,6 +346,12 @@ impl Job {
         let job = Self(raw);
         let mut limit = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
         limit.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if let Some(mb) = max_memory_mb.filter(|&m| m > 0) {
+            limit.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_PROCESS_MEMORY;
+            limit.ProcessMemoryLimit = usize::try_from(mb)
+                .unwrap_or(1024)
+                .saturating_mul(1024 * 1024);
+        }
         let configured = unsafe {
             SetInformationJobObject(
                 raw,
@@ -364,6 +384,13 @@ pub(crate) struct Job;
 #[cfg(not(windows))]
 impl Job {
     pub(crate) fn attach(_: &tokio::process::Child) -> Result<Self, String> {
+        Err("Управление деревом процессов требует Windows".into())
+    }
+
+    pub(crate) fn attach_with_memory_limit(
+        _: &tokio::process::Child,
+        _: u64,
+    ) -> Result<Self, String> {
         Err("Управление деревом процессов требует Windows".into())
     }
 }

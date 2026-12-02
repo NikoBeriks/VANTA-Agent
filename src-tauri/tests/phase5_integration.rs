@@ -2,16 +2,22 @@ use giga_harness::{
     agent::Execution,
     extensions::{
         api_budget::{ApiBudgetConfig, ApiBudgetManager},
+        hooks_engine::{HookAction, HookCondition, HookEvent, HookFilters, HookRule, HooksEngine},
         orchestrator::{
             GigaOrchestrator, NodeStatus, OrchestrationMode, OrchestratorConfig, OrchestratorNode,
         },
+        plugin_runtime::{
+            PluginEntryPoint, PluginLifecycleState, PluginResourceLimits, PluginRuntime,
+            PluginRuntimeManifest, PluginRuntimePermissions, PluginToolDef,
+        },
+        subagent_runtime::{get_builtin_profile, SubagentRuntime, SubagentServices, SubagentTaskRequest},
         workflow_engine::{
             FailurePolicy, StepCondition, StepExecutionOutput, StepExecutor, StepStatus,
             WorkflowDefinition, WorkflowEngine, WorkflowStatus, WorkflowStep,
         },
     },
     provider::{Provider, Source},
-    store::{PermissionProfile, Settings, Store},
+    store::{PermissionProfile, Run, Settings, Store},
 };
 use serde_json::Value;
 use std::sync::{
@@ -21,12 +27,13 @@ use std::sync::{
 use tokio_util::sync::CancellationToken;
 
 fn mock_settings(workspace: &std::path::Path) -> Settings {
-    let mut s = Settings::default();
-    s.source = Source::Mock;
-    s.model = "giga-harness-mock".into();
-    s.workspace = workspace.to_string_lossy().to_string();
-    s.permission_profile = PermissionProfile::Workspace;
-    s
+    Settings {
+        source: Source::Mock,
+        model: "giga-harness-mock".into(),
+        workspace: workspace.to_string_lossy().to_string(),
+        permission_profile: PermissionProfile::Workspace,
+        ..Settings::default()
+    }
 }
 
 #[tokio::test]
@@ -337,4 +344,203 @@ async fn scenario_f_budget_exhaustion_isolation() {
     let _permit = mgr.acquire_slot("sub-healthy", &CancellationToken::new()).await.unwrap();
     mgr.record_usage("sub-healthy", 1_000);
     assert_eq!(mgr.snapshot().total_tokens_used, 2_500);
+}
+
+#[tokio::test]
+async fn scenario_g_subagent_enforces_allowed_tools_and_api_budget_per_request() {
+    let temp = tempfile::tempdir().unwrap();
+    let ws = temp.path().join("ws-g");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("answer.txt"), "bad\n").unwrap();
+
+    let store = Store::open(temp.path().join("giga.db")).unwrap();
+    let rt = SubagentRuntime::new(store).unwrap();
+    let settings = mock_settings(&ws);
+    let exec = Execution::current_process(true).unwrap();
+    let provider = Provider::new(Source::Mock, String::new(), None).unwrap();
+
+    let budget = Arc::new(ApiBudgetManager::new(ApiBudgetConfig {
+        total_token_budget: 50_000,
+        max_concurrency: 1,
+        rpm_limit: 60,
+        ..ApiBudgetConfig::default()
+    }));
+    budget.allocate_subagent_budget("qa-1", 40_000).unwrap();
+
+    // qa_engineer has Mode::Agent & PermissionProfile::Workspace, but allowed_tools lacks "write" and "edit"!
+    let profile = get_builtin_profile("qa_engineer").unwrap();
+    let res = rt
+        .execute_subagent_with_services(
+            &profile,
+            &SubagentTaskRequest {
+                parent_run_id: "p-g".into(),
+                profile_id: "qa_engineer".into(),
+                task: "GIGA_FIXTURE_TEST".into(),
+                workspace: ws.to_string_lossy().to_string(),
+                context_notes: None,
+                max_steps_override: Some(4),
+                token_budget_override: Some(20_000),
+            },
+            &settings,
+            &exec,
+            provider,
+            SubagentServices {
+                api_budget: Some((budget.clone(), "qa-1".into())),
+                hooks: None,
+                plugin_runtime: None,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+    // Mock fixture attempts `write` to answer.txt -> must be denied because qa_engineer lacks `write`!
+    assert_eq!(std::fs::read_to_string(ws.join("answer.txt")).unwrap(), "bad\n");
+    assert!(res.changed_files.is_empty());
+    // Per-request API budget manager tracked actual requests
+    assert!(budget.snapshot().total_requests >= 1);
+    assert!(budget.snapshot().total_tokens_used >= 1);
+}
+
+#[tokio::test]
+async fn scenario_h_hooks_block_forbidden_tool_in_agent_execution() {
+    let temp = tempfile::tempdir().unwrap();
+    let ws = temp.path().join("ws-h");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("answer.txt"), "bad\n").unwrap();
+
+    let store = Store::open(temp.path().join("giga.db")).unwrap();
+    let hooks = Arc::new(HooksEngine::new(store.clone()).unwrap());
+    hooks
+        .save_rule(&HookRule {
+            id: "block-answer-write".into(),
+            name: "Block answer.txt".into(),
+            event: HookEvent::PreToolUse,
+            priority: 100,
+            filters: HookFilters {
+                tool_pattern: Some("replace".into()),
+                ..HookFilters::default()
+            },
+            condition: HookCondition::Always,
+            action: HookAction::ValidatePolicy {
+                forbidden_patterns: vec!["answer.txt".into()],
+            },
+            timeout_ms: 1000,
+            min_permission_profile: PermissionProfile::ReadOnly,
+            requires_approval: false,
+            enabled: true,
+        })
+        .unwrap();
+
+    let settings = mock_settings(&ws);
+    let mut exec = Execution::current_process(false).unwrap();
+    exec.hooks = Some(hooks.clone());
+    let provider = Provider::new(Source::Mock, String::new(), None).unwrap();
+    let run = Run::new("GIGA_FIXTURE_TEST".into(), giga_harness::agent::Mode::Agent, settings.workspace.clone());
+    let finished = giga_harness::agent::execute(
+        &store,
+        run,
+        &settings,
+        provider,
+        exec,
+        CancellationToken::new(),
+        &mut |_| {},
+    )
+    .await;
+
+    assert_eq!(std::fs::read_to_string(ws.join("answer.txt")).unwrap(), "bad\n");
+    assert!(finished.events.iter().any(|e| e.kind == "result" && e.text.contains("Заблокировано политикой")));
+    let logs = hooks.list_logs(Some(&finished.id), 20).unwrap();
+    assert!(logs.iter().any(|l| l.blocked));
+}
+
+#[tokio::test]
+async fn scenario_i_plugin_runtime_integrates_with_agent_and_workflow_subagents() {
+    let temp = tempfile::tempdir().unwrap();
+    let ws = temp.path().join("ws-i");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("main.rs"), "fn main() {}").unwrap();
+
+    let store = Store::open(temp.path().join("giga.db")).unwrap();
+    let plugins = Arc::new(PluginRuntime::new(store.clone()).unwrap());
+    plugins
+        .install(
+            PluginRuntimeManifest {
+                id: "demo-helper".into(),
+                name: "Demo Helper".into(),
+                version: "1.0.0".into(),
+                protocol_version: 1,
+                description: "Demo".into(),
+                author: None,
+                license: None,
+                dependencies: vec![],
+                entry_point: Some(PluginEntryPoint::Declarative),
+                tools: vec![PluginToolDef {
+                    name: "ping".into(),
+                    description: "Ping".into(),
+                    parameters_schema: serde_json::json!({"type":"object","properties":{}}),
+                    requires_approval: false,
+                    timeout_ms: 2000,
+                    static_response: Some("pong-ok".into()),
+                }],
+                permissions: PluginRuntimePermissions::default(),
+                limits: PluginResourceLimits::default(),
+                lazy_activation: true,
+                sandbox_enforced: true,
+            },
+            true,
+        )
+        .unwrap();
+
+    // Invoking through runtime transitions Dormant -> Active
+    let out = plugins
+        .invoke_tool("demo-helper", "ping", Value::Null, PermissionProfile::Workspace, None)
+        .await
+        .unwrap();
+    assert_eq!(out.output["text"], "pong-ok");
+    assert_eq!(plugins.get("demo-helper").unwrap().unwrap().state, PluginLifecycleState::Active);
+
+    // Run real workflow with SubagentRuntime and approval gate
+    let engine = WorkflowEngine::new(store.clone()).unwrap();
+    let def = WorkflowDefinition {
+        id: "mini-wf".into(),
+        name: "Mini".into(),
+        description: "Test".into(),
+        mode: giga_harness::agent::Mode::Agent,
+        permission_profile: PermissionProfile::Workspace,
+        max_tokens: 40_000,
+        max_parallel: 1,
+        steps: vec![WorkflowStep {
+            id: "s1".into(),
+            title: "Read".into(),
+            prompt: "Прочитай main.rs".into(),
+            mode: Some(giga_harness::agent::Mode::Plan),
+            role: Some("researcher".into()),
+            depends_on: vec![],
+            condition: StepCondition::Always,
+            max_retries: 0,
+            on_failure: FailurePolicy::FailWorkflow,
+            requires_approval: true,
+            token_budget: Some(15_000),
+            tool_hints: vec![],
+        }],
+    };
+    let settings = mock_settings(&ws);
+    let exec = Execution::current_process(false).unwrap();
+    let provider = Provider::new(Source::Mock, String::new(), None).unwrap();
+
+    // Without approval callback, pauses at WaitingApproval
+    let paused = engine
+        .run_with_subagents("wf-i-1", &def, "Test", &settings, &exec, provider.clone(), None, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(paused.status, WorkflowStatus::WaitingApproval);
+
+    // Explicit operator approval + resume completes the workflow
+    engine.approve_step("wf-i-1", "s1").unwrap();
+    let done = engine
+        .run_with_subagents("wf-i-1", &def, "Test", &settings, &exec, provider, None, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(done.status, WorkflowStatus::Completed);
 }

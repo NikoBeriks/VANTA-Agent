@@ -7,18 +7,8 @@ use tokio_util::sync::CancellationToken;
 
 fn fixture_execution() -> agent::Execution {
     agent::Execution {
-        allow_checks: true,
-        allow_commands: false,
-        allow_git_write: false,
         check_helper: env!("CARGO_BIN_EXE_giga-worker").into(),
-        confirm: None,
-        extra_steps: None,
-        extra_tokens: None,
-        continuation_note: None,
-        computer: None,
-        browser: None,
-        mcp: None,
-        images: Default::default(),
+        ..agent::Execution::current_process(true).unwrap()
     }
 }
 

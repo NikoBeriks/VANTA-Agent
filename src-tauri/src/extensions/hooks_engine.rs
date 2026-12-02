@@ -394,6 +394,7 @@ impl HooksEngine {
         Ok(out)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn log_execution(
         &self,
         run_id: &str,

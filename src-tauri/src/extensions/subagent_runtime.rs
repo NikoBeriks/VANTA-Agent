@@ -1,6 +1,11 @@
 use crate::{
     agent::{self, Execution, Mode},
-    extensions::plugin_runtime::min_profile,
+    extensions::{
+        api_budget::ApiBudgetManager,
+        contracts,
+        hooks_engine::HooksEngine,
+        plugin_runtime::{min_profile, PluginRuntime},
+    },
     provider::Provider,
     store::{PermissionProfile, Run, Settings, Store},
 };
@@ -9,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::BTreeSet,
+    sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 use tokio_util::sync::CancellationToken;
@@ -276,6 +282,13 @@ pub fn get_builtin_profile(id: &str) -> Option<SubagentProfile> {
     builtin_profiles().into_iter().find(|p| p.id == id)
 }
 
+#[derive(Clone, Default)]
+pub struct SubagentServices {
+    pub api_budget: Option<(Arc<ApiBudgetManager>, String)>,
+    pub hooks: Option<Arc<HooksEngine>>,
+    pub plugin_runtime: Option<Arc<PluginRuntime>>,
+}
+
 #[derive(Clone)]
 pub struct SubagentRuntime {
     store: Store,
@@ -342,6 +355,36 @@ impl SubagentRuntime {
         Ok(raw.and_then(|s| serde_json::from_str(&s).ok()))
     }
 
+    pub fn all_profiles(&self) -> Vec<SubagentProfile> {
+        let mut profiles = builtin_profiles();
+        if let Ok(bundle) = contracts::list_contracts(&self.store) {
+            for spec in bundle.subagents.into_iter().filter(|s| s.enabled) {
+                if !profiles.iter().any(|p| p.id == spec.id) {
+                    profiles.push(SubagentProfile {
+                        id: spec.id,
+                        name: spec.name,
+                        role: spec.role,
+                        system_prompt: spec.system_prompt,
+                        mode: spec.mode,
+                        allowed_tools: spec.allowed_tools,
+                        bound_skills: spec.bound_skills,
+                        max_steps: spec.max_steps.clamp(1, 50),
+                        token_budget: spec.token_budget.clamp(1_000, 200_000),
+                        permission_profile: min_profile(spec.permission_profile, PermissionProfile::Extended),
+                        allow_checks: false,
+                        allow_commands: false,
+                        allow_git_write: false,
+                    });
+                }
+            }
+        }
+        profiles
+    }
+
+    pub fn resolve_profile(&self, id: &str) -> Option<SubagentProfile> {
+        self.all_profiles().into_iter().find(|p| p.id == id)
+    }
+
     /// Executes a subagent in-process with strict permission intersection and isolated Run context.
     pub async fn execute_subagent(
         &self,
@@ -350,6 +393,29 @@ impl SubagentRuntime {
         parent_settings: &Settings,
         parent_execution: &Execution,
         provider: Provider,
+        cancel: CancellationToken,
+    ) -> Result<SubagentResult, String> {
+        self.execute_subagent_with_services(
+            profile,
+            req,
+            parent_settings,
+            parent_execution,
+            provider,
+            SubagentServices::default(),
+            cancel,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute_subagent_with_services(
+        &self,
+        profile: &SubagentProfile,
+        req: &SubagentTaskRequest,
+        parent_settings: &Settings,
+        parent_execution: &Execution,
+        provider: Provider,
+        services: SubagentServices,
         cancel: CancellationToken,
     ) -> Result<SubagentResult, String> {
         let sub_id = format!("sub-{}", Uuid::new_v4());
@@ -364,16 +430,18 @@ impl SubagentRuntime {
 
         // Strict permission intersection: child can NEVER exceed parent permissions.
         let effective_profile = min_profile(profile.permission_profile, parent_settings.permission_profile);
-        let allow_checks = parent_execution.allow_checks && profile.allow_checks;
-        let allow_commands = parent_execution.allow_commands && profile.allow_commands;
-        let allow_git_write = parent_execution.allow_git_write && profile.allow_git_write;
+        let writable = effective_profile != PermissionProfile::ReadOnly;
+        let allow_checks = writable && parent_execution.allow_checks && profile.allow_checks;
+        let allow_commands = writable && parent_execution.allow_commands && profile.allow_commands;
+        let allow_git_write = writable && parent_execution.allow_git_write && profile.allow_git_write;
 
         let mut sub_settings = parent_settings.clone();
         sub_settings.workspace = req.workspace.clone();
         sub_settings.permission_profile = effective_profile;
         sub_settings.max_steps = max_steps;
         sub_settings.token_limit = token_budget;
-        sub_settings.instructions = match &req.context_notes {
+
+        let role_prompt = match &req.context_notes {
             Some(notes) if !notes.trim().is_empty() => {
                 format!("{}\n\nКонтекст от координатора:\n{}", profile.system_prompt, notes.trim())
             }
@@ -387,6 +455,19 @@ impl SubagentRuntime {
         sub_exec.extra_steps = None;
         sub_exec.extra_tokens = None;
         sub_exec.continuation_note = None;
+        sub_exec.custom_system_prompt = Some(role_prompt);
+        sub_exec.allowed_tools = (!profile.allowed_tools.is_empty())
+            .then(|| profile.allowed_tools.iter().cloned().collect());
+        sub_exec.bound_skills = profile.bound_skills.clone();
+        if services.api_budget.is_some() {
+            sub_exec.api_budget = services.api_budget;
+        }
+        if services.hooks.is_some() {
+            sub_exec.hooks = services.hooks;
+        }
+        if services.plugin_runtime.is_some() {
+            sub_exec.plugin_runtime = services.plugin_runtime;
+        }
 
         let mut initial_run = Run::new(req.task.clone(), profile.mode, req.workspace.clone());
         initial_run.id = sub_id.clone();
@@ -486,11 +567,13 @@ mod tests {
         let store = Store::open(temp.path().join("giga.db")).unwrap();
         let rt = SubagentRuntime::new(store).unwrap();
 
-        let mut parent_settings = Settings::default();
-        parent_settings.source = Source::Mock;
-        parent_settings.model = "giga-harness-mock".into();
-        parent_settings.workspace = ws.to_string_lossy().to_string();
-        parent_settings.permission_profile = PermissionProfile::ReadOnly;
+        let parent_settings = Settings {
+            source: Source::Mock,
+            model: "giga-harness-mock".into(),
+            workspace: ws.to_string_lossy().to_string(),
+            permission_profile: PermissionProfile::ReadOnly,
+            ..Settings::default()
+        };
 
         let mut parent_exec = Execution::current_process(false).unwrap();
         parent_exec.allow_checks = false;

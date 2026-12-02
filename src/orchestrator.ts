@@ -75,6 +75,33 @@ export interface WorkflowPresetView {
   steps: { id: string; title: string; depends_on: string[] }[];
 }
 
+export interface WorkflowRunView {
+  instance_id: string;
+  workflow_id: string;
+  task: string;
+  status: string;
+  tokens_used: number;
+  max_tokens: number;
+  checkpoints: Record<string, { step_id: string; status: string; attempts: number; tokens_used: number; error?: string | null }>;
+}
+
+export interface PluginRecordView {
+  manifest: { id: string; name: string; version: string; description: string; tools: { name: string; description: string }[] };
+  state: string;
+  operator_approved: boolean;
+  crash_count: number;
+  last_error?: string | null;
+}
+
+export interface HookRuleView {
+  id: string;
+  name: string;
+  event: string;
+  priority: number;
+  requires_approval: boolean;
+  enabled: boolean;
+}
+
 const modeLabels: Record<OrchestrationMode, string> = {
   single_agent: 'Одиночный агент',
   supervisor: 'Супервизор',
@@ -83,12 +110,15 @@ const modeLabels: Record<OrchestrationMode, string> = {
   developer_reviewer: 'Developer + Reviewer',
 };
 
-let activeTab: 'agents' | 'graph' | 'logs' | 'results' | 'catalog' = 'agents';
+let activeTab: 'agents' | 'graph' | 'logs' | 'results' | 'catalog' | 'plugins' = 'agents';
 let sessions: OrchestratorSession[] = [];
 let selectedSessionId: string | null = null;
 let logs: OrchestratorLogEntry[] = [];
 let profiles: SubagentProfileView[] = [];
 let workflows: WorkflowPresetView[] = [];
+let workflowRuns: WorkflowRunView[] = [];
+let plugins: PluginRecordView[] = [];
+let hooks: HookRuleView[] = [];
 let running = false;
 
 function box<T extends keyof HTMLElementTagNameMap>(
@@ -139,6 +169,9 @@ async function refreshData() {
     if (workflows.length === 0) {
       workflows = await invoke<WorkflowPresetView[]>('orch_list_workflows');
     }
+    workflowRuns = await invoke<WorkflowRunView[]>('wf_list_runs');
+    plugins = await invoke<PluginRecordView[]>('ext_plugins_list');
+    hooks = await invoke<HookRuleView[]>('ext_hooks_list');
   } catch (err) {
     setNotice(err instanceof Error ? err.message : String(err), true);
   }
@@ -178,10 +211,88 @@ function renderBody(cur?: OrchestratorSession) {
   const body = byId('orch-body');
   body.replaceChildren();
 
+  if (activeTab === 'plugins') {
+    const pHead = make('h4', '', `Плагины Runtime (${plugins.length})`);
+    const pList = make('div', 'orch-list');
+    if (plugins.length === 0) {
+      pList.append(make('p', 'secondary', 'Нет установленных плагинов Runtime.'));
+    } else {
+      for (const p of plugins) {
+        const card = box('div', 'orch-card', [
+          box('div', 'orch-card-head', [
+            make('strong', '', `${p.manifest.name} v${p.manifest.version}`),
+            make('span', 'orch-badge', `${p.state} · ${p.operator_approved ? 'одобрен' : 'ожидает одобрения'}`),
+          ]),
+          make('p', 'secondary', `${p.manifest.description} (инструментов: ${p.manifest.tools.length})`),
+        ]);
+        const acts = make('div', 'orch-meta');
+        if (!p.operator_approved) {
+          const approveBtn = make('button', 'button subtle', 'Одобрить');
+          approveBtn.type = 'button';
+          approveBtn.addEventListener('click', () => {
+            void invoke('ext_plugin_approve', { pluginId: p.manifest.id, approved: true }).then(() => refreshData());
+          });
+          acts.append(approveBtn);
+        }
+        const toggleBtn = make('button', 'button subtle', p.state === 'disabled' ? 'Включить' : 'Отключить');
+        toggleBtn.type = 'button';
+        toggleBtn.addEventListener('click', () => {
+          const cmd = p.state === 'disabled' ? 'ext_plugin_enable' : 'ext_plugin_disable';
+          void invoke(cmd, { pluginId: p.manifest.id }).then(() => refreshData());
+        });
+        acts.append(toggleBtn);
+        card.append(acts);
+        pList.append(card);
+      }
+    }
+
+    const hHead = make('h4', '', `Правила Hooks (${hooks.length})`);
+    const hList = make('div', 'orch-list');
+    if (hooks.length === 0) {
+      hList.append(make('p', 'secondary', 'Правила Hooks не настроены.'));
+    } else {
+      for (const h of hooks) {
+        hList.append(
+          box('div', 'orch-card', [
+            box('div', 'orch-card-head', [
+              make('strong', '', `${h.name} (${h.event})`),
+              make('span', 'orch-badge', `prio ${h.priority} · ${h.enabled ? 'вкл' : 'выкл'}`),
+            ]),
+          ])
+        );
+      }
+    }
+    body.append(pHead, pList, hHead, hList);
+    return;
+  }
+
   if (activeTab === 'catalog') {
     const wfHead = make('h4', '', `Готовые Workflows (${workflows.length})`);
     const wfList = make('div', 'orch-list');
     for (const wf of workflows) {
+      const runBtn = make('button', 'button subtle', 'Запустить Workflow');
+      runBtn.type = 'button';
+      runBtn.disabled = running;
+      runBtn.addEventListener('click', async () => {
+        const taskText = byId<HTMLTextAreaElement>('orch-task').value.trim();
+        if (!taskText) {
+          setNotice('Введите описание задачи в поле выше для запуска Workflow', true);
+          return;
+        }
+        if (!isTauri()) return;
+        running = true;
+        setNotice(`Запуск Workflow «${wf.name}»...`);
+        render();
+        try {
+          await invoke('wf_start_run', { workflowId: wf.id, task: taskText });
+          setNotice('');
+        } catch (err) {
+          setNotice(err instanceof Error ? err.message : String(err), true);
+        } finally {
+          running = false;
+          await refreshData();
+        }
+      });
       wfList.append(
         box('div', 'orch-card', [
           box('div', 'orch-card-head', [
@@ -189,8 +300,47 @@ function renderBody(cur?: OrchestratorSession) {
             make('span', 'orch-badge', `${wf.steps.length} шагов · ${wf.max_tokens} tok`),
           ]),
           make('p', 'secondary', wf.description),
+          box('div', 'orch-meta', [runBtn]),
         ])
       );
+    }
+
+    if (workflowRuns.length > 0) {
+      const runsHead = make('h4', '', `Запуски Workflows (${workflowRuns.length})`);
+      const runsList = make('div', 'orch-list');
+      for (const wr of workflowRuns) {
+        const acts = make('div', 'orch-meta');
+        if (wr.status === 'waiting_approval') {
+          const pendingStep = Object.values(wr.checkpoints).find((c) => c.status === 'pending');
+          if (pendingStep) {
+            const approveBtn = make('button', 'button subtle', `Подтвердить ${pendingStep.step_id}`);
+            approveBtn.type = 'button';
+            approveBtn.addEventListener('click', async () => {
+              await invoke('wf_approve_step', { instanceId: wr.instance_id, stepId: pendingStep.step_id });
+              await invoke('wf_resume_run', { instanceId: wr.instance_id });
+              await refreshData();
+            });
+            acts.append(approveBtn);
+          }
+        } else if (['paused', 'interrupted', 'cancelled', 'failed'].includes(wr.status)) {
+          const resumeBtn = make('button', 'button subtle', 'Продолжить');
+          resumeBtn.type = 'button';
+          resumeBtn.addEventListener('click', () => {
+            void invoke('wf_resume_run', { instanceId: wr.instance_id }).then(() => refreshData());
+          });
+          acts.append(resumeBtn);
+        }
+        runsList.append(
+          box('div', 'orch-card', [
+            box('div', 'orch-card-head', [
+              make('strong', '', `${wr.workflow_id}: ${wr.task.slice(0, 40)}`),
+              make('span', 'orch-badge', `${wr.status} · ${wr.tokens_used}/${wr.max_tokens} tok`),
+            ]),
+            acts,
+          ])
+        );
+      }
+      body.append(runsHead, runsList);
     }
 
     const profHead = make('h4', '', `Профили субагентов (${profiles.length})`);

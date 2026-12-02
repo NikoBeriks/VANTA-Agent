@@ -6,18 +6,18 @@ use std::path::{Path, PathBuf};
 pub(super) const MAX_DEPTH: usize = 20;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Kind {
+pub(crate) enum Kind {
     File,
     Directory,
 }
 
-pub(super) struct RelativePath {
+pub(crate) struct RelativePath {
     segments: Vec<String>,
     name: String,
 }
 
 impl RelativePath {
-    pub(super) fn parse(text: &str, allow_root: bool) -> Result<Self, String> {
+    pub(crate) fn parse(text: &str, allow_root: bool) -> Result<Self, String> {
         if allow_root && text == "." {
             return Ok(Self {
                 segments: Vec::new(),
@@ -44,11 +44,11 @@ impl RelativePath {
         self.segments.len()
     }
 
-    pub(super) fn name(&self) -> &str {
+    pub(crate) fn name(&self) -> &str {
         &self.name
     }
 
-    pub(super) fn key(&self) -> String {
+    pub(crate) fn key(&self) -> String {
         if cfg!(windows) {
             self.name.to_lowercase()
         } else {
@@ -148,13 +148,13 @@ fn restricted(lower: &str) -> bool {
         })
 }
 
-pub(super) struct Root {
+pub(crate) struct Root {
     path: PathBuf,
     _guard: Option<File>,
 }
 
 impl Root {
-    pub(super) fn new(input: &str) -> Result<Self, String> {
+    pub(crate) fn new(input: &str) -> Result<Self, String> {
         let path = Path::new(input);
         if !path.is_absolute() {
             return Err("Выберите абсолютный путь к рабочей папке.".into());
@@ -178,11 +178,11 @@ impl Root {
         })
     }
 
-    pub(super) fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         &self.path
     }
 
-    pub(super) fn resolve(&self, input: &str, allow_root: bool) -> Result<Resolved, String> {
+    pub(crate) fn resolve(&self, input: &str, allow_root: bool) -> Result<Resolved, String> {
         let parsed = RelativePath::parse(input, allow_root)?;
         let mut path = self.path.clone();
         let mut guards = Vec::new();
@@ -214,19 +214,19 @@ impl Root {
     }
 }
 
-pub(super) struct Resolved {
-    pub(super) path: PathBuf,
-    pub(super) relative: RelativePath,
+pub(crate) struct Resolved {
+    pub(crate) path: PathBuf,
+    pub(crate) relative: RelativePath,
     _guards: Vec<File>,
 }
 
 impl Resolved {
-    pub(super) fn kind(&self) -> Result<Option<Kind>, String> {
+    pub(crate) fn kind(&self) -> Result<Option<Kind>, String> {
         kind(&self.path)
     }
 }
 
-pub(super) fn kind(path: &Path) -> Result<Option<Kind>, String> {
+pub(crate) fn kind(path: &Path) -> Result<Option<Kind>, String> {
     match fs::symlink_metadata(path) {
         Ok(metadata) if is_reparse(&metadata) => {
             Err("Символьные ссылки и точки повторной обработки закрыты.".into())

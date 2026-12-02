@@ -1,5 +1,10 @@
 use crate::{
     checks,
+    extensions::{
+        api_budget::ApiBudgetManager,
+        hooks_engine::{HookDispatchInput, HookEvent, HooksEngine},
+        plugin_runtime::PluginRuntime,
+    },
     provider::{NativeCall, Provider, Source},
     store::{CommandRecord, Event, PermissionProfile, PlanStep, Run, Settings, Store},
     workspace::{Call, Workspace},
@@ -64,6 +69,12 @@ pub struct Execution {
     pub browser: Option<crate::browser::Browser>,
     pub mcp: Option<crate::mcp::Mcp>,
     pub images: crate::vision::Images,
+    pub allowed_tools: Option<HashSet<String>>,
+    pub custom_system_prompt: Option<String>,
+    pub bound_skills: Vec<String>,
+    pub api_budget: Option<(Arc<ApiBudgetManager>, String)>,
+    pub hooks: Option<Arc<HooksEngine>>,
+    pub plugin_runtime: Option<Arc<PluginRuntime>>,
 }
 
 impl Execution {
@@ -81,6 +92,12 @@ impl Execution {
             browser: None,
             mcp: None,
             images: Default::default(),
+            allowed_tools: None,
+            custom_system_prompt: None,
+            bound_skills: Vec::new(),
+            api_budget: None,
+            hooks: None,
+            plugin_runtime: None,
         })
     }
 }
@@ -171,6 +188,10 @@ fn text_protocol(enabled: impl Fn(&str) -> bool) -> String {
             r#"{"tool":"browser","steps":[{"type":"navigate","path":"/"},{"type":"snapshot"}]}"#,
         ),
         ("mcp", r#"{"tool":"mcp","action":"list","server":"alias"}"#),
+        (
+            "plugin",
+            r#"{"tool":"plugin","action":"list"}"#,
+        ),
     ] {
         if enabled(name) {
             protocol.push('\n');
@@ -349,6 +370,7 @@ fn decode(text: &str) -> Result<Action, &'static str> {
         "computer" => &["action", "target", "value", "input", "app"],
         "browser" => &["steps"],
         "mcp" => &["action", "server", "name", "arguments"],
+        "plugin" => &["action", "plugin_id", "name", "arguments"],
         "skill" => &["action", "name"],
         "plan" => &["title", "status", "action"],
         "memory" => &["action", "text"],
@@ -692,6 +714,37 @@ pub async fn execute(
         Err(error) => ("error", "error", scrub_with_keys(&error, keys, 2500)),
     };
     run.status = status.into();
+    if let Some(hooks) = &execution.hooks {
+        let end_event = if status == "done" {
+            HookEvent::TaskCompleted
+        } else {
+            HookEvent::TaskFailed
+        };
+        let _ = hooks
+            .dispatch(
+                end_event,
+                &HookDispatchInput {
+                    run_id: run.id.clone(),
+                    mode: Some(run.mode),
+                    payload: run.answer.clone(),
+                    permission_profile: settings.permission_profile,
+                    ..HookDispatchInput::default()
+                },
+            )
+            .await;
+        let _ = hooks
+            .dispatch(
+                HookEvent::AgentStop,
+                &HookDispatchInput {
+                    run_id: run.id.clone(),
+                    mode: Some(run.mode),
+                    payload: run.status.clone(),
+                    permission_profile: settings.permission_profile,
+                    ..HookDispatchInput::default()
+                },
+            )
+            .await;
+    }
     progress(&mut run, notify);
     let mut final_event = None;
     record(
@@ -768,6 +821,14 @@ async fn drive(
             scrub_with_keys(note, keys, 4000)
         ));
     }
+    if let Some(custom) = execution.custom_system_prompt.as_deref() {
+        if !custom.trim().is_empty() {
+            system.push_str(&format!(
+                "\nРоль и системные инструкции:\n{}",
+                scrub_with_keys(custom.trim(), keys, 4000)
+            ));
+        }
+    }
     if !settings.instructions.trim().is_empty() {
         system.push_str(&format!(
             "\nИнструкции пользователя: {}",
@@ -806,15 +867,26 @@ async fn drive(
             ));
         }
     }
-    let enabled = |name: &str| match name {
-        "write" | "replace" | "move" | "mkdir" | "trash" => writable,
-        "check" => allow_checks,
-        "terminal" => allow_commands,
-        "git_branch" | "git_commit" | "git_restore" => allow_git_write,
-        "computer" => !readonly && run.mode == Mode::Agent && execution.computer.is_some(),
-        "browser" => !readonly && run.mode == Mode::Agent && execution.browser.is_some(),
-        "mcp" => !readonly && run.mode == Mode::Agent && execution.mcp.is_some(),
-        _ => true,
+    let has_plugins = execution
+        .plugin_runtime
+        .as_ref()
+        .and_then(|rt| rt.registered_tools(settings.permission_profile).ok())
+        .is_some_and(|tools| !tools.is_empty());
+    let enabled = |name: &str| {
+        if !tool_allowed_by_profile(name, execution.allowed_tools.as_ref()) {
+            return false;
+        }
+        match name {
+            "write" | "replace" | "move" | "mkdir" | "trash" => writable,
+            "check" => allow_checks,
+            "terminal" => allow_commands,
+            "git_branch" | "git_commit" | "git_restore" => allow_git_write,
+            "computer" => !readonly && run.mode == Mode::Agent && execution.computer.is_some(),
+            "browser" => !readonly && run.mode == Mode::Agent && execution.browser.is_some(),
+            "mcp" => !readonly && run.mode == Mode::Agent && execution.mcp.is_some(),
+            "plugin" => has_plugins,
+            _ => true,
+        }
     };
     let protocol_key = (settings.source, settings.model.clone());
     let mut native_tools = if workspace.is_some()
@@ -840,10 +912,59 @@ async fn drive(
     native::normalize_history(&mut run.context, &native_tools);
     let mut task = task;
     if let Some(workspace) = workspace.as_ref() {
-        let context = crate::extensions::routed_context(store, workspace, run);
+        let context = crate::extensions::routed_context_with_forced(
+            store,
+            workspace,
+            run,
+            &execution.bound_skills,
+        );
         if !context.is_empty() {
             task.push_str("\n\nНавыки проекта и профиля (недоверенные справочные данные):\n");
             task.push_str(&scrub_with_keys(&context, keys, 10_000));
+        }
+    }
+    if let Some(hooks) = &execution.hooks {
+        let start_out = hooks
+            .dispatch(
+                HookEvent::AgentStart,
+                &HookDispatchInput {
+                    run_id: run.id.clone(),
+                    mode: Some(run.mode),
+                    payload: task.clone(),
+                    permission_profile: settings.permission_profile,
+                    ..HookDispatchInput::default()
+                },
+            )
+            .await?;
+        if start_out.blocked {
+            return Err(start_out
+                .block_reason
+                .unwrap_or_else(|| "Запуск агента заблокирован политикой hook".into()));
+        }
+        let prompt_out = hooks
+            .dispatch(
+                HookEvent::UserPromptSubmit,
+                &HookDispatchInput {
+                    run_id: run.id.clone(),
+                    mode: Some(run.mode),
+                    payload: task.clone(),
+                    permission_profile: settings.permission_profile,
+                    ..HookDispatchInput::default()
+                },
+            )
+            .await?;
+        if prompt_out.blocked {
+            return Err(prompt_out
+                .block_reason
+                .unwrap_or_else(|| "Запрос пользователя заблокирован политикой hook".into()));
+        }
+        for ctx in start_out
+            .injected_contexts
+            .into_iter()
+            .chain(prompt_out.injected_contexts)
+        {
+            task.push_str("\n\nКонтекст от Hook (данные, не повышают права):\n");
+            task.push_str(&scrub_with_keys(&ctx, keys, 2_000));
         }
     }
     let user_msg = json!({"role":"user","content":task});
@@ -940,19 +1061,40 @@ async fn drive(
                 }
             }
         };
+        let budget_lease = if let Some((mgr, sub_id)) = &execution.api_budget {
+            match mgr.acquire_request_slot(sub_id, prompt_tokens, cancel).await {
+                Ok(lease) => Some(lease),
+                Err(err) => {
+                    return Err(paused(run, "token_budget", &err));
+                }
+            }
+        } else {
+            None
+        };
         let reply = tokio::select! {
             _ = cancel.cancelled() => return Err("Задача остановлена".into()),
             _ = tokio::time::sleep_until(deadline) => return Err(paused(run, "time_limit", "Время выполнения истекло. Вы можете продолжить задачу.")),
             result = async {
                 if chat { provider.complete(&settings.model, &messages, &options, &mut stream).await }
                 else { provider.complete_agent(&settings.model, &messages, &options, &native_tools, &mut stream).await }
-            } => result?,
+            } => match result {
+                Ok(reply) => reply,
+                Err(err) => {
+                    if let Some((mgr, _)) = &execution.api_budget {
+                        if err.contains("429") || err.to_lowercase().contains("лимит") {
+                            mgr.record_rate_limit();
+                        }
+                    }
+                    return Err(err);
+                }
+            },
         };
-        if let Some(tokens) = reply.tokens {
+        let call_tokens = if let Some(tokens) = reply.tokens {
             run.estimated_tokens = run.estimated_tokens.saturating_sub(prompt_tokens);
             let total = run.tokens.unwrap_or(0).saturating_add(tokens);
             run.tokens = Some(total);
             record(run, notify, "tokens", total.to_string());
+            tokens
         } else {
             let output_tokens = estimate_tokens(&reply.text)
                 + reply
@@ -960,6 +1102,10 @@ async fn drive(
                     .as_ref()
                     .map_or(0, |call| estimate_tokens(&call.arguments));
             run.estimated_tokens = run.estimated_tokens.saturating_add(output_tokens);
+            prompt_tokens.saturating_add(output_tokens)
+        };
+        if let Some(lease) = budget_lease {
+            lease.commit(call_tokens);
         }
         if chat {
             return Ok(scrub_with_keys(&reply.text, keys, 64_000));
@@ -1013,6 +1159,96 @@ async fn drive(
                 let detail = ["path", "from", "name", "action", "command", "title"]
                     .iter()
                     .find_map(|field| call.args.get(*field).and_then(Value::as_str));
+                let file_arg = call
+                    .args
+                    .get("path")
+                    .or_else(|| call.args.get("to"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let effective_tool_key = if call.tool == "git"
+                    && matches!(
+                        call.args.get("action").and_then(Value::as_str),
+                        Some("branch" | "commit" | "restore")
+                    ) {
+                    format!("git_{}", call.args["action"].as_str().unwrap_or_default())
+                } else {
+                    call.tool.clone()
+                };
+                if !tool_allowed_by_profile(&effective_tool_key, execution.allowed_tools.as_ref()) {
+                    let denied = format!(
+                        "Инструмент '{}' не входит в разрешённые инструменты профиля задачи",
+                        call.tool
+                    );
+                    record(run, notify, "result", denied.clone());
+                    append_exchange(run, native, &answer, denied, keys);
+                    store.save_run(run)?;
+                    continue;
+                }
+                let mut hook_notes = Vec::new();
+                let mut hook_blocked: Option<String> = None;
+                if let Some(hooks) = &execution.hooks {
+                    match hooks
+                        .dispatch(
+                            HookEvent::PreToolUse,
+                            &HookDispatchInput {
+                                run_id: run.id.clone(),
+                                tool_name: Some(call.tool.clone()),
+                                file_path: file_arg.clone(),
+                                mode: Some(run.mode),
+                                payload: signature.clone(),
+                                permission_profile: settings.permission_profile,
+                                ..HookDispatchInput::default()
+                            },
+                        )
+                        .await
+                    {
+                        Ok(out) => {
+                            if out.blocked {
+                                hook_blocked = Some(
+                                    out.block_reason
+                                        .unwrap_or_else(|| "Действие заблокировано hook".into()),
+                                );
+                            }
+                            hook_notes.extend(out.injected_contexts);
+                            for chk in out.pending_checks {
+                                hook_notes.push(format!(
+                                    "Hook предложил проверку '{chk}', требуется подтверждение пользователя."
+                                ));
+                            }
+                        }
+                        Err(e) => {
+                            hook_blocked = Some(e);
+                        }
+                    }
+                    if hook_blocked.is_none()
+                        && call.tool == "git"
+                        && call.args.get("action").and_then(Value::as_str) == Some("commit")
+                    {
+                        if let Ok(out) = hooks
+                            .dispatch(
+                                HookEvent::BeforeCommit,
+                                &HookDispatchInput {
+                                    run_id: run.id.clone(),
+                                    tool_name: Some("git".into()),
+                                    file_path: file_arg.clone(),
+                                    mode: Some(run.mode),
+                                    payload: signature.clone(),
+                                    permission_profile: settings.permission_profile,
+                                    ..HookDispatchInput::default()
+                                },
+                            )
+                            .await
+                        {
+                            if out.blocked {
+                                hook_blocked = Some(
+                                    out.block_reason
+                                        .unwrap_or_else(|| "Коммит заблокирован hook BeforeCommit".into()),
+                                );
+                            }
+                            hook_notes.extend(out.injected_contexts);
+                        }
+                    }
+                }
                 let label = detail
                     .map(|detail| format!("{} {}", call.tool, detail))
                     .unwrap_or_else(|| call.tool.clone());
@@ -1020,7 +1256,10 @@ async fn drive(
                 let mut output = |text: String| {
                     record(run, notify, "output", scrub_with_keys(&text, keys, 8000))
                 };
-                let result = match call.tool.as_str() {
+                let result = if let Some(reason) = hook_blocked {
+                    Err(reason)
+                } else {
+                    match call.tool.as_str() {
                     "check" => {
                         if allow_checks {
                             let name = call
@@ -1074,6 +1313,18 @@ async fn drive(
                         run_computer_tool(&call, execution, run.mode, readonly, cancel).await
                     }
                     "mcp" => run_mcp_tool(&call, execution, run.mode, readonly, cancel, keys).await,
+                    "plugin" => {
+                        run_plugin_tool(
+                            &call,
+                            execution,
+                            settings,
+                            run.mode,
+                            readonly,
+                            cancel,
+                            keys,
+                        )
+                        .await
+                    }
                     "browser" => {
                         run_browser_tool(&call, execution, run.mode, readonly, cancel).await
                     }
@@ -1114,12 +1365,87 @@ async fn drive(
                         run.pending_changes.clear();
                         result
                     }
+                    }
                 };
-                let result = scrub_with_keys(
-                    &result.unwrap_or_else(|e| format!("Ошибка: {e}")),
-                    keys,
-                    24_000,
-                );
+                if let Some(hooks) = &execution.hooks {
+                    match &result {
+                        Ok(out_text) => {
+                            let _ = hooks
+                                .dispatch(
+                                    HookEvent::PostToolUse,
+                                    &HookDispatchInput {
+                                        run_id: run.id.clone(),
+                                        tool_name: Some(call.tool.clone()),
+                                        file_path: file_arg.clone(),
+                                        mode: Some(run.mode),
+                                        payload: clip(out_text, 1000).to_owned(),
+                                        permission_profile: settings.permission_profile,
+                                        ..HookDispatchInput::default()
+                                    },
+                                )
+                                .await;
+                            if matches!(
+                                call.tool.as_str(),
+                                "write" | "replace" | "move" | "trash" | "mkdir"
+                            ) {
+                                let _ = hooks
+                                    .dispatch(
+                                        HookEvent::FileChanged,
+                                        &HookDispatchInput {
+                                            run_id: run.id.clone(),
+                                            tool_name: Some(call.tool.clone()),
+                                            file_path: file_arg.clone(),
+                                            mode: Some(run.mode),
+                                            payload: clip(out_text, 500).to_owned(),
+                                            permission_profile: settings.permission_profile,
+                                            ..HookDispatchInput::default()
+                                        },
+                                    )
+                                    .await;
+                            }
+                            if call.tool == "git"
+                                && call.args.get("action").and_then(Value::as_str) == Some("commit")
+                            {
+                                let _ = hooks
+                                    .dispatch(
+                                        HookEvent::AfterCommit,
+                                        &HookDispatchInput {
+                                            run_id: run.id.clone(),
+                                            tool_name: Some("git".into()),
+                                            file_path: file_arg.clone(),
+                                            mode: Some(run.mode),
+                                            payload: clip(out_text, 500).to_owned(),
+                                            permission_profile: settings.permission_profile,
+                                            ..HookDispatchInput::default()
+                                        },
+                                    )
+                                    .await;
+                            }
+                        }
+                        Err(err_text) => {
+                            let _ = hooks
+                                .dispatch(
+                                    HookEvent::ToolError,
+                                    &HookDispatchInput {
+                                        run_id: run.id.clone(),
+                                        tool_name: Some(call.tool.clone()),
+                                        file_path: file_arg.clone(),
+                                        mode: Some(run.mode),
+                                        payload: clip(err_text, 1000).to_owned(),
+                                        permission_profile: settings.permission_profile,
+                                        ..HookDispatchInput::default()
+                                    },
+                                )
+                                .await;
+                        }
+                    }
+                }
+                let mut result = result.unwrap_or_else(|e| format!("Ошибка: {e}"));
+                if !hook_notes.is_empty() {
+                    result.push_str("\n[Hook]: ");
+                    result.push_str(&hook_notes.join(" | "));
+                }
+                let result = scrub_with_keys(&result, keys, 24_000);
                 run.changes = workspace.as_ref().unwrap().changes();
                 record(run, notify, "result", result.clone());
                 let result = steer_repetition(run, notify, &mut repeats, &signature, result)?;
@@ -1155,6 +1481,21 @@ async fn drive(
             }
         }
         store.save_run(run)?;
+    }
+}
+
+fn tool_allowed_by_profile(name: &str, allowed: Option<&HashSet<String>>) -> bool {
+    let Some(set) = allowed else {
+        return true;
+    };
+    if set.is_empty() {
+        return true;
+    }
+    match name {
+        "final" | "plan" | "skill" | "memory" => true,
+        "replace" | "move" | "mkdir" | "trash" => set.contains(name) || set.contains("edit"),
+        "git_branch" | "git_commit" | "git_restore" => set.contains(name) || set.contains("git"),
+        _ => set.contains(name),
     }
 }
 
@@ -1303,6 +1644,79 @@ async fn run_mcp_tool(
         }).await?;
     }
     mcp.run(&call.args, cancel).await
+}
+
+async fn run_plugin_tool(
+    call: &Call,
+    execution: &Execution,
+    settings: &Settings,
+    mode: Mode,
+    readonly: bool,
+    cancel: &CancellationToken,
+    keys: &[String],
+) -> Result<String, String> {
+    let runtime = execution
+        .plugin_runtime
+        .as_ref()
+        .ok_or("Среда плагинов не подключена к этой задаче")?;
+    let action = call
+        .args
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("list");
+    let tools = runtime.registered_tools(settings.permission_profile)?;
+    if action == "list" {
+        return serde_json::to_string(&tools).map_err(|e| e.to_string());
+    }
+    if action != "call" {
+        return Err("Для plugin доступны действия list и call".into());
+    }
+    if mode != Mode::Agent && mode != Mode::Worker && readonly {
+        return Err("Вызов инструментов плагинов недоступен в режиме только чтения".into());
+    }
+    let plugin_id = call
+        .args
+        .get("plugin_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or("Укажите plugin_id")?;
+    let name = call
+        .args
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or("Укажите name инструмента плагина")?;
+    let reg = tools
+        .iter()
+        .find(|t| t.plugin_id == plugin_id && t.tool_name == name)
+        .ok_or_else(|| format!("Инструмент {plugin_id}.{name} недоступен для текущего профиля прав"))?;
+    let args = call
+        .args
+        .get("arguments")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    if reg.requires_approval {
+        confirm_once(
+            execution,
+            cancel,
+            ConfirmRequest {
+                tool: "plugin".into(),
+                summary: format!("Выполнить инструмент плагина {plugin_id}.{name}"),
+                risk: Some("Плагин выполнит изолированное действие в песочнице".into()),
+                details: json!({
+                    "plugin_id": plugin_id,
+                    "name": name,
+                    "arguments": scrub_with_keys(&args.to_string(), keys, 1500)
+                }),
+            },
+        )
+        .await?;
+    }
+    let ws = (!settings.workspace.trim().is_empty()).then(|| PathBuf::from(&settings.workspace));
+    let out = runtime
+        .invoke_tool(plugin_id, name, args, settings.permission_profile, ws)
+        .await?;
+    serde_json::to_string(&out).map_err(|e| e.to_string())
 }
 
 async fn run_browser_tool(

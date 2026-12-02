@@ -427,6 +427,12 @@ impl Store {
         db.execute(
             "UPDATE runs SET status='interrupted', value=json_set(value, '$.status', 'interrupted') WHERE status='running' AND json_extract(value, '$.mode') <> 'worker'", [],
         ).map_err(local_error)?;
+        let _ = db.execute(
+            "UPDATE orchestrator_sessions SET status='interrupted', session_json=json_set(session_json, '$.status', 'interrupted') WHERE status='running'", [],
+        );
+        let _ = db.execute(
+            "UPDATE workflow_runs SET status='interrupted', state_json=json_set(state_json, '$.status', 'interrupted') WHERE status='running'", [],
+        );
         Ok(())
     }
 

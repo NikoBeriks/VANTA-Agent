@@ -66,9 +66,19 @@ pub fn validate_skill_selection(ids: Vec<String>) -> Result<Vec<String>, String>
     Ok(ids)
 }
 
-pub(crate) fn routed_context(store: &Store, workspace: &Workspace, run: &crate::store::Run) -> String {
+pub(crate) fn routed_context_with_forced(
+    store: &Store,
+    workspace: &Workspace,
+    run: &crate::store::Run,
+    forced_skills: &[String],
+) -> String {
     let task = run.task.split("\n\n--- Контекст из приложенных файлов ---\n").next().unwrap_or_default();
     let mut manual_skills = run.selected_skills.clone();
+    for s in forced_skills {
+        if !s.trim().is_empty() && !manual_skills.contains(s) {
+            manual_skills.push(s.clone());
+        }
+    }
     if let Some(skill) = skill_context(workspace, task) {
         if let Some(name) = skill["name"].as_str() {
             manual_skills.push(format!("ws:{name}"));

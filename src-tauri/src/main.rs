@@ -9,15 +9,17 @@ use giga_harness::{
         self,
         catalog::{self, CatalogEntry},
         contracts::{self, ContractsBundle, HookSpec, PluginManifest, SubagentSpec, WorkflowSpec},
+        hooks_engine::{HookLogEntry, HookRule, HooksEngine},
         mcp_manager::{self, McpLogEntry, McpServerInput, McpServerView},
         orchestrator::{
             GigaOrchestrator, OrchestrationMode, OrchestratorConfig, OrchestratorLogEntry,
             OrchestratorSession,
         },
+        plugin_runtime::{self, PluginLogEntry, PluginRecord, PluginRuntime, PluginRuntimeManifest},
         router::{self, RouteRequest, SkillRouteResult},
         skills::{self, ExtensionPermissions, SkillDetail, SkillRecord},
-        subagent_runtime::{self, SubagentProfile},
-        workflow_engine::{self, WorkflowDefinition},
+        subagent_runtime::{SubagentProfile, SubagentRuntime},
+        workflow_engine::{self, WorkflowDefinition, WorkflowEngine, WorkflowLogEntry, WorkflowRunState},
     },
     provider::{ModelInfo, Provider, Source},
     store::{self, PermissionProfile, Run, Settings, Store, StudioKeyProfile},
@@ -49,6 +51,8 @@ struct Session {
     pending_confirm: HashMap<String, oneshot::Sender<ConfirmDecision>>,
     orch_cancel: Option<CancellationToken>,
     orch_instance: Option<GigaOrchestrator>,
+    wf_cancel: Option<CancellationToken>,
+    wf_instance: Option<WorkflowEngine>,
 }
 
 #[derive(Serialize)]
@@ -71,7 +75,11 @@ struct ConnectionChange(Arc<Mutex<Session>>);
 impl ConnectionChange {
     fn begin(desktop: &Desktop) -> Result<Self, String> {
         let mut session = desktop.session.lock().map_err(|e| e.to_string())?;
-        if session.connecting || session.active.is_some() {
+        if session.connecting
+            || session.active.is_some()
+            || session.orch_cancel.is_some()
+            || session.wf_cancel.is_some()
+        {
             return Err("Дождитесь завершения текущей операции".into());
         }
         session.connecting = true;
@@ -400,7 +408,11 @@ fn start_task(
         (images, Some(settings.model))
     };
     let mut session = state.session.lock().map_err(|e| e.to_string())?;
-    if session.connecting || session.active.is_some() {
+    if session.connecting
+        || session.active.is_some()
+        || session.orch_cancel.is_some()
+        || session.wf_cancel.is_some()
+    {
         return Err("Дождитесь завершения текущей операции".into());
     }
     let (settings, models, connected) = store.settings()?;
@@ -484,6 +496,8 @@ fn start_task(
     execution.extra_tokens = extra_tokens;
     execution.continuation_note = continuation_note;
     execution.images = images;
+    execution.hooks = HooksEngine::new(store.clone()).ok().map(Arc::new);
+    execution.plugin_runtime = PluginRuntime::new(store.clone()).ok().map(Arc::new);
     if allow_computer {
         execution.computer = Some(
             session
@@ -862,7 +876,26 @@ fn main() {
             orch_list_workflows,
             orch_start_session,
             orch_pause_session,
-            orch_cancel_session
+            orch_cancel_session,
+            ext_plugins_list,
+            ext_plugin_install,
+            ext_plugin_approve,
+            ext_plugin_disable,
+            ext_plugin_enable,
+            ext_plugin_uninstall,
+            ext_plugin_logs,
+            ext_hooks_list,
+            ext_hook_save,
+            ext_hook_remove,
+            ext_hook_logs,
+            wf_list_runs,
+            wf_get_run,
+            wf_list_logs,
+            wf_start_run,
+            wf_resume_run,
+            wf_pause_run,
+            wf_cancel_run,
+            wf_approve_step
         ])
         .build(tauri::generate_context!());
 
@@ -1252,13 +1285,57 @@ fn orch_list_logs(
 }
 
 #[tauri::command]
-fn orch_list_profiles() -> Vec<SubagentProfile> {
-    subagent_runtime::builtin_profiles()
+fn orch_list_profiles(state: State<'_, Desktop>) -> Result<Vec<SubagentProfile>, String> {
+    Ok(SubagentRuntime::new(state.store.clone())?.all_profiles())
 }
 
 #[tauri::command]
-fn orch_list_workflows() -> Vec<WorkflowDefinition> {
-    workflow_engine::builtin_workflows()
+fn orch_list_workflows(state: State<'_, Desktop>) -> Result<Vec<WorkflowDefinition>, String> {
+    let mut list = workflow_engine::builtin_workflows();
+    if let Ok(bundle) = contracts::list_contracts(&state.store) {
+        let engine = WorkflowEngine::new(state.store.clone())?;
+        for w in bundle.workflows.into_iter().filter(|w| w.enabled) {
+            if !list.iter().any(|existing| existing.id == w.id) {
+                if let Some(def) = engine.resolve_definition(&w.id) {
+                    list.push(def);
+                }
+            }
+        }
+    }
+    Ok(list)
+}
+
+fn resolve_desktop_provider(desktop: &Desktop, settings: &Settings) -> Result<Provider, String> {
+    if settings.source == Source::Studio {
+        desktop.store.configured_provider(settings, None)
+    } else {
+        let mut guard = desktop.session.lock().map_err(|_| "Session lock poisoned")?;
+        match guard.provider.clone() {
+            Some(p) => Ok(p),
+            None => {
+                let client = desktop.store.configured_provider(settings, None)?;
+                guard.provider = Some(client.clone());
+                Ok(client)
+            }
+        }
+    }
+}
+
+struct SessionSlotClear {
+    session: Arc<Mutex<Session>>,
+    is_workflow: bool,
+}
+
+impl Drop for SessionSlotClear {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.session.lock() {
+            if self.is_workflow {
+                guard.wf_cancel = None;
+            } else {
+                guard.orch_cancel = None;
+            }
+        }
+    }
 }
 
 #[tauri::command]
@@ -1266,44 +1343,47 @@ async fn orch_start_session(
     task: String,
     mode: OrchestrationMode,
     allow_parallel: Option<bool>,
+    allow_checks: Option<bool>,
     total_token_budget: Option<u64>,
     state: State<'_, Desktop>,
 ) -> Result<OrchestratorSession, String> {
-    let (settings, _, _) = state.store.settings()?;
-    let provider = if settings.source == Source::Studio {
-        state.store.configured_provider(&settings, None)?
-    } else {
-        let mut guard = state.session.lock().map_err(|_| "Session lock poisoned")?;
-        match guard.provider.clone() {
-            Some(p) => p,
-            None => {
-                let client = state.store.configured_provider(&settings, None)?;
-                guard.provider = Some(client.clone());
-                client
-            }
-        }
-    };
+    agent::validate_task(&task)?;
+    let (settings, _, connected) = state.store.settings()?;
+    if !connected {
+        return Err("Подключите провайдер и модель в настройках".into());
+    }
+    Workspace::new(&settings.workspace)?;
+    let _lease = store::workspace_lease(&settings.workspace)?;
+    let provider = resolve_desktop_provider(&state, &settings)?;
     let orch = GigaOrchestrator::new(state.store.clone())?;
     let cancel = CancellationToken::new();
     {
         let mut guard = state.session.lock().map_err(|_| "Session lock poisoned")?;
+        if guard.connecting
+            || guard.active.is_some()
+            || guard.orch_cancel.is_some()
+            || guard.wf_cancel.is_some()
+        {
+            return Err("Дождитесь завершения текущей операции".into());
+        }
         guard.orch_cancel = Some(cancel.clone());
         guard.orch_instance = Some(orch.clone());
     }
-    let exec = agent::Execution::current_process(false)?;
+    let _clear = SessionSlotClear {
+        session: state.session.clone(),
+        is_workflow: false,
+    };
+    let checks_ok = allow_checks.unwrap_or(false)
+        && settings.permission_profile != PermissionProfile::ReadOnly;
+    let exec = agent::Execution::current_process(checks_ok)?;
     let cfg = OrchestratorConfig {
         mode,
         allow_parallel: allow_parallel.unwrap_or(false),
         total_token_budget: total_token_budget.unwrap_or(settings.token_limit.max(10_000)),
         ..OrchestratorConfig::default()
     };
-    let res = orch
-        .run_task(&task, cfg, None, &settings, &exec, provider, cancel)
-        .await;
-    if let Ok(mut guard) = state.session.lock() {
-        guard.orch_cancel = None;
-    }
-    res
+    orch.run_task(&task, cfg, None, &settings, &exec, provider, cancel)
+        .await
 }
 
 #[tauri::command]
@@ -1325,6 +1405,230 @@ async fn orch_pause_session(
 fn orch_cancel_session(state: State<'_, Desktop>) -> Result<(), String> {
     let guard = state.session.lock().map_err(|_| "Session lock poisoned")?;
     if let Some(tok) = &guard.orch_cancel {
+        tok.cancel();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn ext_plugins_list(state: State<'_, Desktop>) -> Result<Vec<PluginRecord>, String> {
+    PluginRuntime::new(state.store.clone())?.list()
+}
+
+#[tauri::command]
+fn ext_plugin_install(
+    manifest: PluginRuntimeManifest,
+    operator_approved: bool,
+    state: State<'_, Desktop>,
+) -> Result<PluginRecord, String> {
+    let _change = ConnectionChange::begin(&state)?;
+    PluginRuntime::new(state.store.clone())?.install(manifest, operator_approved)
+}
+
+#[tauri::command]
+fn ext_plugin_approve(
+    plugin_id: String,
+    approved: bool,
+    state: State<'_, Desktop>,
+) -> Result<(), String> {
+    let _change = ConnectionChange::begin(&state)?;
+    PluginRuntime::new(state.store.clone())?.set_approval(&plugin_id, approved)
+}
+
+#[tauri::command]
+fn ext_plugin_disable(plugin_id: String, state: State<'_, Desktop>) -> Result<(), String> {
+    PluginRuntime::new(state.store.clone())?.safe_disable(&plugin_id)
+}
+
+#[tauri::command]
+fn ext_plugin_enable(plugin_id: String, state: State<'_, Desktop>) -> Result<PluginRecord, String> {
+    PluginRuntime::new(state.store.clone())?.activate(&plugin_id)
+}
+
+#[tauri::command]
+fn ext_plugin_uninstall(plugin_id: String, state: State<'_, Desktop>) -> Result<(), String> {
+    PluginRuntime::new(state.store.clone())?.uninstall(&plugin_id)
+}
+
+#[tauri::command]
+fn ext_plugin_logs(
+    plugin_id: Option<String>,
+    limit: Option<usize>,
+    state: State<'_, Desktop>,
+) -> Result<Vec<PluginLogEntry>, String> {
+    plugin_runtime::list_plugin_logs(&state.store, plugin_id.as_deref(), limit.unwrap_or(50))
+}
+
+#[tauri::command]
+fn ext_hooks_list(state: State<'_, Desktop>) -> Result<Vec<HookRule>, String> {
+    HooksEngine::new(state.store.clone())?.list_rules()
+}
+
+#[tauri::command]
+fn ext_hook_save(rule: HookRule, state: State<'_, Desktop>) -> Result<(), String> {
+    let _change = ConnectionChange::begin(&state)?;
+    HooksEngine::new(state.store.clone())?.save_rule(&rule)
+}
+
+#[tauri::command]
+fn ext_hook_remove(id: String, state: State<'_, Desktop>) -> Result<(), String> {
+    let _change = ConnectionChange::begin(&state)?;
+    HooksEngine::new(state.store.clone())?.remove_rule(&id)
+}
+
+#[tauri::command]
+fn ext_hook_logs(
+    run_id: Option<String>,
+    limit: Option<usize>,
+    state: State<'_, Desktop>,
+) -> Result<Vec<HookLogEntry>, String> {
+    HooksEngine::new(state.store.clone())?.list_logs(run_id.as_deref(), limit.unwrap_or(50))
+}
+
+#[tauri::command]
+fn wf_list_runs(state: State<'_, Desktop>) -> Result<Vec<WorkflowRunState>, String> {
+    WorkflowEngine::new(state.store.clone())?.list_runs()
+}
+
+#[tauri::command]
+fn wf_get_run(
+    instance_id: String,
+    state: State<'_, Desktop>,
+) -> Result<Option<(WorkflowDefinition, WorkflowRunState)>, String> {
+    WorkflowEngine::new(state.store.clone())?.load_run(&instance_id)
+}
+
+#[tauri::command]
+fn wf_list_logs(
+    instance_id: String,
+    limit: Option<usize>,
+    state: State<'_, Desktop>,
+) -> Result<Vec<WorkflowLogEntry>, String> {
+    WorkflowEngine::new(state.store.clone())?.list_logs(&instance_id, limit.unwrap_or(100))
+}
+
+#[tauri::command]
+fn wf_approve_step(
+    instance_id: String,
+    step_id: String,
+    state: State<'_, Desktop>,
+) -> Result<WorkflowRunState, String> {
+    WorkflowEngine::new(state.store.clone())?.approve_step(&instance_id, &step_id)
+}
+
+#[tauri::command]
+async fn wf_start_run(
+    workflow_id: String,
+    task: String,
+    instance_id: Option<String>,
+    allow_checks: Option<bool>,
+    state: State<'_, Desktop>,
+) -> Result<WorkflowRunState, String> {
+    agent::validate_task(&task)?;
+    let (settings, _, connected) = state.store.settings()?;
+    if !connected {
+        return Err("Подключите провайдер и модель в настройках".into());
+    }
+    Workspace::new(&settings.workspace)?;
+    let _lease = store::workspace_lease(&settings.workspace)?;
+    let engine = WorkflowEngine::new(state.store.clone())?;
+    let def = engine
+        .resolve_definition(&workflow_id)
+        .ok_or_else(|| format!("Workflow '{workflow_id}' не найден"))?;
+    let provider = resolve_desktop_provider(&state, &settings)?;
+    let cancel = CancellationToken::new();
+    {
+        let mut guard = state.session.lock().map_err(|_| "Session lock poisoned")?;
+        if guard.connecting
+            || guard.active.is_some()
+            || guard.orch_cancel.is_some()
+            || guard.wf_cancel.is_some()
+        {
+            return Err("Дождитесь завершения текущей операции".into());
+        }
+        guard.wf_cancel = Some(cancel.clone());
+        guard.wf_instance = Some(engine.clone());
+    }
+    let _clear = SessionSlotClear {
+        session: state.session.clone(),
+        is_workflow: true,
+    };
+    let checks_ok = allow_checks.unwrap_or(false)
+        && settings.permission_profile != PermissionProfile::ReadOnly;
+    let exec = agent::Execution::current_process(checks_ok)?;
+    let id = instance_id.unwrap_or_else(|| format!("wf-{}", Uuid::new_v4()));
+    engine
+        .run_with_subagents(&id, &def, &task, &settings, &exec, provider, None, cancel)
+        .await
+}
+
+#[tauri::command]
+async fn wf_resume_run(
+    instance_id: String,
+    allow_checks: Option<bool>,
+    state: State<'_, Desktop>,
+) -> Result<WorkflowRunState, String> {
+    let (settings, _, connected) = state.store.settings()?;
+    if !connected {
+        return Err("Подключите провайдер и модель в настройках".into());
+    }
+    Workspace::new(&settings.workspace)?;
+    let _lease = store::workspace_lease(&settings.workspace)?;
+    let engine = WorkflowEngine::new(state.store.clone())?;
+    let (def, run_state) = engine
+        .load_run(&instance_id)?
+        .ok_or("Запуск workflow не найден")?;
+    let provider = resolve_desktop_provider(&state, &settings)?;
+    let cancel = CancellationToken::new();
+    {
+        let mut guard = state.session.lock().map_err(|_| "Session lock poisoned")?;
+        if guard.connecting
+            || guard.active.is_some()
+            || guard.orch_cancel.is_some()
+            || guard.wf_cancel.is_some()
+        {
+            return Err("Дождитесь завершения текущей операции".into());
+        }
+        guard.wf_cancel = Some(cancel.clone());
+        guard.wf_instance = Some(engine.clone());
+    }
+    let _clear = SessionSlotClear {
+        session: state.session.clone(),
+        is_workflow: true,
+    };
+    let checks_ok = allow_checks.unwrap_or(false)
+        && settings.permission_profile != PermissionProfile::ReadOnly;
+    let exec = agent::Execution::current_process(checks_ok)?;
+    engine
+        .run_with_subagents(
+            &instance_id,
+            &def,
+            &run_state.task,
+            &settings,
+            &exec,
+            provider,
+            None,
+            cancel,
+        )
+        .await
+}
+
+#[tauri::command]
+async fn wf_pause_run(instance_id: String, state: State<'_, Desktop>) -> Result<(), String> {
+    let eng = {
+        let guard = state.session.lock().map_err(|_| "Session lock poisoned")?;
+        guard.wf_instance.clone()
+    };
+    if let Some(e) = eng {
+        e.request_pause(&instance_id).await;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn wf_cancel_run(state: State<'_, Desktop>) -> Result<(), String> {
+    let guard = state.session.lock().map_err(|_| "Session lock poisoned")?;
+    if let Some(tok) = &guard.wf_cancel {
         tok.cancel();
     }
     Ok(())

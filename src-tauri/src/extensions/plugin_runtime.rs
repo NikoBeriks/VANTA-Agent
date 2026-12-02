@@ -348,12 +348,16 @@ pub fn validate_manifest(m: &PluginRuntimeManifest) -> Result<(), String> {
         ));
     }
     if let Some(PluginEntryPoint::StdioProcess { executable, .. }) = &m.entry_point {
-        let lower = executable.trim().to_ascii_lowercase();
+        let trimmed = executable.trim();
+        let lower = trimmed.to_ascii_lowercase();
         if lower.is_empty() {
             return Err("Путь к исполняемому файлу плагина пуст".into());
         }
         if lower.ends_with(".dll") {
             return Err("Загрузка произвольных DLL запрещена политикой безопасности".into());
+        }
+        if trimmed.contains("..") || lower.ends_with(".bat") || lower.ends_with(".cmd") || lower.ends_with(".ps1") {
+            return Err("Исполняемый файл плагина не должен содержать '..' или оболочку сценариев".into());
         }
     }
     let mut seen_tools = BTreeSet::new();
@@ -817,6 +821,11 @@ impl PluginRuntime {
             ) {
                 continue;
             }
+            if task_profile == PermissionProfile::ReadOnly
+                && (rec.manifest.permissions.allow_fs_write || rec.manifest.permissions.allow_network)
+            {
+                continue;
+            }
             let effective_profile = min_profile(rec.manifest.permissions.profile, task_profile);
             for tool in &rec.manifest.tools {
                 out.push(RegisteredPluginTool {
@@ -843,7 +852,21 @@ impl PluginRuntime {
     ) -> Result<PluginToolOutput, String> {
         // Lazy activation on first call
         let rec = self.activate(plugin_id)?;
-        let _effective_profile = min_profile(rec.manifest.permissions.profile, task_profile);
+        let effective_profile = min_profile(rec.manifest.permissions.profile, task_profile);
+        if effective_profile == PermissionProfile::ReadOnly
+            && (rec.manifest.permissions.allow_fs_write || rec.manifest.permissions.allow_network)
+        {
+            return Err(format!(
+                "Плагин {plugin_id} требует прав записи/сети, недоступных при профиле ReadOnly"
+            ));
+        }
+        if !rec.manifest.permissions.allowed_tools.is_empty()
+            && !rec.manifest.permissions.allowed_tools.iter().any(|t| t == tool_name)
+        {
+            return Err(format!(
+                "Инструмент {tool_name} не входит в allowed_tools плагина {plugin_id}"
+            ));
+        }
         let tool = rec
             .manifest
             .tools
@@ -952,6 +975,15 @@ impl PluginRuntime {
                 if !rec.operator_approved {
                     return Err("Запуск внешнего процесса плагина не подтверждён оператором".into());
                 }
+                if let Some(ws) = workspace.as_ref() {
+                    if let (Ok(ws_canon), Ok(exe_canon)) =
+                        (ws.canonicalize(), PathBuf::from(executable).canonicalize())
+                    {
+                        if exe_canon.starts_with(&ws_canon) {
+                            return Err("Исполняемый файл плагина не может находиться внутри рабочей папки".into());
+                        }
+                    }
+                }
                 let mut cmd = Command::new(executable);
                 cmd.args(proc_args)
                     .stdin(Stdio::piped())
@@ -976,6 +1008,11 @@ impl PluginRuntime {
                 let mut child = cmd
                     .spawn()
                     .map_err(|e| format!("Не удалось запустить процесс плагина: {e}"))?;
+                #[cfg(windows)]
+                let _job = crate::checks::Job::attach_with_memory_limit(
+                    &child,
+                    rec.manifest.limits.max_memory_mb,
+                )?;
 
                 let req_payload = serde_json::to_vec(&json!({
                     "protocol": PLUGIN_PROTOCOL_VERSION,

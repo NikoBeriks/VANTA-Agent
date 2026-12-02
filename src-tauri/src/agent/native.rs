@@ -137,6 +137,12 @@ const SPECS: &[Spec] = &[
         optional: &["name", "arguments"],
     },
     Spec {
+        name: "plugin",
+        description: "Посмотреть или вызвать инструмент установленного плагина.",
+        required: &["action"],
+        optional: &["plugin_id", "name", "arguments"],
+    },
+    Spec {
         name: "final",
         description: "Завершить задачу и сообщить фактический результат.",
         required: &["text"],
@@ -185,6 +191,7 @@ fn schema(tool: &str, field: &str) -> Value {
             "key":{"type":"string"},"text":{"type":"string"}
         },"required":["type"],"additionalProperties":false}),
         ("mcp", "action") => json!({"type":"string","enum":["list","call"]}),
+        ("plugin", "action") => json!({"type":"string","enum":["list","call"]}),
         _ => json!({"type":"string"}),
     }
 }
