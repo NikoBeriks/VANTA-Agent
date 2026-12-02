@@ -284,10 +284,23 @@ impl Store {
              CREATE TABLE IF NOT EXISTS project_memory (workspace TEXT PRIMARY KEY, content TEXT NOT NULL, updated_at INTEGER NOT NULL);",
         ).map_err(local_error)?;
         studio::init(&store)?;
+        crate::extensions::init_store(&store)?;
         Ok(store)
     }
 
-    fn connection(&self) -> Result<Connection, String> {
+    pub fn db_path(&self) -> &Path {
+        &self.0
+    }
+
+    pub(crate) fn protect_bytes(&self, input: &[u8]) -> Result<Vec<u8>, String> {
+        crypt(input, true)
+    }
+
+    pub(crate) fn unprotect_bytes(&self, input: &[u8]) -> Result<Vec<u8>, String> {
+        crypt(input, false)
+    }
+
+    pub(crate) fn connection(&self) -> Result<Connection, String> {
         let db = Connection::open(&self.0).map_err(local_error)?;
         db.busy_timeout(Duration::from_secs(3))
             .map_err(local_error)?;

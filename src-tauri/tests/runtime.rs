@@ -18,6 +18,7 @@ fn fixture_execution() -> agent::Execution {
         computer: None,
         browser: None,
         mcp: None,
+        routed_skills_context: None,
     }
 }
 

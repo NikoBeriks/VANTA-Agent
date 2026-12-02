@@ -63,6 +63,7 @@ pub struct Execution {
     pub computer: Option<crate::computer::Target>,
     pub browser: Option<crate::browser::Browser>,
     pub mcp: Option<crate::mcp::Mcp>,
+    pub routed_skills_context: Option<String>,
 }
 
 impl Execution {
@@ -79,6 +80,7 @@ impl Execution {
             computer: None,
             browser: None,
             mcp: None,
+            routed_skills_context: None,
         })
     }
 }
@@ -739,6 +741,11 @@ async fn drive(
             "\nИнструкции пользователя: {}",
             scrub_with_keys(settings.instructions.trim(), keys, 4000)
         ));
+    }
+    if let Some(skills_ctx) = execution.routed_skills_context.as_deref() {
+        if !skills_ctx.trim().is_empty() {
+            system.push_str(&scrub_with_keys(skills_ctx, keys, 12_000));
+        }
     }
 
     if let Some(workspace) = workspace.as_mut() {

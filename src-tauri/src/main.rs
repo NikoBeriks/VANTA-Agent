@@ -5,6 +5,15 @@ mod startup;
 use giga_harness::{
     agent::{self, ConfirmDecision, ConfirmRequest, ContextPreview, Mode},
     checks, computer,
+    extensions::{
+        catalog::{self, CatalogEntry},
+        contracts::{self, ContractsBundle, HookSpec, PluginManifest, SubagentSpec, WorkflowSpec},
+        mcp_manager::{
+            self, McpLogEntry, McpServerInput, McpServerView, OAuthStartResult,
+        },
+        router::{self, RouteRequest, SkillRouteResult},
+        skills::{self, ExtensionPermissions, SkillDetail, SkillRecord},
+    },
     provider::{ModelInfo, Provider, Source},
     store::{self, PermissionProfile, Run, Settings, Store, StudioKeyProfile},
     workspace::{GitFileDiff, Workspace},
@@ -314,6 +323,7 @@ fn start_task(
     allow_browser: Option<bool>,
     allow_mcp: Option<bool>,
     studio_key_id: Option<String>,
+    selected_skills: Option<Vec<String>>,
     state: State<'_, Desktop>,
 ) -> Result<String, String> {
     let store = state.store.clone();
@@ -405,9 +415,25 @@ fn start_task(
         )?);
     }
     if allow_mcp {
-        execution.mcp = Some(giga_harness::mcp::Mcp::from_environment(
-            &settings.workspace,
-        )?);
+        execution.mcp = match mcp_manager::build_runtime_mcp(&store)? {
+            Some(mcp) => Some(mcp),
+            None => Some(giga_harness::mcp::Mcp::from_environment(&settings.workspace)?),
+        };
+    }
+    if mode != Mode::Chat {
+        let route_req = RouteRequest {
+            task: run.task.clone(),
+            workspace: Some(settings.workspace.clone()),
+            manual_skills: selected_skills.unwrap_or_default(),
+            load_bodies: true,
+            ..Default::default()
+        };
+        if let Ok(routed) = router::route_skills(&store, &route_req) {
+            let formatted = router::format_routed_skills_context(&routed);
+            if !formatted.is_empty() {
+                execution.routed_skills_context = Some(formatted);
+            }
+        }
     }
     match settings.permission_profile {
         PermissionProfile::ReadOnly => {
@@ -726,7 +752,29 @@ fn main() {
             computer_clear,
             computer_inspect,
             computer_invoke,
-            computer_set_value
+            computer_set_value,
+            ext_skills_list,
+            ext_skill_detail,
+            ext_skill_import_folder,
+            ext_skill_import_git,
+            ext_skill_set_enabled,
+            ext_skill_set_permissions,
+            ext_skill_remove,
+            ext_route_skills,
+            ext_catalog_list,
+            ext_catalog_verify,
+            ext_mcp_list,
+            ext_mcp_save,
+            ext_mcp_set_enabled,
+            ext_mcp_set_tools,
+            ext_mcp_remove,
+            ext_mcp_test,
+            ext_mcp_logs,
+            ext_mcp_oauth_start,
+            ext_mcp_oauth_finish,
+            ext_contracts_list,
+            ext_contract_save,
+            ext_contract_remove
         ])
         .build(tauri::generate_context!());
 
@@ -798,4 +846,230 @@ async fn computer_set_value(
     state: State<'_, Desktop>,
 ) -> Result<(), String> {
     computer::set_value(&target(state.inner())?, &id, value).await
+}
+
+#[tauri::command]
+fn ext_skills_list(workspace: Option<String>, state: State<'_, Desktop>) -> Result<Vec<SkillRecord>, String> {
+    let ws = match workspace {
+        Some(w) if !w.trim().is_empty() => Some(w),
+        _ => {
+            let s = state.store.settings()?.0.workspace;
+            if s.trim().is_empty() { None } else { Some(s) }
+        }
+    };
+    skills::list_skills(&state.store, ws.as_deref())
+}
+
+#[tauri::command]
+fn ext_skill_detail(
+    id: String,
+    workspace: Option<String>,
+    state: State<'_, Desktop>,
+) -> Result<SkillDetail, String> {
+    let ws = match workspace {
+        Some(w) if !w.trim().is_empty() => Some(w),
+        _ => {
+            let s = state.store.settings()?.0.workspace;
+            if s.trim().is_empty() { None } else { Some(s) }
+        }
+    };
+    skills::read_skill_detail(&state.store, &id, ws.as_deref())
+}
+
+#[tauri::command]
+fn ext_skill_import_folder(
+    folder: Option<String>,
+    state: State<'_, Desktop>,
+) -> Result<SkillRecord, String> {
+    let target = match folder {
+        Some(path) if !path.trim().is_empty() => path,
+        _ => {
+            let picked = rfd::FileDialog::new()
+                .set_title("Выберите папку с SKILL.md")
+                .pick_folder()
+                .ok_or("Выбор папки отменён")?;
+            picked.display().to_string()
+        }
+    };
+    skills::import_skill_from_folder(&state.store, &target)
+}
+
+#[tauri::command]
+async fn ext_skill_import_git(
+    repo_url: String,
+    subpath: Option<String>,
+    confirmed: bool,
+    state: State<'_, Desktop>,
+) -> Result<SkillRecord, String> {
+    skills::import_skill_from_git(&state.store, &repo_url, subpath.as_deref(), confirmed).await
+}
+
+#[tauri::command]
+fn ext_skill_set_enabled(
+    id: String,
+    enabled: bool,
+    state: State<'_, Desktop>,
+) -> Result<(), String> {
+    skills::set_skill_enabled(&state.store, &id, enabled)
+}
+
+#[tauri::command]
+fn ext_skill_set_permissions(
+    id: String,
+    permissions: ExtensionPermissions,
+    state: State<'_, Desktop>,
+) -> Result<(), String> {
+    skills::set_skill_permissions(&state.store, &id, permissions)
+}
+
+#[tauri::command]
+fn ext_skill_remove(id: String, state: State<'_, Desktop>) -> Result<(), String> {
+    skills::remove_skill(&state.store, &id)
+}
+
+#[tauri::command]
+fn ext_route_skills(
+    request: RouteRequest,
+    state: State<'_, Desktop>,
+) -> Result<SkillRouteResult, String> {
+    let mut req = request;
+    if req.workspace.as_deref().is_none_or(|s| s.trim().is_empty()) {
+        let ws = state.store.settings()?.0.workspace;
+        if !ws.trim().is_empty() {
+            req.workspace = Some(ws);
+        }
+    }
+    router::route_skills(&state.store, &req)
+}
+
+#[tauri::command]
+fn ext_catalog_list(state: State<'_, Desktop>) -> Result<Vec<CatalogEntry>, String> {
+    Ok(catalog::load_catalog(&state.store))
+}
+
+#[tauri::command]
+async fn ext_catalog_verify(
+    id: String,
+    state: State<'_, Desktop>,
+) -> Result<CatalogEntry, String> {
+    catalog::verify_catalog_entry(&state.store, &id).await
+}
+
+#[tauri::command]
+fn ext_mcp_list(state: State<'_, Desktop>) -> Result<Vec<McpServerView>, String> {
+    mcp_manager::list_mcp_servers(&state.store)
+}
+
+#[tauri::command]
+fn ext_mcp_save(
+    input: McpServerInput,
+    state: State<'_, Desktop>,
+) -> Result<McpServerView, String> {
+    mcp_manager::save_mcp_server(&state.store, input)
+}
+
+#[tauri::command]
+fn ext_mcp_set_enabled(
+    id: String,
+    enabled: bool,
+    state: State<'_, Desktop>,
+) -> Result<(), String> {
+    mcp_manager::set_mcp_enabled(&state.store, &id, enabled)
+}
+
+#[tauri::command]
+fn ext_mcp_set_tools(
+    id: String,
+    allowed_tools: Vec<String>,
+    permission_profile: PermissionProfile,
+    state: State<'_, Desktop>,
+) -> Result<(), String> {
+    mcp_manager::set_mcp_allowed_tools(&state.store, &id, allowed_tools, permission_profile)
+}
+
+#[tauri::command]
+fn ext_mcp_remove(id: String, state: State<'_, Desktop>) -> Result<(), String> {
+    mcp_manager::remove_mcp_server(&state.store, &id)
+}
+
+#[tauri::command]
+async fn ext_mcp_test(
+    id: String,
+    state: State<'_, Desktop>,
+) -> Result<McpServerView, String> {
+    mcp_manager::test_mcp_server(&state.store, &id).await
+}
+
+#[tauri::command]
+fn ext_mcp_logs(limit: Option<usize>, state: State<'_, Desktop>) -> Result<Vec<McpLogEntry>, String> {
+    mcp_manager::list_mcp_logs(&state.store, limit.unwrap_or(50))
+}
+
+#[tauri::command]
+fn ext_mcp_oauth_start(
+    id: String,
+    state: State<'_, Desktop>,
+) -> Result<OAuthStartResult, String> {
+    mcp_manager::start_oauth_pkce(&state.store, &id)
+}
+
+#[tauri::command]
+async fn ext_mcp_oauth_finish(
+    id: String,
+    code: String,
+    code_verifier: String,
+    state: State<'_, Desktop>,
+) -> Result<McpServerView, String> {
+    mcp_manager::finish_oauth_pkce(&state.store, &id, &code, &code_verifier).await
+}
+
+#[tauri::command]
+fn ext_contracts_list(state: State<'_, Desktop>) -> Result<ContractsBundle, String> {
+    contracts::list_contracts(&state.store)
+}
+
+#[tauri::command]
+fn ext_contract_save(
+    kind: String,
+    payload: serde_json::Value,
+    state: State<'_, Desktop>,
+) -> Result<(), String> {
+    let (id, enabled) = match kind.as_str() {
+        "plugin" => {
+            let item: PluginManifest =
+                serde_json::from_value(payload.clone()).map_err(|e| format!("Некорректный манифест плагина: {e}"))?;
+            contracts::validate_plugin(&item)?;
+            (item.id, item.enabled)
+        }
+        "hook" => {
+            let item: HookSpec =
+                serde_json::from_value(payload.clone()).map_err(|e| format!("Некорректный hook: {e}"))?;
+            contracts::validate_hook(&item)?;
+            (item.id, item.enabled)
+        }
+        "workflow" => {
+            let item: WorkflowSpec =
+                serde_json::from_value(payload.clone()).map_err(|e| format!("Некорректный workflow: {e}"))?;
+            contracts::validate_workflow(&item)?;
+            (item.id, item.enabled)
+        }
+        "subagent" => {
+            let item: SubagentSpec =
+                serde_json::from_value(payload.clone()).map_err(|e| format!("Некорректный субагент: {e}"))?;
+            contracts::validate_subagent(&item)?;
+            (item.id, item.enabled)
+        }
+        _ => return Err("Неизвестный тип контракта".into()),
+    };
+    let json = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
+    contracts::save_contract(&state.store, &kind, &id, &json, enabled)
+}
+
+#[tauri::command]
+fn ext_contract_remove(
+    kind: String,
+    id: String,
+    state: State<'_, Desktop>,
+) -> Result<(), String> {
+    contracts::remove_contract(&state.store, &kind, &id)
 }

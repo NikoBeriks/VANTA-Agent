@@ -23,14 +23,14 @@ const MAX_ARGUMENTS: usize = 12 * 1024;
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Server {
-    transport: Transport,
-    tools: Vec<String>,
+pub struct RuntimeServer {
+    pub transport: Transport,
+    pub tools: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
-enum Transport {
+pub enum Transport {
     Stdio {
         executable: PathBuf,
         #[serde(default)]
@@ -38,12 +38,25 @@ enum Transport {
     },
     Http {
         url: String,
+        #[serde(default, skip_deserializing)]
+        headers: BTreeMap<String, String>,
     },
 }
 
 #[derive(Clone, Debug)]
+pub struct ProbeTool {
+    pub name: String,
+    pub description: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ProbeResult {
+    pub tools: Vec<ProbeTool>,
+}
+
+#[derive(Clone, Debug)]
 pub struct Mcp {
-    servers: BTreeMap<String, Server>,
+    servers: BTreeMap<String, RuntimeServer>,
 }
 
 fn name(value: &str) -> bool {
@@ -96,7 +109,7 @@ impl Mcp {
         if bytes.len() > 24_000 {
             return Err("Конфигурация MCP превышает 24 000 байт".into());
         }
-        let mut servers: BTreeMap<String, Server> =
+        let mut servers: BTreeMap<String, RuntimeServer> =
             serde_json::from_slice(bytes).map_err(|_| "Некорректная конфигурация MCP")?;
         if !(1..=12).contains(&servers.len()) {
             return Err("Настройте от 1 до 12 серверов MCP".into());
@@ -150,12 +163,41 @@ impl Mcp {
                         );
                     }
                 }
-                Transport::Http { url } => {
+                Transport::Http { url, .. } => {
                     endpoint(url)?;
                 }
             }
         }
         Ok(Self { servers })
+    }
+
+    pub fn from_runtime(servers: BTreeMap<String, RuntimeServer>) -> Self {
+        Self { servers }
+    }
+
+    pub async fn probe_transport(transport: &Transport) -> Result<ProbeResult, String> {
+        let response = tokio::time::timeout(
+            Duration::from_secs(20),
+            exchange(transport, "tools/list", json!({})),
+        )
+        .await
+        .map_err(|_| "Сервер MCP не ответил вовремя")??;
+        let tools = response
+            .get("tools")
+            .and_then(Value::as_array)
+            .ok_or("Сервер не вернул инструменты MCP")?;
+        let parsed = tools
+            .iter()
+            .filter_map(|item| {
+                let name = item.get("name").and_then(Value::as_str)?.to_owned();
+                let description = item
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                Some(ProbeTool { name, description })
+            })
+            .collect();
+        Ok(ProbeResult { tools: parsed })
     }
 
     pub fn instructions(&self) -> String {
@@ -330,13 +372,13 @@ async fn exchange(transport: &Transport, method: &str, params: Value) -> Result<
             drop(input);
             reply
         }
-        Transport::Http { url } => {
+        Transport::Http { url, headers } => {
             let client = Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .map_err(|_| "Не удалось создать HTTPS-клиент MCP")?;
             let url = endpoint(url)?;
-            let response = post(&client, &url, &initialize(), None, None).await?;
+            let response = post(&client, &url, &initialize(), None, None, headers).await?;
             let session = response.headers().get("mcp-session-id").cloned();
             let greeting = http_reply(response, 1).await?;
             let version = negotiated(&greeting)?;
@@ -346,6 +388,7 @@ async fn exchange(transport: &Transport, method: &str, params: Value) -> Result<
                 &initialized(),
                 session.as_ref(),
                 Some(version),
+                headers,
             )
             .await?;
             if notified.status() != reqwest::StatusCode::ACCEPTED
@@ -354,7 +397,7 @@ async fn exchange(transport: &Transport, method: &str, params: Value) -> Result<
                 return Err("Сервер MCP не подтвердил уведомление об инициализации".into());
             }
             let value = http_reply(
-                post(&client, &url, &action, session.as_ref(), Some(version)).await?,
+                post(&client, &url, &action, session.as_ref(), Some(version), headers).await?,
                 2,
             )
             .await;
@@ -407,11 +450,15 @@ async fn post(
     message: &Value,
     session: Option<&header::HeaderValue>,
     version: Option<&str>,
+    extra_headers: &BTreeMap<String, String>,
 ) -> Result<reqwest::Response, String> {
     let mut request = client
         .post(url.clone())
         .header(header::ACCEPT, "application/json, text/event-stream")
         .json(message);
+    for (k, v) in extra_headers {
+        request = request.header(k.as_str(), v.as_str());
+    }
     if let Some(session) = session {
         request = request.header("mcp-session-id", session);
     }
