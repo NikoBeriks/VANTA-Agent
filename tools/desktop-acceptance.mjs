@@ -10,7 +10,9 @@ import { promisify } from 'node:util';
 
 const exe = resolve(process.argv[2] ?? 'src-tauri/target/release/giga-harness.exe');
 const screenshots = resolve(process.argv[3] ?? 'docs/screenshots');
-const phase3 = process.argv.includes('--phase3');
+const phase4 = process.argv.includes('--phase4');
+const phase3 = phase4 || process.argv.includes('--phase3');
+const measureFrost = process.argv.includes('--measure-frost');
 const temporary = await mkdtemp(join(tmpdir(), 'giga-desktop-'));
 const profile = join(temporary, 'profile');
 const workspace = join(temporary, 'workspace');
@@ -228,6 +230,85 @@ async function verifyPhase3(page) {
   }
 }
 
+async function sampleExistingWindow() {
+  const pid = active.find(instance => instance.exitCode === null).pid;
+  const { stdout } = await runFile('powershell.exe', [
+    '-NoProfile', '-NonInteractive', '-File', resolve('tools/idle-measure.ps1'),
+    '-ExistingProcessId', String(pid), '-Seconds', '12', '-WarmupSeconds', '4',
+  ], { windowsHide: true });
+  return JSON.parse(stdout);
+}
+
+async function restoreFromDuplicate() {
+  const duplicate = spawn(exe, [], {
+    env: { ...process.env, GIGA_HARNESS_PROFILE: profile, GIGA_HARNESS_NO_DIALOG: '1' },
+    stdio: 'ignore',
+  });
+  active.push(duplicate);
+  assert.equal(await Promise.race([new Promise(ok => duplicate.once('exit', ok)), pause(10_000)]), 0);
+  assert.equal((await nativeWindow()).minimized, false);
+}
+
+async function verifyFrost(page) {
+  const metrics = {};
+  const measurePair = async (label) => {
+    if (!measureFrost) return;
+    await page.keyboard.press('Escape');
+    assert.equal((await nativeWindow()).minimized, false);
+    metrics[label + '_visible'] = await sampleExistingWindow();
+    await button(page, 'Свернуть').click();
+    assert.equal((await nativeWindow()).minimized, true);
+    metrics[label + '_minimized'] = await sampleExistingWindow();
+    await restoreFromDuplicate();
+    await button(page, 'Настройки').click();
+    await button(page, 'Оформление').click();
+  };
+  await measurePair('normal');
+  await button(page, 'Frost Edition').click();
+  await page.waitForFunction(() => document.querySelector('#frost-snow')?.width > 0);
+  const intensity = page.locator('#snow-intensity');
+  await intensity.evaluate((control) => {
+    control.value = '61';
+    control.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  await page.keyboard.press('Escape');
+  await page.screenshot({path:join(screenshots, 'frost-edition.png')});
+  await button(page, 'Настройки').click();
+  await button(page, 'Расширения').click();
+  await page.locator('[data-ext-tab="catalog"]').click();
+  await page.waitForFunction(() => document.querySelector('#ext-tab-catalog')?.textContent.includes('Superpowers'));
+  await page.screenshot({path:join(screenshots, 'giga-extensions.png')});
+  await page.keyboard.press('Escape');
+  if (measureFrost) {
+    await button(page, 'Настройки').click();
+    await button(page, 'Оформление').click();
+    await page.locator('#festive-effects').uncheck();
+    await measurePair('frost_off');
+    await page.locator('#festive-effects').check();
+    await page.keyboard.press('Escape');
+    metrics.frost_on_visible = await sampleExistingWindow();
+  }
+  await page.evaluate(() => {
+    window.acceptanceSnowFrames = 0;
+    const original = CanvasRenderingContext2D.prototype.clearRect;
+    CanvasRenderingContext2D.prototype.clearRect = function (...args) {
+      if (this.canvas.id === 'frost-snow') window.acceptanceSnowFrames++;
+      return original.apply(this, args);
+    };
+  });
+  await page.waitForFunction(() => window.acceptanceSnowFrames > 1);
+  await button(page, 'Свернуть').click();
+  assert.equal((await nativeWindow()).minimized, true);
+  await pause(500);
+  const frames = await page.evaluate(() => window.acceptanceSnowFrames);
+  await pause(1000);
+  assert.equal(await page.evaluate(() => window.acceptanceSnowFrames), frames);
+  if (measureFrost) metrics.frost_on_minimized = await sampleExistingWindow();
+  await restoreFromDuplicate();
+  await page.waitForFunction((previous) => window.acceptanceSnowFrames > previous, frames);
+  return { minimized_pauses_snow: true, restore_resumes_snow: true, intensity: 61, ...(measureFrost ? { metrics } : {}) };
+}
+
 try {
   const first = await start();
   const { page } = first;
@@ -256,15 +337,20 @@ try {
   await page.screenshot({path:join(screenshots, 'windows-theme.png')});
   const accent = await page.locator('html').evaluate((node) => getComputedStyle(node).getPropertyValue('--accent').trim());
   assert.equal(accent, '#c4a8f4');
+  const phase4Result = phase4 ? await verifyFrost(page) : undefined;
   await close(first);
 
   const second = await start();
   await second.page.waitForFunction(() => document.querySelector('#model').value === 'giga-harness-mock');
-  assert.equal(await second.page.locator('html').evaluate((node) => getComputedStyle(node).getPropertyValue('--accent').trim()), '#c4a8f4');
+  assert.equal(await second.page.locator('html').evaluate((node) => getComputedStyle(node).getPropertyValue('--accent').trim()), phase4 ? '#8cd3ff' : '#c4a8f4');
+  if (phase4) {
+    assert.equal(await second.page.locator('html').getAttribute('data-theme'), 'frost');
+    assert.equal(await second.page.locator('#snow-intensity').inputValue(), '61');
+  }
   await second.page.getByText('GIGA_FIXTURE_TEST исправь тест', {exact:false}).first().waitFor();
   await closeByWindowButton(second);
   assert.deepEqual(errors, []);
-  console.log(JSON.stringify({ status:'passed', startup_ms:first.startupMs, restart_ms:second.startupMs, window_controls:'passed', screenshots, phase3:phase3Result }));
+  console.log(JSON.stringify({ status:'passed', startup_ms:first.startupMs, restart_ms:second.startupMs, window_controls:'passed', screenshots, phase3:phase3Result, phase4:phase4Result }));
 } finally {
   for (const process of active) if (process.exitCode === null) process.kill();
   await rm(temporary, { recursive:true, force:true, maxRetries:8, retryDelay:400 });

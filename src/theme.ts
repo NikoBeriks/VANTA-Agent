@@ -91,6 +91,7 @@ function applyMotion() {
   const root = document.documentElement;
   const festive = theme.preset === 'frost' && theme.festiveEffects && theme.motion > 0 && !reducedMotion.matches;
   root.dataset.festive = String(festive);
+  root.dataset.snowfall = String(festive && theme.snowIntensity > 0 && !document.hidden);
   root.dataset.windowHidden = String(document.hidden);
   updateSnowfall(festive, theme.snowIntensity);
 }

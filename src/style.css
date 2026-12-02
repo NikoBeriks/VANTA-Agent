@@ -534,12 +534,7 @@ dialog::backdrop { background: #070a09b3; }
   --accent-line: rgba(140, 211, 255, 0.36);
 }
 :root[data-theme="frost"] .shell { z-index: 2; }
-:root[data-theme="frost"] .topbar,
-:root[data-theme="frost"] .sidebar,
-:root[data-theme="frost"] .inspector,
-:root[data-theme="frost"] .log,
-:root[data-theme="frost"] .statusbar,
-:root[data-theme="frost"] dialog {
+:root[data-theme="frost"][data-snowfall="false"] :is(.topbar, .sidebar, .inspector, .log, .statusbar, dialog) {
   backdrop-filter: blur(12px) saturate(115%);
   -webkit-backdrop-filter: blur(12px) saturate(115%);
 }

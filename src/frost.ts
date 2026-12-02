@@ -13,8 +13,10 @@ let ctx: CanvasRenderingContext2D | null = null;
 let flakes: Flake[] = [];
 let rafId = 0;
 let lastTime = 0;
+let nextPaint = 0;
 let activeEnabled = false;
 let activeIntensity = 0;
+const PAINT_INTERVAL = 1000 / 30;
 
 function ensureCanvas() {
   if (canvas) return;
@@ -28,18 +30,15 @@ function ensureCanvas() {
 
 function resizeCanvas() {
   if (!canvas) return;
-  const dpr = Math.min(window.devicePixelRatio || 1, 2);
-  const w = window.innerWidth;
-  const h = window.innerHeight;
-  const width = Math.max(1, Math.floor(w * dpr));
-  const height = Math.max(1, Math.floor(h * dpr));
+  // Snow is a soft background effect. CSS-pixel resolution avoids a large backing store at high DPI.
+  const width = Math.max(1, window.innerWidth);
+  const height = Math.max(1, window.innerHeight);
   if (canvas.width !== width || canvas.height !== height) {
     canvas.width = width;
     canvas.height = height;
   }
-  canvas.style.width = w + 'px';
-  canvas.style.height = h + 'px';
-  if (ctx) ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  canvas.style.width = width + 'px';
+  canvas.style.height = height + 'px';
 }
 
 function seedFlakes(count: number) {
@@ -62,6 +61,7 @@ function stopLoop() {
     rafId = 0;
   }
   lastTime = 0;
+  nextPaint = 0;
 }
 
 function releaseCanvas() {
@@ -92,6 +92,9 @@ function tick(now: number) {
     stopLoop();
     return;
   }
+  rafId = requestAnimationFrame(tick);
+  if (now + 1 < nextPaint) return;
+  nextPaint = Math.max(nextPaint + PAINT_INTERVAL, now + PAINT_INTERVAL - 1);
   const dt = lastTime ? Math.min((now - lastTime) / 1000, 0.05) : 0.016;
   lastTime = now;
   const w = window.innerWidth;
@@ -118,7 +121,6 @@ function tick(now: number) {
     ctx.fill();
   }
   ctx.globalAlpha = 1;
-  rafId = requestAnimationFrame(tick);
 }
 
 export function updateSnowfall(enabled: boolean, intensity: number) {

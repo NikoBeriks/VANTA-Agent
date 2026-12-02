@@ -1,17 +1,23 @@
 param(
-  [Parameter(Mandatory=$true)][string]$Executable,
+  [Parameter(ParameterSetName='Launch',Mandatory=$true)][string]$Executable,
+  [Parameter(ParameterSetName='Existing',Mandatory=$true)][int]$ExistingProcessId,
   [ValidateRange(10,300)][int]$Seconds = 20,
   [ValidateRange(1,60)][int]$WarmupSeconds = 8
 )
 $ErrorActionPreference = 'Stop'
-$absoluteExe = (Resolve-Path -LiteralPath $Executable).Path
-$profile = New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) ('giga-idle-'+[guid]::NewGuid().ToString('N')))
-$previous = [Environment]::GetEnvironmentVariable('GIGA_HARNESS_PROFILE','Process')
-[Environment]::SetEnvironmentVariable('GIGA_HARNESS_PROFILE',$profile.FullName,'Process')
-try {
-  $app = Start-Process -FilePath $absoluteExe -WindowStyle Hidden -PassThru
-} finally {
-  [Environment]::SetEnvironmentVariable('GIGA_HARNESS_PROFILE',$previous,'Process')
+$profile = $null
+if ($PSCmdlet.ParameterSetName -eq 'Existing') {
+  $app = Get-Process -Id $ExistingProcessId
+} else {
+  $absoluteExe = (Resolve-Path -LiteralPath $Executable).Path
+  $profile = New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) ('giga-idle-'+[guid]::NewGuid().ToString('N')))
+  $previous = [Environment]::GetEnvironmentVariable('GIGA_HARNESS_PROFILE','Process')
+  [Environment]::SetEnvironmentVariable('GIGA_HARNESS_PROFILE',$profile.FullName,'Process')
+  try {
+    $app = Start-Process -FilePath $absoluteExe -WindowStyle Hidden -PassThru
+  } finally {
+    [Environment]::SetEnvironmentVariable('GIGA_HARNESS_PROFILE',$previous,'Process')
+  }
 }
 function Get-AppTree([int]$Root) {
   $processes = @(Get-CimInstance Win32_Process)
@@ -60,13 +66,15 @@ try {
     last = $last
   } | ConvertTo-Json -Depth 5
 } finally {
-  if (-not $app.HasExited) {
-    $app.CloseMainWindow() | Out-Null
-    if (-not $app.WaitForExit(3000)) { Stop-Process -Id $app.Id -ErrorAction SilentlyContinue }
-  }
-  $tempRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\') + '\'
-  $target = [IO.Path]::GetFullPath($profile.FullName)
-  if ($target.StartsWith($tempRoot,[StringComparison]::OrdinalIgnoreCase) -and $profile.Name.StartsWith('giga-idle-')) {
-    Remove-Item -LiteralPath $target -Recurse -Force -ErrorAction SilentlyContinue
+  if ($profile) {
+    if (-not $app.HasExited) {
+      $app.CloseMainWindow() | Out-Null
+      if (-not $app.WaitForExit(3000)) { Stop-Process -Id $app.Id -ErrorAction SilentlyContinue }
+    }
+    $tempRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\') + '\'
+    $target = [IO.Path]::GetFullPath($profile.FullName)
+    if ($target.StartsWith($tempRoot,[StringComparison]::OrdinalIgnoreCase) -and $profile.Name.StartsWith('giga-idle-')) {
+      Remove-Item -LiteralPath $target -Recurse -Force -ErrorAction SilentlyContinue
+    }
   }
 }
