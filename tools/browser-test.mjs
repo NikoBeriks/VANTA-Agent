@@ -19,6 +19,23 @@ const ROLES = new Set([
   "listitem", "main", "menu", "menuitem", "navigation", "option", "radio", "region",
   "searchbox", "status", "switch", "tab", "table", "textbox",
 ]);
+const LOCATOR_FIELDS = ["selector", "role", "name"];
+const STEP_FIELDS = new Map([
+  ["navigate", ["path"]],
+  ["snapshot", LOCATOR_FIELDS],
+  ["dom", LOCATOR_FIELDS],
+  ["click", LOCATOR_FIELDS],
+  ["fill", [...LOCATOR_FIELDS, "value"]],
+  ["expect_text", [...LOCATOR_FIELDS, "text"]],
+  ["screenshot", []],
+]);
+
+class InvalidScenario extends Error {
+  constructor(reason, index, type) {
+    super(reason);
+    this.details = { reason, index, type };
+  }
+}
 
 function fields(value, keys) {
   return value !== null && typeof value === "object" && !Array.isArray(value) &&
@@ -39,44 +56,42 @@ function sameOrigin(input, origin, base = origin) {
 }
 
 function validate(data) {
-  if (!fields(data, ["origin", "steps"]) || !bounded(data.origin, 255)) throw new Error();
+  if (!fields(data, ["origin", "steps"])) throw new InvalidScenario("unexpected_scenario_fields");
+  if (!bounded(data.origin, 255)) throw new InvalidScenario("invalid_origin");
   const match = /^http:\/\/(127\.0\.0\.1|localhost):([1-9]\d{0,4})$/.exec(data.origin);
   const port = Number(match?.[2]);
   const hostname = publicHostname(data.origin);
-  if ((!hostname && (!match || port > 65_535)) || !Array.isArray(data.steps) ||
-      !data.steps.length || data.steps.length > LIMITS.steps) {
-    throw new Error();
+  if (!hostname && (!match || port > 65_535)) throw new InvalidScenario("invalid_origin");
+  if (!Array.isArray(data.steps) || !data.steps.length || data.steps.length > LIMITS.steps) {
+    throw new InvalidScenario("steps_count");
   }
   const origin = new URL(data.origin).origin;
-  if (data.steps[0]?.type !== "navigate") throw new Error();
-  for (const step of data.steps) {
-    const hasLocator = step?.selector === undefined
-      ? ROLES.has(step?.role) && (step.name === undefined || bounded(step.name, 250))
-      : bounded(step.selector, 250) && step.role === undefined && step.name === undefined;
-    const noLocator = step?.selector === undefined && step?.role === undefined && step?.name === undefined;
-    const locatorFields = ["type", "selector", "role", "name"];
-    const valid = (() => {
-      switch (step?.type) {
-        case "navigate":
-          return fields(step, ["type", "path"]) && bounded(step.path, 2_000) &&
-            step.path.startsWith("/") && !step.path.startsWith("//") &&
-            !/[\u0000-\u0020\\]/.test(step.path) && sameOrigin(step.path, origin);
-        case "dom":
-        case "snapshot":
-          return fields(step, locatorFields) && (hasLocator || noLocator);
-        case "click":
-          return fields(step, locatorFields) && hasLocator;
-        case "fill":
-          return fields(step, [...locatorFields, "value"]) && hasLocator && bounded(step.value, 2_000, true);
-        case "expect_text":
-          return fields(step, [...locatorFields, "text"]) && hasLocator && bounded(step.text, 500);
-        case "screenshot":
-          return fields(step, ["type"]);
-        default:
-          return false;
+  if (data.steps[0]?.type !== "navigate") throw new InvalidScenario("navigate_first", 0);
+  for (const [index, step] of data.steps.entries()) {
+    const type = step?.type;
+    const allowed = STEP_FIELDS.get(type);
+    if (!allowed) throw new InvalidScenario("unknown_step_type", index);
+    if (!fields(step, ["type", ...allowed])) throw new InvalidScenario("unexpected_step_fields", index, type);
+    if (type === "navigate") {
+      if (!bounded(step.path, 2_000) || !step.path.startsWith("/") || step.path.startsWith("//") ||
+          /[\u0000-\u0020\\]/.test(step.path) || !sameOrigin(step.path, origin)) {
+        throw new InvalidScenario("same_origin_path_required", index, type);
       }
-    })();
-    if (!valid) throw new Error();
+      continue;
+    }
+    if (type === "screenshot") continue;
+    const hasLocator = step.selector === undefined
+      ? ROLES.has(step.role) && (step.name === undefined || bounded(step.name, 250))
+      : bounded(step.selector, 250) && step.role === undefined && step.name === undefined;
+    const optionalLocator = (type === "dom" || type === "snapshot") &&
+      LOCATOR_FIELDS.every((field) => step[field] === undefined);
+    if (!hasLocator && !optionalLocator) throw new InvalidScenario("locator_required", index, type);
+    if (type === "fill" && !bounded(step.value, 2_000, true)) {
+      throw new InvalidScenario("string_value_required", index, type);
+    }
+    if (type === "expect_text" && !bounded(step.text, 500)) {
+      throw new InvalidScenario("nonempty_string_text_required", index, type);
+    }
   }
   return { origin, port, hostname, steps: data.steps };
 }
@@ -242,8 +257,13 @@ async function main(args) {
   try {
     scenario = await readScenario(args[0]);
     output = await realpath(args[2] ?? os.tmpdir());
-  } catch {
-    return { ok: false, error: "invalid_spec", steps };
+  } catch (error) {
+    return {
+      ok: false,
+      error: "invalid_spec",
+      steps,
+      validation: error instanceof InvalidScenario ? error.details : { reason: "unreadable_scenario" },
+    };
   }
   const blocked = { http: 0, redirects: 0, websockets: 0 };
   const report = { ok: false, origin: scenario.origin, steps, blocked };

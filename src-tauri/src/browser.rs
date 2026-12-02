@@ -113,7 +113,7 @@ impl Browser {
 
     pub fn instructions(&self) -> String {
         format!(
-            r#"Browser Use для источника {}. Передай steps, начиная с {{"type":"navigate","path":"/"}}. snapshot возвращает доступные роли и имена. Для click, fill, dom и expect_text используй role и необязательное точное name или CSS selector. Для fill передай value, для expect_text передай text. screenshot сохраняет PNG локально. До 20 шагов в чистой сессии, переходы по относительным путям."#,
+            r##"Browser Use для источника {}. Каждый вызов открывает чистую сессию, до 20 шагов. Пример одного массива steps: [{{"type":"navigate","path":"/"}},{{"type":"snapshot"}},{{"type":"fill","role":"textbox","name":"Поиск","value":"пример"}},{{"type":"click","role":"button","name":"Найти"}},{{"type":"expect_text","selector":"#status","text":"Готово"}},{{"type":"dom","selector":"#status"}}]. Начинай с navigate и передавай все зависимые действия в одном массиве. Используй либо CSS selector, либо role с необязательным точным name. Не заполняй поля другого действия. Дополнительный шаг {{"type":"screenshot"}} сохраняет PNG локально. При invalid_spec исправь шаг с указанным validation.index (отсчёт с нуля) по validation.reason и повтори весь массив. Один navigate подтверждает лишь загрузку страницы."##,
             self.origin
         )
     }

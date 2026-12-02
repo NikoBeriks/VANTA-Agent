@@ -120,6 +120,18 @@ test("browser rejects unapproved origins and absolute navigation before launch",
   assert.equal(absolute.report.error, "invalid_spec");
 });
 
+test("browser identifies the invalid step and explains the locator contract without echoing values", async (t) => {
+  const { origin } = await listen(t, (_req, res) => html(res, "<button>Кнопка</button>"));
+  const result = await scenario(t, { origin, steps: [
+    { type: "navigate", path: "/" },
+    { type: "click", role: "button", selector: "#private-marker" },
+  ] });
+  assert.equal(result.exit, 1);
+  assert.equal(result.report.error, "invalid_spec");
+  assert.deepEqual(result.report.validation, { index: 1, type: "click", reason: "locator_required" });
+  assert.doesNotMatch(JSON.stringify(result.report), /private-marker/);
+});
+
 test("browser discovers accessible controls and interacts without CSS selectors", async (t) => {
   const { origin } = await listen(t, (req, res) => {
     const url = new URL(req.url, "http://unused.invalid");

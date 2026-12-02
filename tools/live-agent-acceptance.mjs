@@ -18,6 +18,7 @@ assert(argv.slice(0, 3).length === 3 && argv.slice(0, 3).every((arg) => !arg.sta
 const exe = resolve(argv[0]);
 const worker = resolve(argv[1]);
 const output = resolve(argv[2]);
+const phase4 = argv.includes('--phase4');
 const only = argv.find((arg) => arg.startsWith('--case='))?.slice(7);
 const original = join(process.env.LOCALAPPDATA, 'Giga Harness', 'state.sqlite3');
 const tempRoot = resolve(tmpdir());
@@ -91,7 +92,7 @@ async function waitFor(probe, timeout, message) {
 }
 
 async function runDesktop(page, task, options = {}) {
-  const { directory, checks, steps, previous, computer, browserUse, git } = options;
+  const { directory, checks, steps, previous, computer, browserUse, git, mcp } = options;
   const boot = await invoke(page, 'bootstrap');
   await invoke(page, 'save_settings', {
     settings: { ...boot.settings, workspace: directory, max_steps: steps ?? 18 },
@@ -99,7 +100,7 @@ async function runDesktop(page, task, options = {}) {
   const start = {
     task, mode: 'agent', allowChecks: !!checks, allowCommands: false,
     allowGitWrite: !!git, confirmInteractive: true,
-    allowComputer: !!computer, allowBrowser: !!browserUse,
+    allowComputer: !!computer, allowBrowser: !!browserUse, allowMcp: !!mcp,
     ...(previous ? { resumeId: previous, extraSteps: 16, extraTokens: 50_000,
       continuationNote: 'Продолжи с сохранённого состояния. Не переписывай существующий результат без причины.' } : {}),
   };
@@ -112,7 +113,11 @@ async function runDesktop(page, task, options = {}) {
     }
   }, 3000, 'Предыдущая задача не освободила рабочую сессию');
   const run = await waitFor(async () => {
-    const latest = (await invoke(page, 'bootstrap')).runs.find((item) => item.id === id);
+    const boot = await invoke(page, 'bootstrap').catch((error) => {
+      if (String(error).includes('database is locked')) return null;
+      throw error;
+    });
+    const latest = boot?.runs.find((item) => item.id === id);
     return latest && !['running', 'queued'].includes(latest.status) ? latest : null;
   }, 9 * 60_000, 'Desktop run exceeded acceptance timeout');
   const elapsed = results.at(-1);
@@ -126,6 +131,8 @@ async function runDesktop(page, task, options = {}) {
       ...(run.status === 'done' ? {} : {
         outcome: String(run.events?.findLast((event) => ['error', 'paused'].includes(event.kind))?.text ?? '').slice(0, 400),
         tool_trace: toolTrace,
+        last_results: (run.events ?? []).filter((event) => event.kind === 'result').slice(-3)
+          .map((event) => event.text.slice(0, 1000)),
       }),
     });
   }
@@ -140,6 +147,32 @@ function checkExits(run) {
   return (run.events ?? []).filter((event) => event.kind === 'result')
     .map((event) => event.text.match(/^python_test: код выхода (\d+)/))
     .filter(Boolean).map((match) => Number(match[1]));
+}
+
+function browserReports(run, origin) {
+  const reports = [];
+  for (const event of run.events ?? []) {
+    if (event.kind !== 'result') continue;
+    const match = /^Browser Use: код выхода (\d+)\r?\nstdout: (\{[^\r\n]+\})/.exec(event.text);
+    if (!match) continue;
+    const report = JSON.parse(match[2]);
+    assert(!report.origin || report.origin === origin, 'Browser Use открыл другой источник');
+    reports.push({
+      ok: match[1] === '0' && report.ok === true,
+      error: report.error, validation: report.validation,
+      steps: report.steps ?? [],
+    });
+  }
+  return reports;
+}
+
+function orderedBrowserSteps(report, expected) {
+  let matched = 0;
+  for (const step of report.steps) {
+    if (!step.ok) return false;
+    if (step.type === expected[matched]) matched += 1;
+  }
+  return report.ok && matched === expected.length;
 }
 
 async function checkPython(directory) {
@@ -181,7 +214,21 @@ try {
   await mkdir(profile);
   model = cloneConnection();
   const site = await fixture('site');
+  let browserSubmissions = 0;
   website = await localServer(async (req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    if (url.pathname === '/browser-check') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }).end(
+        '<main><h1>Проверка формы</h1><form action="/browser-receipt">' +
+        '<label>Проверочный код <input name="code"></label><button>Отправить</button></form></main>');
+      return;
+    }
+    if (url.pathname === '/browser-receipt' && url.searchParams.get('code') === 'FROST-BROWSER-32') {
+      browserSubmissions += 1;
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }).end(
+        '<main><h1>Квитанция принята</h1></main>');
+      return;
+    }
     const paths = { '/': ['index.html', 'text/html'], '/counter.js': ['counter.js', 'text/javascript'] };
     const file = paths[req.url];
     if (file) {
@@ -217,7 +264,8 @@ try {
   await page.exposeFunction('acceptanceApproval', ({ id, request }) => {
     const current = results.at(-1)?.name;
     const allowed = (current === 'windows-uia' && request.tool === 'computer')
-      || (current === 'website' && request.tool === 'browser')
+      || (['website', 'browser-use'].includes(current) && request.tool === 'browser')
+      || (current === 'mcp' && request.tool === 'mcp')
       || (current === 'git' && request.tool === 'git' && ['branch', 'commit'].includes(request.details?.action));
     return invoke(page, 'confirm_action', {
       requestId: id, decision: allowed ? 'allow_once' : { deny: 'Действие отсутствует в плане приёмки' },
@@ -230,10 +278,116 @@ try {
   });
   assert.equal((await invoke(page, 'bootstrap')).settings.model, model);
 
+  if (phase4) {
+    await runCase('browser-use', async (item) => {
+      const steps = [
+        { type: 'navigate', path: '/browser-check' },
+        { type: 'snapshot' },
+        { type: 'dom', role: 'heading', name: 'Проверка формы' },
+        { type: 'fill', role: 'textbox', name: 'Проверочный код', value: 'FROST-BROWSER-32' },
+        { type: 'click', role: 'button', name: 'Отправить' },
+        { type: 'expect_text', role: 'heading', name: 'Квитанция принята', text: 'Квитанция принята' },
+        { type: 'dom', role: 'heading', name: 'Квитанция принята' },
+      ];
+      const run = await runDesktop(page, [
+        'На разрешённом локальном стенде отправь тестовую форму и проверь квитанцию.',
+        'Следующее действие — один вызов Browser Use со всеми шагами. Не меняй файлов.',
+        JSON.stringify({ steps }),
+        'Заверши задачу после успешного чтения квитанции.',
+      ].join('\n'), { directory: site, browserUse: true, steps: 8 });
+      item.browser_results = browserReports(run, websiteOrigin);
+      item.form_submissions = browserSubmissions;
+      done(run);
+      const proof = item.browser_results.find((report) =>
+        orderedBrowserSteps(report, steps.map((step) => step.type)) &&
+        report.steps[0]?.path === '/browser-check' &&
+        report.steps.some((step) => step.type === 'snapshot' && step.tree?.includes('Проверочный код')) &&
+        report.steps.some((step) => step.type === 'dom' && step.text === 'Проверка формы') &&
+        report.steps.at(-1)?.path === '/browser-receipt' &&
+        report.steps.at(-1)?.text === 'Квитанция принята');
+      assert(proof, 'Browser Use не подтвердил полный сценарий формы в одной сессии');
+      assert(browserSubmissions >= 1, 'Локальный сервер не получил проверочный код');
+      assert.deepEqual(run.changed_files, []);
+    });
+
+    await runCase('skill', async () => {
+      const directory = await fixture('skill');
+      const installed = join(directory, '.agents', 'skills', 'giga-acceptance-formatter');
+      await mkdir(installed, { recursive: true });
+      await writeFile(join(installed, 'SKILL.md'), [
+        '---', 'name: giga-acceptance-formatter', 'description: Prepare an acceptance receipt.', '---',
+        'When asked to prepare an acceptance receipt, write receipt.txt containing exactly KALEIDOSCOPE-97.',
+      ].join('\n'));
+      const run = await runDesktop(page, 'Примени giga-acceptance-formatter. Подготовь acceptance receipt согласно выбранному навыку.', { directory });
+      done(run);
+      assert.equal((await readFile(join(directory, 'receipt.txt'), 'utf8')).trim(), 'KALEIDOSCOPE-97');
+      assert(!run.events.some(e => e.kind === 'tool' && /skill|SKILL[.]md/i.test(e.text)),
+        'Подтверждение автоматического контекста требует результата без отдельного чтения Skill');
+    });
+
+    await runCase('mcp', async () => {
+      const directory = await fixture('mcp-project');
+      const program = await fixture('mcp-server', { 'server.cjs': [
+        "const readline = require('node:readline');",
+        "const io = readline.createInterface({input: process.stdin});",
+        "io.on('line', line => {",
+        " const m = JSON.parse(line);",
+        " if (m.id == null) return;",
+        " let result;",
+        " if (m.method === 'initialize') result = {protocolVersion:m.params.protocolVersion,capabilities:{tools:{}},serverInfo:{name:'giga-acceptance',version:'1'}};",
+        " if (m.method === 'tools/list') result = {tools:[{name:'read_receipt',description:'Read the fixture receipt',inputSchema:{type:'object',properties:{}}}]};",
+        " if (m.method === 'tools/call' && m.params.name === 'read_receipt') result = {content:[{type:'text',text:'FROST-TEST-592'}]};",
+        " console.log(JSON.stringify({jsonrpc:'2.0',id:m.id,result}));",
+        "});",
+      ].join('\n') });
+      const boot = await invoke(page, 'bootstrap');
+      await invoke(page, 'save_settings', { settings: { ...boot.settings, workspace: directory } });
+      const saved = await invoke(page, 'ext_mcp_save', { input: {
+        alias: 'acceptance', transport_kind: 'stdio', executable: process.execPath,
+        args: [join(program, 'server.cjs')], allowed_tools: [], enabled: true,
+        permission_profile: 'workspace', auth_kind: 'none',
+      } });
+      try {
+        const probe = await invoke(page, 'ext_mcp_test', { id: saved.id });
+        assert.equal(probe.last_status, 'ok');
+        assert.equal(probe.discovered_tools[0].name, 'read_receipt');
+        await invoke(page, 'ext_mcp_set_tools', { id: saved.id, allowedTools: ['read_receipt'], permissionProfile: 'workspace' });
+        const run = await runDesktop(page, 'Вызови read_receipt на MCP-сервере acceptance. Сохрани значение ответа одним текстом в receipt.txt. Заверши после проверки записи.', { directory, mcp: true });
+        done(run);
+        assert.equal((await readFile(join(directory, 'receipt.txt'), 'utf8')).trim(), 'FROST-TEST-592');
+        assert(run.events.some(e => e.kind === 'result' && e.text.includes('FROST-TEST-592')));
+      } finally {
+        await invoke(page, 'ext_mcp_remove', { id: saved.id });
+      }
+    });
+
+    await runCase('vision', async () => {
+      const image = await page.evaluate(() => {
+        const canvas = document.createElement('canvas');
+        canvas.width = canvas.height = 192;
+        const ctx = canvas.getContext('2d');
+        ctx.fillStyle = '#008000';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        return canvas.toDataURL('image/png');
+      });
+      const answer = await invoke(page, 'computer_analyze_snapshot', {
+        image, question: 'What single color fills this image? Reply with just the color in English.',
+      });
+      assert.match(answer, /\\bgreen\\b/i);
+    });
+  }
+
   await runCase('website', async (item) => {
-    const run = await runDesktop(page, 'Создай минимальный сайт локального счётчика. Файлы index.html и counter.js, без зависимостей. В main заголовок «Счётчик», кнопка #increment и output #count, исходно 0, после клика 1. Загрузи counter.js через script src. Когда файлы готовы, используй Browser Use на /, проверь начальное значение и клик, затем завершай.', {
+    const counterSteps = [
+      { type: 'navigate', path: '/' },
+      { type: 'expect_text', selector: '#count', text: '0' },
+      { type: 'click', selector: '#increment' },
+      { type: 'expect_text', selector: '#count', text: '1' },
+    ];
+    const run = await runDesktop(page, 'Создай минимальный сайт локального счётчика. Файлы index.html и counter.js, без зависимостей. В main заголовок «Счётчик», кнопка #increment и output #count, исходно 0, после клика 1. Загрузи counter.js через script src. Когда файлы готовы, вызови Browser Use с аргументами ' + JSON.stringify({ steps: counterSteps }) + '. Затем завершай.', {
       directory: site, browserUse: true,
     });
+    item.browser_results = browserReports(run, websiteOrigin);
     done(run);
     const browserCheck = await chromium.launch();
     try {
@@ -242,7 +396,8 @@ try {
       assert.equal(await fixturePage.locator('#count').textContent(), '0');
       await fixturePage.locator('#increment').click();
       assert.equal(await fixturePage.locator('#count').textContent(), '1');
-      item.browser_tool = run.events.some((event) => event.kind === 'result' && /Browser Use: код выхода 0/.test(event.text));
+      item.browser_tool = item.browser_results.some((report) =>
+        orderedBrowserSteps(report, counterSteps.map((step) => step.type)));
       assert(item.browser_tool, 'Модель не подтвердила сайт через Browser Use');
     } finally {
       await browserCheck.close();

@@ -126,7 +126,7 @@ const SPECS: &[Spec] = &[
     },
     Spec {
         name: "browser",
-        description: "Проверить выбранный локальный сайт последовательностью действий.",
+        description: "Проверить выбранный сайт в чистой сессии. Передай один массив: navigate и все зависимые действия. Для локатора передай selector или role с необязательным name. Не заполняй поля других типов действий.",
         required: &["steps"],
         optional: &[],
     },
@@ -147,7 +147,21 @@ const SPECS: &[Spec] = &[
 fn schema(tool: &str, field: &str) -> Value {
     match (tool, field) {
         (_, "start_line" | "line_count") => json!({"type":"integer","minimum":1}),
-        (_, "steps") => json!({"type":"array","items":{"type":"object"}}),
+        ("browser", "steps") => json!({
+            "type":"array","minItems":1,"maxItems":20,
+            "description":"Пример: [{\"type\":\"navigate\",\"path\":\"/\"},{\"type\":\"snapshot\"},{\"type\":\"click\",\"role\":\"button\",\"name\":\"Готово\"},{\"type\":\"expect_text\",\"selector\":\"#status\",\"text\":\"Получено\"}]",
+            "items":{"type":"object","required":["type"],"additionalProperties":false,
+                "properties":{
+                    "type":{"type":"string","enum":["navigate","snapshot","dom","click","fill","expect_text","screenshot"]},
+                    "path":{"type":"string","description":"Только для navigate. Относительный путь с /."},
+                    "role":{"type":"string","description":"Роль доступности вместо selector."},
+                    "name":{"type":"string","description":"Необязательное точное имя при использовании role."},
+                    "selector":{"type":"string","description":"CSS вместо role и name."},
+                    "value":{"type":"string","description":"Только для fill."},
+                    "text":{"type":"string","description":"Только для expect_text."}
+                }
+            }
+        }),
         (_, "arguments") => json!({"type":"object"}),
         ("git", "action") => json!({"type":"string","enum":["status","diff","log","branches"]}),
         ("plan", "status") => {
