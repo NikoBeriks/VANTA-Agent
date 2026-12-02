@@ -1,5 +1,6 @@
 export type Monitor = { id: string; primary: boolean; x: number; y: number; width: number; height: number };
-export type VisionInput = { data_url: string; monitor?: Monitor };
+export type CaptureRegion = { x: number; y: number; width: number; height: number };
+export type VisionInput = { data_url: string; monitor?: Monitor; region?: CaptureRegion };
 
 export const maxImageAttachments = 2;
 const maxSourceBytes = 12 * 1024 * 1024;

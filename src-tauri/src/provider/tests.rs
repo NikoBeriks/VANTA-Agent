@@ -45,6 +45,7 @@ async fn desktop_vision_sends_multipart_without_storing_the_input_pixels() {
     let images = Images::prepare(vec![ImageInput {
         data_url: format!("data:image/png;base64,{}", STANDARD.encode(png)),
         monitor: None,
+        region: None,
     }])
     .unwrap();
     let execution = Execution {

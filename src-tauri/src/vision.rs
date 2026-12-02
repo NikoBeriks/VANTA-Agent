@@ -15,6 +15,8 @@ const INVALID_PNG: &str =
 pub struct ImageInput {
     pub data_url: String,
     pub monitor: Option<crate::computer::display::Monitor>,
+    #[serde(default)]
+    pub region: Option<crate::computer::display::CaptureRegion>,
 }
 
 #[derive(Clone, Default)]
@@ -26,6 +28,7 @@ struct Image {
     width: u32,
     height: u32,
     monitor: Option<crate::computer::display::Monitor>,
+    region: Option<crate::computer::display::CaptureRegion>,
 }
 
 impl Images {
@@ -40,11 +43,50 @@ impl Images {
                 if let Some(monitor) = &item.monitor {
                     monitor.physical_point(0, 0)?;
                 }
+                if let Some(region) = &item.region {
+                    if region.width <= 0 || region.height <= 0 {
+                        return Err("Некорректные размеры области снимка".into());
+                    }
+                }
                 image.monitor = item.monitor;
+                image.region = item.region;
                 Ok(image)
             })
             .collect::<Result<Vec<_>, String>>()?;
         Ok(Self(images))
+    }
+
+    pub fn resolve_snapshot_point(
+        &self,
+        space: crate::computer::input::CoordSpace,
+        x: i32,
+        y: i32,
+    ) -> Result<(i32, i32), String> {
+        use crate::computer::input::CoordSpace;
+        if space == CoordSpace::Physical {
+            return Ok((x, y));
+        }
+        let image = self
+            .0
+            .iter()
+            .rev()
+            .find(|img| img.region.is_some() || img.monitor.is_some())
+            .ok_or("Для координат image/normalized требуется вложенный снимок экрана или окна")?;
+        let region = image
+            .region
+            .clone()
+            .or_else(|| {
+                image
+                    .monitor
+                    .as_ref()
+                    .map(crate::computer::display::CaptureRegion::from_monitor)
+            })
+            .ok_or("У снимка отсутствует геометрия области")?;
+        match space {
+            CoordSpace::Physical => Ok((x, y)),
+            CoordSpace::Image => region.image_to_physical(x, y, image.width, image.height),
+            CoordSpace::Normalized => region.normalized_to_physical(x, y),
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -68,11 +110,18 @@ impl Images {
     pub fn message(&self, task: &str, computer_control: bool) -> Value {
         let mut parts = vec![json!({"type":"text","text":task})];
         for image in &self.0 {
-            if let Some(monitor) = image.monitor.as_ref().filter(|_| computer_control) {
+            let area = image.region.as_ref().cloned().or_else(|| {
+                image
+                    .monitor
+                    .as_ref()
+                    .map(crate::computer::display::CaptureRegion::from_monitor)
+            });
+            if let Some(region) = area.as_ref().filter(|_| computer_control) {
                 let context = format!(
-                    "Следующее изображение — сохранённый снимок монитора. Его размер {}×{} пикселей. Начало монитора в физических координатах Windows ({}, {}), физический размер {}×{}. Для действия computer input с координатами преобразуй пиксель снимка (u,v) в физическую точку: x={}+u×{}/{}, y={}+v×{}/{}. Доступно только выбранное пользователем окно, а действия требуют подтверждения. Снимок может устареть после изменения интерфейса.",
-                    image.width, image.height, monitor.x, monitor.y, monitor.width, monitor.height,
-                    monitor.x, monitor.width, image.width, monitor.y, monitor.height, image.height
+                    "Следующее изображение — сохранённый снимок экрана/окна. Его размер {}×{} пикселей. Начало области в физических координатах Windows ({}, {}), физический размер {}×{}. Для точного клика без ручного пересчёта передавай пиксели снимка (0..{}, 0..{}) с \"coord_space\":\"image\" (или 0..1000 с \"coord_space\":\"normalized\") в computer input, либо точные физические координаты (x={}+u×{}/{}, y={}+v×{}/{}). Доступно только выбранное пользователем окно, а действия требуют подтверждения.",
+                    image.width, image.height, region.x, region.y, region.width, region.height,
+                    image.width.saturating_sub(1), image.height.saturating_sub(1),
+                    region.x, region.width, image.width, region.y, region.height, image.height
                 );
                 parts.push(json!({"type":"text","text":context}));
             }
@@ -128,6 +177,7 @@ fn clean_png(url: &str) -> Result<Image, String> {
         width: frame.width,
         height: frame.height,
         monitor: None,
+        region: None,
     })
 }
 
@@ -195,6 +245,14 @@ mod tests {
             height: 2,
         });
         let images = Images(vec![image]);
+        let (px, py) = images
+            .resolve_snapshot_point(crate::computer::input::CoordSpace::Image, 2, 0)
+            .unwrap();
+        assert_eq!((px, py), (-36, 10));
+        let (nx, ny) = images
+            .resolve_snapshot_point(crate::computer::input::CoordSpace::Normalized, 500, 500)
+            .unwrap();
+        assert_eq!((nx, ny), (-36, 11));
         let message = images.message("fixture", true);
         assert_eq!(message["content"][0]["text"], "fixture");
         assert!(message["content"][1]["text"]

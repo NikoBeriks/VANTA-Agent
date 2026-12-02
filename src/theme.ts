@@ -108,6 +108,17 @@ function apply() {
   const root = document.documentElement;
   for (const key of Object.keys(colorLabels) as (keyof Colors)[]) root.style.setProperty('--' + key, theme[key]);
   root.style.setProperty('--ink', contrast('#111814', theme.accent) >= 4.5 ? '#111814' : '#ffffff');
+  const darkPlate = '#121a18';
+  const lightPlate = '#f3f6f5';
+  const panelContrast = contrast(theme.accent, theme.panel);
+  const logoBg = panelContrast >= 3.2
+    ? 'color-mix(in srgb, var(--panel), var(--bg) 35%)'
+    : contrast(theme.accent, darkPlate) >= contrast(theme.accent, lightPlate)
+      ? darkPlate
+      : lightPlate;
+  root.style.setProperty('--logo-bg', logoBg);
+  root.style.setProperty('--logo-glyph', theme.accent);
+  root.style.setProperty('--logo-border', 'color-mix(in srgb, var(--border), var(--accent) 26%)');
   root.style.setProperty('--surface-opacity', String(theme.opacity) + '%');
   root.style.setProperty('--accent-glow', String(theme.glow) + 'px');
   root.style.setProperty('--text-size', String(theme.size) + 'px');

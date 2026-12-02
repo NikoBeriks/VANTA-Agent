@@ -167,13 +167,27 @@ async fn clicks_and_types_in_one_window_and_refuses_a_second_window() {
         ((left + right) / 2, (top + bottom) / 2)
     }
     let (x, y) = center(&other_tree, "Other window apply");
-    assert!(input::perform(&target, input::DesktopInput::Click { x, y })
-        .await
-        .is_err());
+    assert!(input::perform(
+        &target,
+        input::DesktopInput::Click {
+            x,
+            y,
+            coord_space: input::CoordSpace::Physical
+        }
+    )
+    .await
+    .is_err());
     let (x, y) = center(&main_tree, "Fixture edit");
-    input::perform(&target, input::DesktopInput::Click { x, y })
-        .await
-        .unwrap();
+    input::perform(
+        &target,
+        input::DesktopInput::Click {
+            x,
+            y,
+            coord_space: input::CoordSpace::Physical
+        },
+    )
+    .await
+    .unwrap();
     let title = "Ввод мышью и клавиатурой";
     input::perform(&target, input::DesktopInput::Text { text: title.into() })
         .await
@@ -195,12 +209,26 @@ async fn clicks_and_types_in_one_window_and_refuses_a_second_window() {
     .await
     .unwrap();
     let (x, y) = center(&main_tree, "Fixture apply");
-    input::perform(&target, input::DesktopInput::Move { x, y })
-        .await
-        .unwrap();
-    input::perform(&target, input::DesktopInput::Click { x, y })
-        .await
-        .unwrap();
+    input::perform(
+        &target,
+        input::DesktopInput::Move {
+            x,
+            y,
+            coord_space: input::CoordSpace::Physical,
+        },
+    )
+    .await
+    .unwrap();
+    input::perform(
+        &target,
+        input::DesktopInput::Click {
+            x,
+            y,
+            coord_space: input::CoordSpace::Physical,
+        },
+    )
+    .await
+    .unwrap();
     wait_for_fixture(pid, title).await;
     assert_eq!(other_target.title().unwrap(), "Giga Harness other fixture");
 }

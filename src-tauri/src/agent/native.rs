@@ -120,9 +120,9 @@ const SPECS: &[Spec] = &[
     },
     Spec {
         name: "computer",
-        description: "Осмотреть выбранное окно Windows или подтвердить действие в нём.",
+        description: "Осмотреть выбранное окно Windows, найти элемент или подтвердить действие в нём.",
         required: &["action"],
-        optional: &["target", "value", "input", "app"],
+        optional: &["target", "value", "input", "app", "query"],
     },
     Spec {
         name: "browser",
@@ -182,13 +182,15 @@ fn schema(tool: &str, field: &str) -> Value {
             json!({"type":"string","enum":["python_version","node_version","rust_version","python_test","cargo_test","npm_test","cargo_build","npm_build"]})
         }
         ("computer", "action") => {
-            json!({"type":"string","enum":["inspect","invoke","set_value","input","launch"]})
+            json!({"type":"string","enum":["inspect","find","invoke","set_value","input","launch"]})
         }
         ("computer", "app") => json!({"type":"string","enum":["notepad","calculator"]}),
         ("computer", "input") => json!({"type":"object","properties":{
-            "type":{"type":"string","enum":["focus","move","click","key","text"]},
+            "type":{"type":"string","enum":["focus","move","click","double_click","right_click","key","text","hotkey"]},
             "x":{"type":"integer"},"y":{"type":"integer"},
-            "key":{"type":"string"},"text":{"type":"string"}
+            "coord_space":{"type":"string","enum":["physical","image","normalized"]},
+            "key":{"type":"string"},"text":{"type":"string"},
+            "combo":{"type":"string","enum":["ctrl_a","ctrl_c","ctrl_v","ctrl_z","ctrl_s"]}
         },"required":["type"],"additionalProperties":false}),
         ("mcp", "action") => json!({"type":"string","enum":["list","call"]}),
         ("plugin", "action") => json!({"type":"string","enum":["list","call"]}),

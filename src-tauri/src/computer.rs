@@ -7,7 +7,7 @@ use std::{
 use windows::{
     core::{BOOL, BSTR},
     Win32::{
-        Foundation::{CloseHandle, FILETIME, HWND, LPARAM},
+        Foundation::{CloseHandle, FILETIME, HWND, LPARAM, RECT},
         System::{
             Com::{
                 CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
@@ -26,8 +26,8 @@ use windows::{
                 IUIAutomationValuePattern, UIA_InvokePatternId, UIA_ValuePatternId,
             },
             WindowsAndMessaging::{
-                EnumWindows, GetAncestor, GetShellWindow, GetWindowTextW, GetWindowThreadProcessId,
-                IsWindow, IsWindowVisible, GA_ROOT,
+                EnumWindows, GetAncestor, GetShellWindow, GetWindowRect, GetWindowTextW,
+                GetWindowThreadProcessId, IsWindow, IsWindowVisible, GA_ROOT,
             },
         },
     },
@@ -78,6 +78,7 @@ pub struct Element {
     pub can_invoke: bool,
     pub can_set_value: bool,
     pub bounds: Option<[i32; 4]>,
+    pub center: Option<[i32; 2]>,
 }
 
 pub fn list_windows() -> Result<Vec<Window>, String> {
@@ -143,6 +144,7 @@ pub async fn inspect(target: &Target) -> Result<Snapshot, String> {
                 .flatten()
                 .filter(|rect| rect.left < rect.right && rect.top < rect.bottom)
                 .map(|rect| [rect.left, rect.top, rect.right, rect.bottom]);
+            let center = bounds.map(|[l, t, r, b]| [(l + r) / 2, (t + b) / 2]);
             elements.push(Element {
                 id,
                 name,
@@ -153,6 +155,7 @@ pub async fn inspect(target: &Target) -> Result<Snapshot, String> {
                 can_invoke,
                 can_set_value,
                 bounds,
+                center,
             });
             Ok(false)
         })?;
@@ -162,6 +165,27 @@ pub async fn inspect(target: &Target) -> Result<Snapshot, String> {
         })
     })
     .await
+}
+
+pub async fn find_controls(target: &Target, query: &str) -> Result<Snapshot, String> {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() || needle.len() > 200 {
+        return Err("Укажите непустой текст поиска элемента (до 200 байт)".into());
+    }
+    let full = inspect(target).await?;
+    let elements = full
+        .elements
+        .into_iter()
+        .filter(|el| {
+            el.name.to_lowercase().contains(&needle)
+                || el.kind.to_lowercase().contains(&needle)
+                || el.automation_id.to_lowercase().contains(&needle)
+        })
+        .collect();
+    Ok(Snapshot {
+        elements,
+        truncated: full.truncated,
+    })
 }
 
 pub async fn invoke(target: &Target, id: &str) -> Result<(), String> {
@@ -342,6 +366,17 @@ impl Target {
         let mut title = [0; 257];
         let length = unsafe { GetWindowTextW(self.hwnd(), &mut title) };
         Ok(String::from_utf16_lossy(&title[..length.max(0) as usize]))
+    }
+
+    pub fn bounds(&self) -> Result<[i32; 4], String> {
+        self.validate()?;
+        let mut rect = RECT::default();
+        unsafe { GetWindowRect(self.hwnd(), &mut rect) }
+            .map_err(|_| "Не удалось получить границы выбранного окна".to_string())?;
+        if rect.right <= rect.left || rect.bottom <= rect.top {
+            return Err("Выбранное окно свёрнуто или не имеет видимых границ".into());
+        }
+        Ok([rect.left, rect.top, rect.right, rect.bottom])
     }
 
     fn hwnd(&self) -> HWND {

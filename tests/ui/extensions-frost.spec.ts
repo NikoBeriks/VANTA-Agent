@@ -48,6 +48,33 @@ test.describe('Giga Extensions, MCP Manager & Frost Edition', () => {
     await expect(page.locator('.topbar .frost-hat')).toBeHidden();
   });
 
+  test('UI-THEME-LOGO updates top-left logo accent dynamically without restart across themes and custom colors', async ({ page }) => {
+    await page.goto('/');
+    const glyphColor = () => page.locator('.topbar .brand-logo-glyph').first().evaluate((el) => getComputedStyle(el).fill);
+
+    // Default Obsidian accent (#a4ebc9 -> rgb(164, 235, 201))
+    await expect.poll(glyphColor).toBe('rgb(164, 235, 201)');
+
+    // Switch to Frost Edition (#8cd3ff -> rgb(140, 211, 255)) with no restart
+    await page.locator('[data-action="settings"]').click();
+    await page.locator('button[data-settings="theme"]').click();
+    await page.locator('button[data-preset="frost"]').click();
+    await expect.poll(glyphColor).toBe('rgb(140, 211, 255)');
+
+    // Switch away to Crimson (#f4a8ae -> rgb(244, 168, 174))
+    await page.locator('button[data-preset="crimson"]').click();
+    await expect.poll(glyphColor).toBe('rgb(244, 168, 174)');
+
+    // Light background + custom accent preserves readable contrast
+    await page.locator('input[type="text"][data-color="bg"]').fill('#f4f6f8');
+    await page.locator('input[type="text"][data-color="bg"]').dispatchEvent('change');
+    await page.locator('input[type="text"][data-color="panel"]').fill('#ffffff');
+    await page.locator('input[type="text"][data-color="panel"]').dispatchEvent('change');
+    await page.locator('input[type="text"][data-color="accent"]').fill('#1254d8');
+    await page.locator('input[type="text"][data-color="accent"]').dispatchEvent('change');
+    await expect.poll(glyphColor).toBe('rgb(18, 84, 216)');
+  });
+
   test('disables snowfall when prefers-reduced-motion is reduce', async ({ page }) => {
     await page.emulateMedia({ reducedMotion: 'reduce' });
     await page.goto('/');

@@ -367,7 +367,7 @@ fn decode(text: &str) -> Result<Action, &'static str> {
         "move" => &["from", "to"],
         "check" => &["name"],
         "terminal" => &["name"],
-        "computer" => &["action", "target", "value", "input", "app"],
+        "computer" => &["action", "target", "value", "input", "app", "query"],
         "browser" => &["steps"],
         "mcp" => &["action", "server", "name", "arguments"],
         "plugin" => &["action", "plugin_id", "name", "arguments"],
@@ -797,7 +797,7 @@ async fn drive(
         "Ты помощник Giga Harness. Ответь на языке пользователя. Инструменты в режиме чата недоступны.".to_owned()
     };
     if execution.computer.is_some() && run.mode == Mode::Agent && !readonly {
-        system.push_str("\nComputer Use работает с выбранным оператором окном. Начни с inspect. Для invoke и set_value передай target из дерева; для set_value также value. Действие input принимает объект: {\"type\":\"focus\"}, {\"type\":\"click\",\"x\":0,\"y\":0}, {\"type\":\"move\",\"x\":0,\"y\":0}, {\"type\":\"key\",\"key\":\"tab\"} или {\"type\":\"text\",\"text\":\"строка\"}. Координаты физические, левый верхний угол bounds задаёт x/y в пределах рабочего стола. Клавиши: tab, enter, escape, backspace, delete, space, left, right, up, down, home, end, page_up, page_down. Действие launch принимает app notepad или calculator. Запуск не меняет выбранное окно. Мутации подтверждаются по одному действию.");
+        system.push_str("\nComputer Use работает с выбранным оператором окном. Начни с inspect или find (с query). Дерево возвращает bounds и center [x,y] элементов. Для invoke и set_value передай target из дерева; для set_value также value. Действие input принимает объект: {\"type\":\"focus\"}, {\"type\":\"click\"|\"double_click\"|\"right_click\"|\"move\",\"x\":0,\"y\":0,\"coord_space\":\"physical|image|normalized\"}, {\"type\":\"key\",\"key\":\"tab\"}, {\"type\":\"text\",\"text\":\"строка\"} или {\"type\":\"hotkey\",\"combo\":\"ctrl_a|ctrl_c|ctrl_v|ctrl_z|ctrl_s\"}. При приложенном снимке используй coord_space:\"image\" (пиксели снимка) или \"normalized\" (0..1000) для точного попадания без пересчёта. Клавиши: tab, enter, escape, backspace, delete, space, left, right, up, down, home, end, page_up, page_down. Действие launch принимает app notepad или calculator. Мутации подтверждаются по одному действию.");
     }
     if let Some(browser) = execution
         .browser
@@ -1542,6 +1542,14 @@ async fn run_computer_tool(
         let snapshot = crate::computer::inspect(target).await?;
         return serde_json::to_string(&snapshot).map_err(|error| error.to_string());
     }
+    if action == "find" {
+        let query = call.args["query"]
+            .as_str()
+            .filter(|q| !q.trim().is_empty())
+            .ok_or("Укажите query для поиска элемента в окне")?;
+        let snapshot = crate::computer::find_controls(target, query).await?;
+        return serde_json::to_string(&snapshot).map_err(|error| error.to_string());
+    }
     let title = target.title()?;
     if action == "input" || action == "launch" {
         let argument = if action == "input" { "input" } else { "app" };
@@ -1554,7 +1562,8 @@ async fn run_computer_tool(
             let input: DesktopInput = serde_json::from_value(details.clone())
                 .map_err(|_| "Укажите допустимое действие Windows и его аргументы")?;
             input.validate()?;
-            Operation::Input(input)
+            let resolved = input.resolve_coordinates(&execution.images)?;
+            Operation::Input(resolved)
         } else {
             Operation::Launch(
                 serde_json::from_value(details.clone())
@@ -1588,7 +1597,7 @@ async fn run_computer_tool(
         return Ok("Действие в выбранном окне выполнено".into());
     }
     if !matches!(action, "invoke" | "set_value") {
-        return Err("Доступные действия: inspect, invoke, set_value, input, launch".into());
+        return Err("Доступные действия: inspect, find, invoke, set_value, input, launch".into());
     }
     let element = call.args["target"]
         .as_str()

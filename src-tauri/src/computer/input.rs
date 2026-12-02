@@ -8,10 +8,11 @@ use windows::Win32::{
         Input::KeyboardAndMouse::{
             GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
             KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
-            MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEINPUT, VIRTUAL_KEY, VK_BACK, VK_CONTROL,
+            MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_RIGHTDOWN,
+            MOUSEEVENTF_RIGHTUP, MOUSEINPUT, VIRTUAL_KEY, VK_A, VK_BACK, VK_C, VK_CONTROL,
             VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LBUTTON, VK_LEFT, VK_LWIN,
             VK_MBUTTON, VK_MENU, VK_NEXT, VK_PRIOR, VK_RBUTTON, VK_RETURN, VK_RIGHT, VK_RWIN,
-            VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+            VK_S, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP, VK_V, VK_Z,
         },
         WindowsAndMessaging::{
             GetAncestor, GetForegroundWindow, GetGUIThreadInfo, GetPhysicalCursorPos, IsIconic,
@@ -74,14 +75,56 @@ impl Key {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CoordSpace {
+    #[default]
+    Physical,
+    Image,
+    Normalized,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HotkeyCombo {
+    CtrlA,
+    CtrlC,
+    CtrlV,
+    CtrlZ,
+    CtrlS,
+}
+
 #[derive(Clone, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DesktopInput {
     Focus,
-    Move { x: i32, y: i32 },
-    Click { x: i32, y: i32 },
+    Move {
+        x: i32,
+        y: i32,
+        #[serde(default)]
+        coord_space: CoordSpace,
+    },
+    Click {
+        x: i32,
+        y: i32,
+        #[serde(default)]
+        coord_space: CoordSpace,
+    },
+    DoubleClick {
+        x: i32,
+        y: i32,
+        #[serde(default)]
+        coord_space: CoordSpace,
+    },
+    RightClick {
+        x: i32,
+        y: i32,
+        #[serde(default)]
+        coord_space: CoordSpace,
+    },
     Key { key: Key },
     Text { text: String },
+    Hotkey { combo: HotkeyCombo },
 }
 
 impl DesktopInput {
@@ -95,6 +138,44 @@ impl DesktopInput {
             }
         }
         Ok(())
+    }
+
+    pub fn resolve_coordinates(self, images: &crate::vision::Images) -> Result<Self, String> {
+        match self {
+            Self::Move { x, y, coord_space } => {
+                let (px, py) = images.resolve_snapshot_point(coord_space, x, y)?;
+                Ok(Self::Move {
+                    x: px,
+                    y: py,
+                    coord_space: CoordSpace::Physical,
+                })
+            }
+            Self::Click { x, y, coord_space } => {
+                let (px, py) = images.resolve_snapshot_point(coord_space, x, y)?;
+                Ok(Self::Click {
+                    x: px,
+                    y: py,
+                    coord_space: CoordSpace::Physical,
+                })
+            }
+            Self::DoubleClick { x, y, coord_space } => {
+                let (px, py) = images.resolve_snapshot_point(coord_space, x, y)?;
+                Ok(Self::DoubleClick {
+                    x: px,
+                    y: py,
+                    coord_space: CoordSpace::Physical,
+                })
+            }
+            Self::RightClick { x, y, coord_space } => {
+                let (px, py) = images.resolve_snapshot_point(coord_space, x, y)?;
+                Ok(Self::RightClick {
+                    x: px,
+                    y: py,
+                    coord_space: CoordSpace::Physical,
+                })
+            }
+            other => Ok(other),
+        }
     }
 }
 
@@ -138,13 +219,19 @@ pub async fn perform(target: &Target, input: DesktopInput) -> Result<(), String>
         if matches!(input, DesktopInput::Focus) {
             return focus(&session.target);
         }
-        let is_keyboard = matches!(input, DesktopInput::Key { .. } | DesktopInput::Text { .. });
+        let is_keyboard = matches!(
+            input,
+            DesktopInput::Key { .. } | DesktopInput::Text { .. } | DesktopInput::Hotkey { .. }
+        );
         if is_keyboard {
             focus(&session.target)?;
         }
         let events = match input {
             DesktopInput::Focus => unreachable!(),
-            DesktopInput::Move { x, y } | DesktopInput::Click { x, y } => {
+            DesktopInput::Move { x, y, .. }
+            | DesktopInput::Click { x, y, .. }
+            | DesktopInput::DoubleClick { x, y, .. }
+            | DesktopInput::RightClick { x, y, .. } => {
                 let point = POINT { x, y };
                 validate_point(session, point)?;
                 ensure_idle_input()?;
@@ -160,8 +247,25 @@ pub async fn perform(target: &Target, input: DesktopInput) -> Result<(), String>
                 if current != point {
                     return Err("Положение указателя изменилось. Повторите действие".into());
                 }
-                [MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP]
-                    .map(|flags| INPUT {
+                let flags_list: &[windows::Win32::UI::Input::KeyboardAndMouse::MOUSE_EVENT_FLAGS] =
+                    match input {
+                        DesktopInput::Click { .. } => {
+                            &[MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP]
+                        }
+                        DesktopInput::DoubleClick { .. } => &[
+                            MOUSEEVENTF_LEFTDOWN,
+                            MOUSEEVENTF_LEFTUP,
+                            MOUSEEVENTF_LEFTDOWN,
+                            MOUSEEVENTF_LEFTUP,
+                        ],
+                        DesktopInput::RightClick { .. } => {
+                            &[MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP]
+                        }
+                        _ => unreachable!(),
+                    };
+                flags_list
+                    .iter()
+                    .map(|&flags| INPUT {
                         r#type: INPUT_MOUSE,
                         Anonymous: INPUT_0 {
                             mi: MOUSEINPUT {
@@ -170,7 +274,7 @@ pub async fn perform(target: &Target, input: DesktopInput) -> Result<(), String>
                             },
                         },
                     })
-                    .to_vec()
+                    .collect::<Vec<_>>()
             }
             DesktopInput::Key { key } => {
                 validate_focused_control(session)?;
@@ -182,6 +286,22 @@ pub async fn perform(target: &Target, input: DesktopInput) -> Result<(), String>
                 text.encode_utf16()
                     .flat_map(|unit| key_pair(VIRTUAL_KEY(0), unit, KEYEVENTF_UNICODE))
                     .collect()
+            }
+            DesktopInput::Hotkey { combo } => {
+                validate_focused_control(session)?;
+                let vk = match combo {
+                    HotkeyCombo::CtrlA => VK_A,
+                    HotkeyCombo::CtrlC => VK_C,
+                    HotkeyCombo::CtrlV => VK_V,
+                    HotkeyCombo::CtrlZ => VK_Z,
+                    HotkeyCombo::CtrlS => VK_S,
+                };
+                vec![
+                    key_event(VK_CONTROL, 0, KEYBD_EVENT_FLAGS::default()),
+                    key_event(vk, 0, KEYBD_EVENT_FLAGS::default()),
+                    key_event(vk, 0, KEYEVENTF_KEYUP),
+                    key_event(VK_CONTROL, 0, KEYEVENTF_KEYUP),
+                ]
             }
         };
         if is_keyboard {
@@ -262,8 +382,8 @@ fn ensure_idle_input() -> Result<(), String> {
     Ok(())
 }
 
-fn key_pair(vk: VIRTUAL_KEY, scan: u16, flags: KEYBD_EVENT_FLAGS) -> [INPUT; 2] {
-    [flags, flags | KEYEVENTF_KEYUP].map(|flags| INPUT {
+fn key_event(vk: VIRTUAL_KEY, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
+    INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
             ki: KEYBDINPUT {
@@ -273,5 +393,9 @@ fn key_pair(vk: VIRTUAL_KEY, scan: u16, flags: KEYBD_EVENT_FLAGS) -> [INPUT; 2] 
                 ..Default::default()
             },
         },
-    })
+    }
+}
+
+fn key_pair(vk: VIRTUAL_KEY, scan: u16, flags: KEYBD_EVENT_FLAGS) -> [INPUT; 2] {
+    [flags, flags | KEYEVENTF_KEYUP].map(|flags| key_event(vk, scan, flags))
 }

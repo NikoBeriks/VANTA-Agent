@@ -1,6 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { byId, icon, make } from './dom';
-import { encodeVisionImage, type Monitor, type VisionInput } from './vision';
+import { encodeVisionImage, type CaptureRegion, type Monitor, type VisionInput } from './vision';
 
 type WindowInfo = { handle: string; pid: number; title: string };
 type Control = { id: string; name: string; kind: string; automation_id: string; depth: number; enabled: boolean; can_invoke: boolean; can_set_value: boolean };
@@ -28,7 +28,9 @@ let monitors: Monitor[] = [];
 let loadingMonitors = false;
 let analyzeButton: HTMLButtonElement | undefined;
 let attachSnapshot: HTMLButtonElement | undefined;
+let captureWindowButton: HTMLButtonElement | undefined;
 let previewUrl: string | undefined;
+let previewRegion: CaptureRegion | undefined;
 let selected: WindowInfo | undefined;
 let handedOff: WindowInfo | undefined;
 let delegate: ((title: string, image?: VisionInput) => void) | undefined;
@@ -42,6 +44,7 @@ function updateControls() {
     analyzeButton.title = visionAvailable() ? '' : 'Выберите модель AI Studio с пометкой «изображения»';
   }
   if (attachSnapshot) attachSnapshot.disabled = busy || !previewUrl;
+  if (captureWindowButton) captureWindowButton.disabled = busy || !selected || !monitors.length;
   for (const control of [scan, handoff, focus, ...inputButtons]) {
     control.disabled = busy || !selected || (pointForm.contains(control) && !monitors.length);
   }
@@ -50,6 +53,7 @@ function updateControls() {
 function clearPreview() {
   if (previewUrl) URL.revokeObjectURL(previewUrl);
   previewUrl = undefined;
+  previewRegion = undefined;
   screenshot.hidden = true;
   screenshot.removeAttribute('src');
   if (analyzeButton) analyzeButton.disabled = true;
@@ -244,6 +248,23 @@ export function initComputer(onDelegate: (title: string, image?: VisionInput) =>
     screenshot.hidden = false;
     message('Проверьте видимые данные на снимке перед отправкой');
   }));
+  captureWindowButton = button('Снять выбранное окно', 'command');
+  captureWindowButton.id = 'computer-capture-window';
+  captureWindowButton.disabled = true;
+  byId('computer-capture').after(captureWindowButton);
+  captureWindowButton.addEventListener('click', () => void perform(async () => {
+    const monitor = currentMonitor();
+    if (!monitor || !selected) throw new Error('Выберите монитор и окно');
+    const res = await invoke<{ data_base64: string; region: CaptureRegion }>('computer_capture_window', { monitor });
+    if (!dialog.open || currentMonitor() !== monitor) return;
+    const raw = Uint8Array.from(atob(res.data_base64), (c) => c.charCodeAt(0));
+    clearPreview();
+    previewRegion = res.region;
+    previewUrl = URL.createObjectURL(new Blob([raw], { type: 'image/bmp' }));
+    screenshot.src = previewUrl;
+    screenshot.hidden = false;
+    message('Снимок выбранного окна готов (1:1 область)');
+  }));
   analyzeButton = button('Отправить снимок в AI Studio', 'eye');
   analyzeButton.id = 'computer-analyze-snapshot';
   analyzeButton.disabled = true;
@@ -257,7 +278,11 @@ export function initComputer(onDelegate: (title: string, image?: VisionInput) =>
     if (!url || !monitor) throw new Error('Сначала сделайте снимок выбранного монитора');
     await screenshot.decode();
     if (!dialog.open || url !== previewUrl) throw new Error('Снимок изменился. Сделайте новый снимок');
-    return { data_url: encodeVisionImage(screenshot, screenshot.naturalWidth, screenshot.naturalHeight), monitor };
+    return {
+      data_url: encodeVisionImage(screenshot, screenshot.naturalWidth, screenshot.naturalHeight),
+      monitor,
+      region: previewRegion,
+    };
   }
   analyzeButton.addEventListener('click', () => void perform(async () => {
     const image = await snapshotImage();
@@ -284,10 +309,13 @@ export function initComputer(onDelegate: (title: string, image?: VisionInput) =>
     const monitor = currentMonitor();
     if (!monitor) return;
     const bounds = screenshot.getBoundingClientRect();
+    const area = previewRegion ?? monitor;
+    const offsetX = area.x - monitor.x;
+    const offsetY = area.y - monitor.y;
     pointX.value = String(Math.min(monitor.width - 1, Math.max(0,
-      Math.floor((event.clientX - bounds.left) * monitor.width / bounds.width))));
+      offsetX + Math.floor((event.clientX - bounds.left) * area.width / bounds.width))));
     pointY.value = String(Math.min(monitor.height - 1, Math.max(0,
-      Math.floor((event.clientY - bounds.top) * monitor.height / bounds.height))));
+      offsetY + Math.floor((event.clientY - bounds.top) * area.height / bounds.height))));
   });
   pointForm.addEventListener('submit', (event) => {
     event.preventDefault();

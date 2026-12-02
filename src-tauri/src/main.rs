@@ -841,6 +841,7 @@ fn main() {
             computer_clear,
             computer_monitors,
             computer_capture,
+            computer_capture_window,
             computer_analyze_snapshot,
             computer_input,
             computer_point,
@@ -955,6 +956,30 @@ async fn computer_capture(
         .map(tauri::ipc::Response::new)
 }
 
+#[derive(Serialize)]
+struct WindowCapture {
+    data_base64: String,
+    region: computer::display::CaptureRegion,
+}
+
+#[tauri::command]
+async fn computer_capture_window(
+    monitor: computer::display::Monitor,
+    state: State<'_, Desktop>,
+) -> Result<WindowCapture, String> {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    let bounds = target(state.inner())?.bounds()?;
+    let (bytes, region) = tokio::task::spawn_blocking(move || {
+        computer::display::capture_window_region(&monitor, bounds)
+    })
+    .await
+    .map_err(|_| "Поток захвата окна завершился с ошибкой")??;
+    Ok(WindowCapture {
+        data_base64: STANDARD.encode(bytes),
+        region,
+    })
+}
+
 #[tauri::command]
 async fn computer_analyze_snapshot(
     window: tauri::WebviewWindow,
@@ -969,7 +994,11 @@ async fn computer_analyze_snapshot(
     if question.is_empty() || question.len() > 2048 {
         return Err("Введите вопрос к снимку длиной до 2048 байт".into());
     }
-    let images = Images::prepare(vec![ImageInput { data_url: image, monitor: None }])?;
+    let images = Images::prepare(vec![ImageInput {
+        data_url: image,
+        monitor: None,
+        region: None,
+    }])?;
     let (confirm, decision) = oneshot::channel();
     let owner = window.clone();
     let model = settings.model.clone();
@@ -1008,12 +1037,20 @@ async fn computer_point(
     click: bool,
     state: State<'_, Desktop>,
 ) -> Result<(), String> {
-    use computer::input::DesktopInput;
+    use computer::input::{CoordSpace, DesktopInput};
     let (x, y) = monitor.physical_point(x, y)?;
     let input = if click {
-        DesktopInput::Click { x, y }
+        DesktopInput::Click {
+            x,
+            y,
+            coord_space: CoordSpace::Physical,
+        }
     } else {
-        DesktopInput::Move { x, y }
+        DesktopInput::Move {
+            x,
+            y,
+            coord_space: CoordSpace::Physical,
+        }
     };
     computer::input::perform(&target(state.inner())?, input).await
 }

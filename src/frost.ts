@@ -1,7 +1,7 @@
 interface Flake {
   x: number;
   y: number;
-  r: number;
+  size: number;
   vy: number;
   vx: number;
   alpha: number;
@@ -10,13 +10,32 @@ interface Flake {
 
 let canvas: HTMLCanvasElement | null = null;
 let ctx: CanvasRenderingContext2D | null = null;
+let sprite: HTMLCanvasElement | null = null;
 let flakes: Flake[] = [];
 let rafId = 0;
 let lastTime = 0;
 let nextPaint = 0;
 let activeEnabled = false;
 let activeIntensity = 0;
-const PAINT_INTERVAL = 1000 / 30;
+const PAINT_INTERVAL = 1000 / 24;
+
+function ensureSprite(): HTMLCanvasElement {
+  if (sprite) return sprite;
+  const off = document.createElement('canvas');
+  off.width = 16;
+  off.height = 16;
+  const sctx = off.getContext('2d');
+  if (sctx) {
+    const grad = sctx.createRadialGradient(8, 8, 1, 8, 8, 7.5);
+    grad.addColorStop(0, 'rgba(220, 238, 255, 1)');
+    grad.addColorStop(0.55, 'rgba(220, 238, 255, 0.72)');
+    grad.addColorStop(1, 'rgba(220, 238, 255, 0)');
+    sctx.fillStyle = grad;
+    sctx.fillRect(0, 0, 16, 16);
+  }
+  sprite = off;
+  return off;
+}
 
 function ensureCanvas() {
   if (canvas) return;
@@ -24,7 +43,8 @@ function ensureCanvas() {
   canvas.id = 'frost-snow';
   canvas.setAttribute('aria-hidden', 'true');
   document.body.prepend(canvas);
-  ctx = canvas.getContext('2d');
+  ctx = canvas.getContext('2d', { alpha: true, desynchronized: true }) ?? canvas.getContext('2d');
+  ensureSprite();
   resizeCanvas();
 }
 
@@ -47,10 +67,10 @@ function seedFlakes(count: number) {
   flakes = Array.from({ length: count }, () => ({
     x: Math.random() * w,
     y: Math.random() * h,
-    r: 0.9 + Math.random() * 1.7,
-    vy: 14 + Math.random() * 22,
-    vx: -6 + Math.random() * 12,
-    alpha: 0.2 + Math.random() * 0.42,
+    size: 2.2 + Math.random() * 3.4,
+    vy: 14 + Math.random() * 20,
+    vx: -5 + Math.random() * 10,
+    alpha: 0.22 + Math.random() * 0.44,
     phase: Math.random() * Math.PI * 2,
   }));
 }
@@ -72,6 +92,7 @@ function releaseCanvas() {
   }
   canvas = null;
   ctx = null;
+  sprite = null;
   flakes = [];
 }
 
@@ -82,33 +103,32 @@ function reconcileSnowfall() {
     return;
   }
   ensureCanvas();
-  const targetCount = Math.max(1, Math.round(activeIntensity * 0.85));
+  const targetCount = Math.max(1, Math.round(activeIntensity * 0.55));
   if (flakes.length !== targetCount) seedFlakes(targetCount);
   if (ctx && !rafId) rafId = requestAnimationFrame(tick);
 }
 
 function tick(now: number) {
-  if (!ctx || document.hidden) {
+  if (!ctx || !sprite || document.hidden) {
     stopLoop();
     return;
   }
   rafId = requestAnimationFrame(tick);
   if (now + 1 < nextPaint) return;
   nextPaint = Math.max(nextPaint + PAINT_INTERVAL, now + PAINT_INTERVAL - 1);
-  const dt = lastTime ? Math.min((now - lastTime) / 1000, 0.05) : 0.016;
+  const dt = lastTime ? Math.min((now - lastTime) / 1000, 0.05) : 0.041;
   lastTime = now;
   const w = window.innerWidth;
   const h = window.innerHeight;
 
   ctx.clearRect(0, 0, w, h);
-  ctx.fillStyle = '#dceeff';
   for (let i = 0; i < flakes.length; i += 1) {
     const f = flakes[i];
     f.phase += dt * 0.9;
-    f.x += (f.vx + Math.sin(f.phase) * 7) * dt;
+    f.x += (f.vx + Math.sin(f.phase) * 6) * dt;
     f.y += f.vy * dt;
-    if (f.y > h + 4) {
-      f.y = -4;
+    if (f.y > h + 6) {
+      f.y = -6;
       f.x = Math.random() * w;
     } else if (f.x < -6) {
       f.x = w + 4;
@@ -116,9 +136,7 @@ function tick(now: number) {
       f.x = -4;
     }
     ctx.globalAlpha = f.alpha;
-    ctx.beginPath();
-    ctx.arc(f.x, f.y, f.r, 0, Math.PI * 2);
-    ctx.fill();
+    ctx.drawImage(sprite, f.x, f.y, f.size, f.size);
   }
   ctx.globalAlpha = 1;
 }

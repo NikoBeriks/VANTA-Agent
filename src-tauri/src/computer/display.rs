@@ -21,6 +21,49 @@ const CAPTURE_ERROR: &str = "Не удалось получить снимок �
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
+pub struct CaptureRegion {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+impl CaptureRegion {
+    pub fn from_monitor(monitor: &Monitor) -> Self {
+        Self {
+            x: monitor.x,
+            y: monitor.y,
+            width: monitor.width,
+            height: monitor.height,
+        }
+    }
+
+    /// Maps image-space coordinates `(u, v)` in `0..img_w` x `0..img_h` to physical screen coordinates.
+    pub fn image_to_physical(&self, u: i32, v: i32, img_w: u32, img_h: u32) -> Result<(i32, i32), String> {
+        if img_w == 0 || img_h == 0 || self.width <= 0 || self.height <= 0 {
+            return Err("Некорректные размеры области снимка".into());
+        }
+        if !(0..img_w as i32).contains(&u) || !(0..img_h as i32).contains(&v) {
+            return Err("Координаты выходят за пределы снимка".into());
+        }
+        let px = self.x + ((i64::from(u) * i64::from(self.width) + i64::from(img_w) / 2) / i64::from(img_w)) as i32;
+        let py = self.y + ((i64::from(v) * i64::from(self.height) + i64::from(img_h) / 2) / i64::from(img_h)) as i32;
+        Ok((px.clamp(self.x, self.x + self.width - 1), py.clamp(self.y, self.y + self.height - 1)))
+    }
+
+    /// Maps normalized 0..=1000 coordinates to physical screen coordinates.
+    pub fn normalized_to_physical(&self, nx: i32, ny: i32) -> Result<(i32, i32), String> {
+        if !(0..=1000).contains(&nx) || !(0..=1000).contains(&ny) {
+            return Err("Нормализованные координаты должны быть в диапазоне 0..1000".into());
+        }
+        let px = self.x + ((i64::from(nx) * i64::from(self.width) + 500) / 1000) as i32;
+        let py = self.y + ((i64::from(ny) * i64::from(self.height) + 500) / 1000) as i32;
+        Ok((px.clamp(self.x, self.x + self.width - 1), py.clamp(self.y, self.y + self.height - 1)))
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Monitor {
     pub id: String,
     pub primary: bool,
@@ -124,26 +167,51 @@ pub fn capture(monitor: &Monitor) -> Result<Vec<u8>, String> {
     if source.is_invalid() {
         return Err(CAPTURE_ERROR.into());
     }
-    let result = capture_bitmap(source, &monitor);
+    let result = capture_bitmap(source, &CaptureRegion::from_monitor(&monitor));
     unsafe { ReleaseDC(None, source) };
     result
 }
 
-fn capture_bitmap(source: HDC, monitor: &Monitor) -> Result<Vec<u8>, String> {
+pub fn capture_window_region(monitor: &Monitor, bounds: [i32; 4]) -> Result<(Vec<u8>, CaptureRegion), String> {
+    let _dpi = DpiScope::enter()?;
+    let monitor = monitor.resolve()?;
+    let left = bounds[0].max(monitor.x);
+    let top = bounds[1].max(monitor.y);
+    let right = bounds[2].min(monitor.x + monitor.width);
+    let bottom = bounds[3].min(monitor.y + monitor.height);
+    if right <= left || bottom <= top {
+        return Err("Выбранное окно не пересекается с выбранным монитором".into());
+    }
+    let region = CaptureRegion {
+        x: left,
+        y: top,
+        width: right - left,
+        height: bottom - top,
+    };
+    let source = unsafe { GetDC(None) };
+    if source.is_invalid() {
+        return Err(CAPTURE_ERROR.into());
+    }
+    let bytes = capture_bitmap(source, &region);
+    unsafe { ReleaseDC(None, source) };
+    bytes.map(|b| (b, region))
+}
+
+fn capture_bitmap(source: HDC, region: &CaptureRegion) -> Result<Vec<u8>, String> {
     let destination = unsafe { CreateCompatibleDC(Some(source)) };
     if destination.is_invalid() {
         return Err(CAPTURE_ERROR.into());
     }
-    let result = copy_pixels(source, destination, monitor);
+    let result = copy_pixels(source, destination, region);
     let _ = unsafe { DeleteDC(destination) };
     result
 }
 
-fn copy_pixels(source: HDC, destination: HDC, monitor: &Monitor) -> Result<Vec<u8>, String> {
-    let longest = i64::from(monitor.width.max(monitor.height));
-    let scale = longest.min(1280);
-    let width = (i64::from(monitor.width) * scale / longest).max(1) as i32;
-    let height = (i64::from(monitor.height) * scale / longest).max(1) as i32;
+fn copy_pixels(source: HDC, destination: HDC, region: &CaptureRegion) -> Result<Vec<u8>, String> {
+    let longest = i64::from(region.width.max(region.height));
+    let scale = longest.min(1536);
+    let width = (i64::from(region.width) * scale / longest).max(1) as i32;
+    let height = (i64::from(region.height) * scale / longest).max(1) as i32;
     let byte_count = (width * height * 4) as u32;
     let info = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
@@ -175,10 +243,10 @@ fn copy_pixels(source: HDC, destination: HDC, monitor: &Monitor) -> Result<Vec<u
                 width,
                 height,
                 Some(source),
-                monitor.x,
-                monitor.y,
-                monitor.width,
-                monitor.height,
+                region.x,
+                region.y,
+                region.width,
+                region.height,
                 SRCCOPY | CAPTUREBLT,
             )
         };
