@@ -1,0 +1,37 @@
+{
+  "id": "rust-quality-helper",
+  "name": "Rust Quality Helper",
+  "version": "1.0.0",
+  "protocol_version": 1,
+  "description": "Декларативный помощник проверки Rust-проектов (зависит от workspace-guard)",
+  "author": "Giga Harness",
+  "license": "MIT",
+  "dependencies": [
+    { "id": "workspace-guard", "version_req": "^1.0.0" }
+  ],
+  "entry_point": { "kind": "declarative" },
+  "tools": [
+    {
+      "name": "checklist",
+      "description": "Возвращает чеклист качества Rust/Tauri",
+      "parameters_schema": { "type": "object", "properties": {} },
+      "requires_approval": false,
+      "timeout_ms": 2000,
+      "static_response": "1) cargo test 2) cargo clippy 3) проверка DPAPI и путей"
+    }
+  ],
+  "permissions": {
+    "profile": "read_only",
+    "allow_network": false,
+    "allow_fs_read": true,
+    "allow_fs_write": false,
+    "allowed_tools": []
+  },
+  "limits": {
+    "timeout_ms": 5000,
+    "max_memory_mb": 64,
+    "max_output_bytes": 65536
+  },
+  "lazy_activation": true,
+  "sandbox_enforced": true
+}

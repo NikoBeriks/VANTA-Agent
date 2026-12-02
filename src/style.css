@@ -549,3 +549,26 @@ dialog::backdrop { background: #070a09b3; }
 :root[data-window-hidden="true"] {
   --motion: 0ms !important;
 }
+
+/* Giga Orchestrator UI */
+.orchestrator-dialog { width: min(760px, 94vw); max-height: 86vh; }
+.orch-layout { display: flex; flex-direction: column; gap: 10px; padding: 14px; overflow: hidden; }
+.orch-controls { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px; align-items: end; }
+.orch-controls label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--secondary); }
+.orch-controls select, .orch-controls input[type="number"], .orch-layout textarea {
+  background: var(--bg); color: var(--text); border: 1px solid color-mix(in srgb, var(--text) 16%, transparent);
+  border-radius: 8px; padding: 6px 8px; font: inherit;
+}
+.orch-body { max-height: 320px; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; }
+.orch-list { display: flex; flex-direction: column; gap: 6px; }
+.orch-card { padding: 8px 10px; border-radius: 8px; background: color-mix(in srgb, var(--panel) 85%, var(--bg)); border: 1px solid color-mix(in srgb, var(--text) 10%, transparent); }
+.orch-card-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.orch-meta { display: flex; gap: 12px; font-size: 12px; color: var(--secondary); margin-top: 4px; }
+.orch-badge { font-size: 11px; padding: 2px 6px; border-radius: 999px; background: color-mix(in srgb, var(--accent) 16%, transparent); color: var(--accent); }
+.orch-graph { display: flex; flex-wrap: wrap; gap: 10px; }
+.orch-dag-node { min-width: 150px; padding: 8px 10px; border-radius: 8px; border: 1px solid color-mix(in srgb, var(--accent) 35%, transparent); background: var(--bg); }
+.orch-dag-id { font-weight: 600; font-size: 13px; }
+.orch-dag-role { font-size: 12px; color: var(--accent); }
+.orch-logs { display: flex; flex-direction: column; gap: 4px; font-family: var(--mono, monospace); font-size: 12px; }
+.orch-log-row { display: flex; gap: 6px; align-items: baseline; }
+.orch-result-pre { white-space: pre-wrap; margin: 0; font-size: 12px; background: var(--bg); padding: 10px; border-radius: 8px; }

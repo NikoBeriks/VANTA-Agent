@@ -1,0 +1,35 @@
+{
+  "id": "workspace-guard",
+  "name": "Workspace Guard",
+  "version": "1.0.0",
+  "protocol_version": 1,
+  "description": "Декларативный плагин защиты от случайной публикации секретов и .env",
+  "author": "Giga Harness",
+  "license": "MIT",
+  "dependencies": [],
+  "entry_point": { "kind": "declarative" },
+  "tools": [
+    {
+      "name": "policy_summary",
+      "description": "Показывает список защищённых шаблонов перед коммитом",
+      "parameters_schema": { "type": "object", "properties": {} },
+      "requires_approval": false,
+      "timeout_ms": 2000,
+      "static_response": "Заблокированы шаблоны: .env, id_rsa, *.pfx, *.pem"
+    }
+  ],
+  "permissions": {
+    "profile": "read_only",
+    "allow_network": false,
+    "allow_fs_read": true,
+    "allow_fs_write": false,
+    "allowed_tools": []
+  },
+  "limits": {
+    "timeout_ms": 5000,
+    "max_memory_mb": 64,
+    "max_output_bytes": 65536
+  },
+  "lazy_activation": true,
+  "sandbox_enforced": true
+}

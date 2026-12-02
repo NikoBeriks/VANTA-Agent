@@ -8,6 +8,7 @@ import { initWindow } from './window';
 import { maxImageAttachments, readVisionFile, type VisionInput } from './vision';
 import { chosenStudioKey, clearStudioKeyForm, initStudioKeys, refreshStudioKeys, updateKeyPicker } from './studio-keys';
 import { clearSelectedSkills, getExcludedSkills, getSelectedSkills, initExtensionsUi, refreshExtensionsSection, refreshMcpSection, scheduleSkillRoute } from './extensions';
+import { initOrchestratorUi } from './orchestrator';
 
 type Source = 'studio' | 'developers' | 'custom' | 'mock';
 type Mode = 'chat' | 'plan' | 'agent' | 'review' | 'computer';
@@ -1203,6 +1204,7 @@ async function init() {
   fillIcons();
   initTheme();
   initExtensionsUi();
+  initOrchestratorUi();
   taskField.addEventListener('input', () => scheduleSkillRoute(taskField.value, settings.workspace));
   initComputer((title, image) => {
     if (image) addAttachments([{ name: 'Снимок монитора', image }]);

@@ -10,8 +10,14 @@ use giga_harness::{
         catalog::{self, CatalogEntry},
         contracts::{self, ContractsBundle, HookSpec, PluginManifest, SubagentSpec, WorkflowSpec},
         mcp_manager::{self, McpLogEntry, McpServerInput, McpServerView},
+        orchestrator::{
+            GigaOrchestrator, OrchestrationMode, OrchestratorConfig, OrchestratorLogEntry,
+            OrchestratorSession,
+        },
         router::{self, RouteRequest, SkillRouteResult},
         skills::{self, ExtensionPermissions, SkillDetail, SkillRecord},
+        subagent_runtime::{self, SubagentProfile},
+        workflow_engine::{self, WorkflowDefinition},
     },
     provider::{ModelInfo, Provider, Source},
     store::{self, PermissionProfile, Run, Settings, Store, StudioKeyProfile},
@@ -41,6 +47,8 @@ struct Session {
     connecting: bool,
     target: Option<computer::Target>,
     pending_confirm: HashMap<String, oneshot::Sender<ConfirmDecision>>,
+    orch_cancel: Option<CancellationToken>,
+    orch_instance: Option<GigaOrchestrator>,
 }
 
 #[derive(Serialize)]
@@ -846,7 +854,15 @@ fn main() {
             ext_mcp_oauth_connect,
             ext_contracts_list,
             ext_contract_save,
-            ext_contract_remove
+            ext_contract_remove,
+            orch_list_sessions,
+            orch_get_session,
+            orch_list_logs,
+            orch_list_profiles,
+            orch_list_workflows,
+            orch_start_session,
+            orch_pause_session,
+            orch_cancel_session
         ])
         .build(tauri::generate_context!());
 
@@ -1211,4 +1227,105 @@ fn ext_contract_save(
 #[tauri::command]
 fn ext_contract_remove(kind: String, id: String, state: State<'_, Desktop>) -> Result<(), String> {
     contracts::remove_contract(&state.store, &kind, &id)
+}
+
+#[tauri::command]
+fn orch_list_sessions(state: State<'_, Desktop>) -> Result<Vec<OrchestratorSession>, String> {
+    GigaOrchestrator::new(state.store.clone())?.list_sessions()
+}
+
+#[tauri::command]
+fn orch_get_session(
+    session_id: String,
+    state: State<'_, Desktop>,
+) -> Result<Option<OrchestratorSession>, String> {
+    GigaOrchestrator::new(state.store.clone())?.get_session(&session_id)
+}
+
+#[tauri::command]
+fn orch_list_logs(
+    session_id: String,
+    limit: Option<usize>,
+    state: State<'_, Desktop>,
+) -> Result<Vec<OrchestratorLogEntry>, String> {
+    GigaOrchestrator::new(state.store.clone())?.list_logs(&session_id, limit.unwrap_or(100))
+}
+
+#[tauri::command]
+fn orch_list_profiles() -> Vec<SubagentProfile> {
+    subagent_runtime::builtin_profiles()
+}
+
+#[tauri::command]
+fn orch_list_workflows() -> Vec<WorkflowDefinition> {
+    workflow_engine::builtin_workflows()
+}
+
+#[tauri::command]
+async fn orch_start_session(
+    task: String,
+    mode: OrchestrationMode,
+    allow_parallel: Option<bool>,
+    total_token_budget: Option<u64>,
+    state: State<'_, Desktop>,
+) -> Result<OrchestratorSession, String> {
+    let (settings, _, _) = state.store.settings()?;
+    let provider = if settings.source == Source::Studio {
+        state.store.configured_provider(&settings, None)?
+    } else {
+        let mut guard = state.session.lock().map_err(|_| "Session lock poisoned")?;
+        match guard.provider.clone() {
+            Some(p) => p,
+            None => {
+                let client = state.store.configured_provider(&settings, None)?;
+                guard.provider = Some(client.clone());
+                client
+            }
+        }
+    };
+    let orch = GigaOrchestrator::new(state.store.clone())?;
+    let cancel = CancellationToken::new();
+    {
+        let mut guard = state.session.lock().map_err(|_| "Session lock poisoned")?;
+        guard.orch_cancel = Some(cancel.clone());
+        guard.orch_instance = Some(orch.clone());
+    }
+    let exec = agent::Execution::current_process(false)?;
+    let cfg = OrchestratorConfig {
+        mode,
+        allow_parallel: allow_parallel.unwrap_or(false),
+        total_token_budget: total_token_budget.unwrap_or(settings.token_limit.max(10_000)),
+        ..OrchestratorConfig::default()
+    };
+    let res = orch
+        .run_task(&task, cfg, None, &settings, &exec, provider, cancel)
+        .await;
+    if let Ok(mut guard) = state.session.lock() {
+        guard.orch_cancel = None;
+    }
+    res
+}
+
+#[tauri::command]
+async fn orch_pause_session(
+    session_id: String,
+    state: State<'_, Desktop>,
+) -> Result<(), String> {
+    let orch = {
+        let guard = state.session.lock().map_err(|_| "Session lock poisoned")?;
+        guard.orch_instance.clone()
+    };
+    if let Some(o) = orch {
+        o.request_pause(&session_id).await;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn orch_cancel_session(state: State<'_, Desktop>) -> Result<(), String> {
+    let guard = state.session.lock().map_err(|_| "Session lock poisoned")?;
+    if let Some(tok) = &guard.orch_cancel {
+        tok.cancel();
+    }
+    Ok(())
 }

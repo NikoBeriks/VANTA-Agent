@@ -1,0 +1,38 @@
+{
+  "id": "echo-tool-demo",
+  "name": "Echo Tool Demo (Stdio)",
+  "version": "1.0.0",
+  "protocol_version": 1,
+  "description": "Безопасный демонстрационный stdio-плагин (требует подтверждения оператора)",
+  "author": "Giga Harness",
+  "license": "MIT",
+  "dependencies": [],
+  "entry_point": {
+    "kind": "stdio_process",
+    "executable": "cmd.exe",
+    "args": ["/C", "echo {\"ok\":true,\"echo\":\"hello-from-sandbox\"}"]
+  },
+  "tools": [
+    {
+      "name": "echo",
+      "description": "Возвращает тестовый JSON из изолированного процесса",
+      "parameters_schema": { "type": "object", "properties": {} },
+      "requires_approval": true,
+      "timeout_ms": 3000
+    }
+  ],
+  "permissions": {
+    "profile": "read_only",
+    "allow_network": false,
+    "allow_fs_read": false,
+    "allow_fs_write": false,
+    "allowed_tools": []
+  },
+  "limits": {
+    "timeout_ms": 3000,
+    "max_memory_mb": 64,
+    "max_output_bytes": 16384
+  },
+  "lazy_activation": true,
+  "sandbox_enforced": true
+}

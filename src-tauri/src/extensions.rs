@@ -1,8 +1,15 @@
+pub mod api_budget;
 pub mod catalog;
+pub mod collaboration;
 pub mod contracts;
+pub mod hooks_engine;
 pub mod mcp_manager;
+pub mod orchestrator;
+pub mod plugin_runtime;
 pub mod router;
 pub mod skills;
+pub mod subagent_runtime;
+pub mod workflow_engine;
 
 use crate::store::Store;
 
@@ -10,6 +17,11 @@ pub fn init_store(store: &Store) -> Result<(), String> {
     skills::init_table(store)?;
     mcp_manager::init_tables(store)?;
     contracts::init_tables(store)?;
+    plugin_runtime::init_tables(store)?;
+    hooks_engine::init_tables(store)?;
+    workflow_engine::init_tables(store)?;
+    subagent_runtime::init_tables(store)?;
+    orchestrator::init_tables(store)?;
     Ok(())
 }
 

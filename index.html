@@ -113,7 +113,7 @@
             <button type="button" class="run-button stop-button" hidden id="stop" data-action="stop" data-icon="stop" title="Остановить задачу" aria-label="Остановить задачу"></button>
           </div>
         </div>
-        <div class="composer-meta"><span id="workspace-hint"></span><button type="button" id="skill-router-btn" class="skill-router-pill" title="Настройка автоматического выбора навыков"><span id="skill-router-summary">Навыки: авто</span></button><span><kbd>Ctrl</kbd> <kbd>Enter</kbd> запуск</span></div>
+        <div class="composer-meta"><span id="workspace-hint"></span><button type="button" id="skill-router-btn" class="skill-router-pill" title="Настройка автоматического выбора навыков"><span id="skill-router-summary">Навыки: авто</span></button><button type="button" id="orchestrator-btn" class="skill-router-pill" title="Giga Orchestrator: управление субагентами и режимами">Оркестратор</button><span><kbd>Ctrl</kbd> <kbd>Enter</kbd> запуск</span></div>
       </form>
     </main>
 
@@ -472,6 +472,40 @@
         <button type="button" class="button" id="confirm-run">Разрешить для задачи</button>
         <button type="button" class="button subtle" id="confirm-deny">Отклонить</button>
       </div>
+    </div>
+  </dialog>
+  <dialog id="orchestrator-dialog" class="orchestrator-dialog" aria-labelledby="orchestrator-title">
+    <header class="dialog-header"><h2 id="orchestrator-title">Giga Orchestrator</h2><button id="orch-close" type="button" class="icon-button" data-icon="close" aria-label="Закрыть"></button></header>
+    <div class="orch-layout">
+      <div class="orch-controls">
+        <label><span>Режим</span><select id="orch-mode">
+          <option value="sequential_team">Последовательная команда</option>
+          <option value="developer_reviewer">Developer + Reviewer</option>
+          <option value="supervisor">Супервизор</option>
+          <option value="parallel_team">Параллельная команда</option>
+          <option value="single_agent">Одиночный агент</option>
+        </select></label>
+        <label class="checks-toggle"><input id="orch-parallel" type="checkbox">Параллельные шаги</label>
+        <label><span>Бюджет токенов</span><input id="orch-budget" type="number" min="10000" max="500000" step="10000" value="120000"></label>
+        <label><span>Сессия</span><select id="orch-session-select"></select></label>
+      </div>
+      <textarea id="orch-task" rows="2" placeholder="Задача для команды субагентов..."></textarea>
+      <div class="form-actions">
+        <button type="button" id="orch-start" class="button primary">Запустить</button>
+        <button type="button" id="orch-pause" class="button" disabled>Пауза</button>
+        <button type="button" id="orch-cancel" class="button" disabled>Отменить</button>
+        <button type="button" id="orch-rerun" class="button subtle" disabled>Повторить</button>
+      </div>
+      <p id="orch-summary" class="secondary"></p>
+      <p id="orch-notice" class="notice" role="status" hidden></p>
+      <div class="tabs" role="tablist">
+        <button type="button" data-orch-tab="agents" aria-pressed="true">Агенты</button>
+        <button type="button" data-orch-tab="graph" aria-pressed="false">Граф</button>
+        <button type="button" data-orch-tab="logs" aria-pressed="false">Журнал</button>
+        <button type="button" data-orch-tab="results" aria-pressed="false">Результаты</button>
+        <button type="button" data-orch-tab="catalog" aria-pressed="false">Workflows и роли</button>
+      </div>
+      <div id="orch-body" class="orch-body"></div>
     </div>
   </dialog>
   <div id="toasts" role="status" aria-live="polite"></div>
