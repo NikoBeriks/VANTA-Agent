@@ -11,7 +11,13 @@
   <div id="wallpaper" aria-hidden="true"></div>
   <div class="shell" id="app">
     <header class="topbar">
-      <div class="identity" data-tauri-drag-region><img src="/mark.svg" alt="" width="28" height="28"><span>Giga Harness</span></div>
+      <div class="identity" data-tauri-drag-region>
+        <span class="brand-mark">
+          <img src="/mark.svg" alt="" width="28" height="28">
+          <svg class="frost-hat" viewBox="0 0 32 24" aria-hidden="true"><path d="M5 18c2-8 9-14 18-13 2 .2 4 1.5 5 3-3 1-5 3-6 6l-17 4z" fill="#c93642"/><path d="M3 17.5c0-1.4 1.2-2.5 2.6-2.5h17.8c1.4 0 2.6 1.1 2.6 2.5S24.8 20 23.4 20H5.6C4.2 20 3 18.9 3 17.5z" fill="#eef6ff"/><circle cx="27.5" cy="9.5" r="2.8" fill="#eef6ff"/></svg>
+        </span>
+        <span>Giga Harness</span>
+      </div>
       <button type="button" class="icon-button" id="toggle-nav" data-action="toggle-nav" aria-expanded="true" data-icon="left" title="Боковая панель" aria-label="Боковая панель"></button>
       <button type="button" id="workspace-button" class="workspace-button" data-action="projects" aria-haspopup="dialog"><span data-icon="folder"></span><span id="workspace-name">Рабочая папка</span><span data-icon="chevron"></span></button>
       <div class="window-drag" data-tauri-drag-region aria-hidden="true"></div>
@@ -64,7 +70,10 @@
         <section id="empty" class="empty">
           <div class="rig-art" aria-hidden="true">
             <div class="rig-line"></div><span class="rig-node rig-a"></span><span class="rig-node rig-b"></span>
-            <img class="rig-mark" src="/mark.svg" alt="" width="88" height="88">
+            <span class="brand-mark brand-mark-lg">
+              <img class="rig-mark" src="/mark.svg" alt="" width="88" height="88">
+              <svg class="frost-hat frost-hat-lg" viewBox="0 0 32 24" aria-hidden="true"><path d="M5 18c2-8 9-14 18-13 2 .2 4 1.5 5 3-3 1-5 3-6 6l-17 4z" fill="#c93642"/><path d="M3 17.5c0-1.4 1.2-2.5 2.6-2.5h17.8c1.4 0 2.6 1.1 2.6 2.5S24.8 20 23.4 20H5.6C4.2 20 3 18.9 3 17.5z" fill="#eef6ff"/><circle cx="27.5" cy="9.5" r="2.8" fill="#eef6ff"/></svg>
+            </span>
           </div>
           <h2>Поставьте задачу агенту</h2>
           <p>Опишите результат, который нужен от проекта. Действия агента и результаты проверок появятся здесь.</p>
@@ -103,7 +112,7 @@
             <button type="button" class="run-button stop-button" hidden id="stop" data-action="stop" data-icon="stop" title="Остановить задачу" aria-label="Остановить задачу"></button>
           </div>
         </div>
-        <div class="composer-meta"><span id="workspace-hint"></span><span><kbd>Ctrl</kbd> <kbd>Enter</kbd> запуск</span></div>
+        <div class="composer-meta"><span id="workspace-hint"></span><button type="button" id="skill-router-btn" class="skill-router-pill" title="Настройка автоматического выбора навыков"><span id="skill-router-summary">Навыки: авто</span></button><span><kbd>Ctrl</kbd> <kbd>Enter</kbd> запуск</span></div>
       </form>
     </main>
 
@@ -145,6 +154,8 @@
         <button type="button" data-settings="provider" aria-pressed="true"><span data-icon="link"></span>Подключение</button>
         <button type="button" data-settings="keys" aria-pressed="false"><span data-icon="key"></span>Ключи AI Studio</button>
         <button type="button" data-settings="limits" aria-pressed="false"><span data-icon="bolt"></span>Лимиты задач</button>
+        <button type="button" data-settings="extensions" aria-pressed="false"><span data-icon="map"></span>Расширения</button>
+        <button type="button" data-settings="mcp" aria-pressed="false"><span data-icon="terminal"></span>MCP-серверы</button>
         <button type="button" data-settings="theme" aria-pressed="false"><span data-icon="palette"></span>Оформление</button>
       </nav>
       <div class="settings-content">
@@ -215,6 +226,106 @@
             <p id="instructions-message" class="notice" role="status" hidden></p>
           </form>
         </section>
+        <section id="extensions-settings" hidden>
+          <h3>Giga Extensions и Skill Router</h3>
+          <p class="secondary">Навыки SKILL.md загружаются лениво, проверяются на совместимость и автоматически подбираются под задачу.</p>
+          <div class="tabs ext-tabs" role="tablist" aria-label="Разделы расширений">
+            <button type="button" data-ext-tab="skills" aria-pressed="true">Навыки</button>
+            <button type="button" data-ext-tab="catalog" aria-pressed="false">Каталог (14)</button>
+            <button type="button" data-ext-tab="contracts" aria-pressed="false">Плагины и Hooks</button>
+          </div>
+          <p id="ext-message" class="notice error" role="alert" hidden></p>
+          <div id="ext-tab-skills">
+            <div class="form-actions">
+              <button type="button" id="ext-import-folder-btn" class="button primary">Импорт из папки</button>
+            </div>
+            <form id="ext-git-form" class="settings-form ext-git-form">
+              <div class="field-grid">
+                <label class="field">HTTPS Git-репозиторий<input id="ext-git-url" type="url" placeholder="https://github.com/org/skill-repo" required></label>
+                <label class="field">Подпапка (необязательно)<input id="ext-git-subpath" type="text" placeholder="skills/my-skill"></label>
+              </div>
+              <label class="checks-toggle"><input id="ext-git-confirm" type="checkbox" required>Подтверждаю импорт SKILL.md из проверенного Git-источника</label>
+              <div class="form-actions"><button type="submit" class="button">Импортировать из Git</button></div>
+            </form>
+            <div id="ext-skills-list" class="ext-list"></div>
+          </div>
+          <div id="ext-tab-catalog" hidden>
+            <div id="ext-catalog-list" class="ext-list"></div>
+          </div>
+          <div id="ext-tab-contracts" hidden>
+            <div id="ext-contracts-list" class="ext-list"></div>
+          </div>
+        </section>
+        <section id="mcp-settings" hidden>
+          <h3>MCP Manager</h3>
+          <p class="secondary">Локальные и удалённые MCP-серверы. Параметры авторизации и токены OAuth хранятся в Windows DPAPI.</p>
+          <p id="mcp-message" class="notice error" role="alert" hidden></p>
+          <form id="mcp-form" class="settings-form">
+            <div class="field-grid">
+              <label class="field">Псевдоним<input id="mcp-alias" type="text" required maxlength="64" placeholder="context7"></label>
+              <label class="field">Транспорт
+                <select id="mcp-transport">
+                  <option value="http">Удалённый HTTPS</option>
+                  <option value="stdio">Локальный stdio</option>
+                </select>
+              </label>
+            </div>
+            <div id="mcp-http-wrap">
+              <label class="field">HTTPS URL<input id="mcp-url" type="url" placeholder="https://learn.microsoft.com/api/mcp"></label>
+            </div>
+            <div id="mcp-stdio-wrap" hidden>
+              <div class="field-grid">
+                <label class="field">Исполняемый файл<input id="mcp-executable" type="text" placeholder="C:\Tools\mcp-server.exe"></label>
+                <label class="field">Аргументы<input id="mcp-args" type="text" placeholder="--stdio"></label>
+              </div>
+            </div>
+            <div class="field-grid">
+              <label class="field">Авторизация
+                <select id="mcp-auth">
+                  <option value="none">Без авторизации</option>
+                  <option value="bearer">Bearer Token (DPAPI)</option>
+                  <option value="header">Заголовок API-ключа (DPAPI)</option>
+                  <option value="oauth2">OAuth 2.0 PKCE (DPAPI)</option>
+                </select>
+              </label>
+              <label class="field">Профиль прав
+                <select id="mcp-permission">
+                  <option value="read_only">Только чтение</option>
+                  <option value="workspace" selected>Рабочая папка</option>
+                  <option value="extended">Расширенный</option>
+                </select>
+              </label>
+            </div>
+            <div id="mcp-bearer-wrap" hidden>
+              <label class="field">Bearer Token<input id="mcp-bearer" type="password" autocomplete="off"></label>
+            </div>
+            <div id="mcp-header-wrap" class="field-grid" hidden>
+              <label class="field">Имя заголовка<input id="mcp-header-name" type="text" placeholder="X-API-Key"></label>
+              <label class="field">Значение<input id="mcp-header-value" type="password" autocomplete="off"></label>
+            </div>
+            <div id="mcp-oauth-fields" hidden>
+              <div class="field-grid">
+                <label class="field">Client ID<input id="mcp-oauth-client-id" type="text"></label>
+                <label class="field">Scopes<input id="mcp-oauth-scopes" type="text" placeholder="read:user"></label>
+                <label class="field">Authorization URL<input id="mcp-oauth-auth-url" type="url"></label>
+                <label class="field">Token URL<input id="mcp-oauth-token-url" type="url"></label>
+              </div>
+            </div>
+            <div class="form-actions"><button type="submit" class="button primary">Сохранить MCP-сервер</button></div>
+          </form>
+          <div id="mcp-oauth-box" class="ext-card" hidden>
+            <p class="secondary">Откройте ссылку авторизации и вставьте полученный код OAuth:</p>
+            <p><a id="mcp-oauth-link" href="#" target="_blank" rel="noopener noreferrer">Перейти к авторизации OAuth 2.0</a></p>
+            <div class="field-grid">
+              <label class="field">Код авторизации<input id="mcp-oauth-code" type="text"></label>
+              <button type="button" id="mcp-oauth-finish-btn" class="button primary">Завершить OAuth</button>
+            </div>
+          </div>
+          <h4>Настроенные серверы</h4>
+          <div id="mcp-server-list" class="ext-list"></div>
+          <h4>Журнал MCP</h4>
+          <div id="mcp-log-list" class="mcp-log-list"></div>
+        </section>
         <section id="theme-settings" hidden>
           <h3>Оформление</h3>
           <p class="secondary">Изменения видны сразу и сохраняются на этом устройстве.</p>
@@ -228,6 +339,8 @@
             <label class="field">Прозрачность панелей<input type="range" min="45" max="100" id="panel-opacity" data-theme-value="opacity"></label>
             <label class="field">Свечение акцента<input type="range" min="0" max="30" id="accent-glow" data-theme-value="glow"></label>
             <label class="field">Интенсивность движения<input type="range" min="0" max="160" id="motions" data-theme-value="motion"></label>
+            <label class="field">Интенсивность снегопада<input type="range" min="0" max="100" id="snow-intensity" data-theme-value="snowIntensity"></label>
+            <label class="checks-toggle"><input type="checkbox" id="festive-effects" data-theme-value="festiveEffects">Праздничные эффекты</label>
           </div>
           <h4>Локальный фон</h4>
           <div class="form-actions"><button type="button" class="button" data-action="wallpaper">Выбрать изображение</button><button type="button" class="button subtle" data-action="wallpaper-clear">Убрать фон</button><input id="wallpaper-input" type="file" accept="image/jpeg,image/png,image/webp" hidden></div>
