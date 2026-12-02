@@ -53,14 +53,26 @@ async fn malformed_native_calls_switch_once_to_text_without_executing_them() {
         },
         ..Settings::default()
     };
-    let run = Run::new(
+    let mut run = Run::new(
         "Запиши тестовый файл".into(),
         Mode::Agent,
         settings.workspace.clone(),
     );
-    let finished = agent::execute(
+    run.max_steps = 3;
+    let paused = agent::execute(
         &store,
         run,
+        &settings,
+        provider.clone(),
+        Execution::current_process(false).unwrap(),
+        CancellationToken::new(),
+        &mut |_| {},
+    )
+    .await;
+    assert_eq!(paused.status, "paused", "{:?}", paused.events);
+    let finished = agent::execute(
+        &store,
+        store.get_run(&paused.id).unwrap(),
         &settings,
         provider,
         Execution::current_process(false).unwrap(),
@@ -80,6 +92,9 @@ async fn malformed_native_calls_switch_once_to_text_without_executing_them() {
         serde_json::from_str::<Value>(request.split_once("\r\n\r\n").unwrap().1).unwrap()
     };
     let first = read_body();
+    let native_prompt = first["messages"][0]["content"].as_str().unwrap();
+    assert!(!native_prompt.contains(r#"{"tool":"write""#));
+    assert!(native_prompt.contains("giga_final"));
     let list_tool = first["tools"]
         .as_array()
         .unwrap()
@@ -97,12 +112,21 @@ async fn malformed_native_calls_switch_once_to_text_without_executing_them() {
     assert!(read_body()["tools"].is_array());
     let third = read_body();
     assert!(third.get("tools").is_none());
+    let text_prompt = third["messages"][0]["content"].as_str().unwrap();
+    assert!(text_prompt.contains(r#"{"final""#));
+    assert!(!text_prompt.contains("giga_final"));
+    assert!(!text_prompt.contains("cargo_build"));
     assert!(third["messages"]
         .as_array()
         .unwrap()
         .iter()
         .all(|message| message.get("tool_calls").is_none()));
-    assert!(read_body().get("tools").is_none());
+    let resumed = read_body();
+    assert!(resumed.get("tools").is_none());
+    assert!(resumed["messages"][0]["content"]
+        .as_str()
+        .unwrap()
+        .contains("good.txt"));
 }
 
 #[cfg(windows)]

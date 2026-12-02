@@ -113,6 +113,8 @@ pub struct Run {
     pub events: Vec<Event>,
     #[serde(default)]
     pub(crate) context: Vec<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) text_protocol_for: Option<(Source, String)>,
     #[serde(default)]
     pub changes: Vec<Change>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -159,6 +161,7 @@ impl Run {
             continuation_note: None,
             events: vec![],
             context: vec![],
+            text_protocol_for: None,
             changes: vec![],
             pending_changes: vec![],
             git_diff: None,

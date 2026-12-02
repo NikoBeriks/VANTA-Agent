@@ -33,6 +33,83 @@ async fn journal_failure_blocks_a_file_change() {
 }
 
 #[tokio::test]
+async fn process_exit_recovery_distinguishes_checkpoint_before_and_after_write() {
+    const FIXTURE: &str = "GIGA_TEST_FILE_CHECKPOINT_EXIT";
+    if let Some(directory) = std::env::var_os(FIXTURE) {
+        let directory = std::path::PathBuf::from(directory);
+        let store = Store::open(directory.join("state.db")).unwrap();
+        let mut run = store
+            .get_run(&fs::read_to_string(directory.join("run-id")).unwrap())
+            .unwrap();
+        let mut workspace = Workspace::new(&run.workspace).unwrap();
+        let stop_before_write = directory.join("before-write").is_file();
+        let action =
+            serde_json::from_value(json!({"tool":"write","path":"notes.txt","text":"updated"}))
+                .unwrap();
+        workspace
+            .execute(&action, true, &mut |changes| {
+                run.pending_changes = changes.to_vec();
+                store.save_run(&run)?;
+                if stop_before_write {
+                    std::process::exit(42);
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+        std::process::exit(43);
+    }
+
+    for stop_before_write in [true, false] {
+        let profile = tempdir().unwrap();
+        let project = tempdir().unwrap();
+        let file = project.path().join("notes.txt");
+        fs::write(&file, "original").unwrap();
+        let db_path = profile.path().join("state.db");
+        let run = Run::new(
+            "Update notes".into(),
+            Mode::Agent,
+            project.path().display().to_string(),
+        );
+        Store::open(&db_path).unwrap().save_run(&run).unwrap();
+        fs::write(profile.path().join("run-id"), &run.id).unwrap();
+        if stop_before_write {
+            fs::write(profile.path().join("before-write"), "").unwrap();
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "workspace::tests::process_exit_recovery_distinguishes_checkpoint_before_and_after_write"])
+            .env(FIXTURE, profile.path())
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(if stop_before_write { 42 } else { 43 }),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let store = Store::open(db_path).unwrap();
+        store.mark_interrupted().unwrap();
+        let mut reopened = store.get_run(&run.id).unwrap();
+        assert_eq!(reopened.status, "interrupted");
+        assert_eq!(reopened.pending_changes.len(), 1);
+        assert_eq!(
+            reopened.recover_file_change(&store).unwrap(),
+            !stop_before_write
+        );
+        let mut reopened = store.get_run(&run.id).unwrap();
+        assert!(reopened.pending_changes.is_empty());
+        assert!(!reopened.recover_file_change(&store).unwrap());
+        if stop_before_write {
+            assert!(reopened.changes.is_empty());
+        } else {
+            assert_eq!(fs::read_to_string(&file).unwrap(), "updated");
+            Workspace::undo(&run.workspace, &reopened.changes).unwrap();
+        }
+        assert_eq!(fs::read_to_string(file).unwrap(), "original");
+    }
+}
+
+#[tokio::test]
 async fn interrupted_move_keeps_both_paths_in_the_undo_journal() {
     let dir = tempdir().unwrap();
     let profile = tempdir().unwrap();
