@@ -2,6 +2,7 @@
   [Parameter(Mandatory=$true)][string]$Installer,
   [switch]$Desktop,
   [switch]$Phase3,
+  [switch]$Phase4,
   [string]$Screenshots = (Join-Path (Split-Path $PSScriptRoot) 'docs/screenshots')
 )
 $ErrorActionPreference = 'Stop'
@@ -22,6 +23,7 @@ try {
   if ($Desktop) {
     $desktopOptions = @($app, $Screenshots)
     if ($Phase3) { $desktopOptions += '--phase3' }
+    if ($Phase4) { $desktopOptions += '--phase4' }
     & node (Join-Path $PSScriptRoot 'desktop-acceptance.mjs') @desktopOptions
     if ($LASTEXITCODE -ne 0) { throw 'Установленное настольное приложение не прошло приёмку' }
   }
