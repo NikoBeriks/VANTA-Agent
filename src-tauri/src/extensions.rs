@@ -1,3 +1,18 @@
+pub mod catalog;
+pub mod contracts;
+pub mod mcp_manager;
+pub mod router;
+pub mod skills;
+
+use crate::store::Store;
+
+pub fn init_store(store: &Store) -> Result<(), String> {
+    skills::init_table(store)?;
+    mcp_manager::init_tables(store)?;
+    contracts::init_tables(store)?;
+    Ok(())
+}
+
 use crate::workspace::Workspace;
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -30,6 +45,33 @@ pub(crate) fn skill_context(workspace: &Workspace, task: &str) -> Option<Value> 
     let content = workspace.read_skill(&name).ok()?;
     let end = content.floor_char_boundary(content.len().min(SKILL_CONTEXT_LIMIT));
     Some(json!({"name":name,"content":&content[..end],"truncated":end < content.len()}))
+}
+
+pub fn validate_skill_selection(ids: Vec<String>) -> Result<Vec<String>, String> {
+    if ids.len() > 32 || ids.iter().any(|id| !skills::valid_skill_id(id.strip_prefix("ws:").unwrap_or(id))) {
+        return Err("Некорректный список навыков задачи".into());
+    }
+    Ok(ids)
+}
+
+pub(crate) fn routed_context(store: &Store, workspace: &Workspace, run: &crate::store::Run) -> String {
+    let task = run.task.split("\n\n--- Контекст из приложенных файлов ---\n").next().unwrap_or_default();
+    let mut manual_skills = run.selected_skills.clone();
+    if let Some(skill) = skill_context(workspace, task) {
+        if let Some(name) = skill["name"].as_str() {
+            manual_skills.push(format!("ws:{name}"));
+        }
+    }
+    let request = router::RouteRequest {
+        task: task.to_owned(),
+        workspace: Some(run.workspace.clone()),
+        manual_skills,
+        excluded_skills: run.excluded_skills.clone(),
+        ..Default::default()
+    };
+    router::route_skills(store, &request)
+        .map(|routed| router::format_routed_skills_context(&routed))
+        .unwrap_or_default()
 }
 
 #[cfg(test)]

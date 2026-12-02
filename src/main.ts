@@ -6,6 +6,7 @@ import { initTheme, themeAction } from './theme';
 import { clearComputerTarget, computerTarget, initComputer, openComputer } from './computer';
 import { initWindow } from './window';
 import { chosenStudioKey, clearStudioKeyForm, initStudioKeys, refreshStudioKeys, updateKeyPicker } from './studio-keys';
+import { clearSelectedSkills, getExcludedSkills, getSelectedSkills, initExtensionsUi, refreshExtensionsSection, refreshMcpSection, scheduleSkillRoute } from './extensions';
 
 type Source = 'studio' | 'developers' | 'custom' | 'mock';
 type Mode = 'chat' | 'plan' | 'agent' | 'review' | 'computer';
@@ -444,12 +445,14 @@ function syncProvider(source: Source) {
   byId('reasoning-wrap').hidden = source !== 'studio';
 }
 
-type SettingsSection = 'provider' | 'theme' | 'limits' | 'keys';
+type SettingsSection = 'provider' | 'theme' | 'limits' | 'keys' | 'extensions' | 'mcp';
 
 function showSettings(section: SettingsSection) {
   document.querySelectorAll<HTMLButtonElement>('[data-settings]').forEach((control) => control.setAttribute('aria-pressed', String(control.dataset.settings === section)));
-  for (const name of ['provider', 'theme', 'limits', 'keys']) byId(name + '-settings').hidden = section !== name;
+  for (const name of ['provider', 'theme', 'limits', 'keys', 'extensions', 'mcp']) byId(name + '-settings').hidden = section !== name;
   if (section === 'keys') void refreshStudioKeys(true);
+  if (section === 'extensions') void refreshExtensionsSection();
+  if (section === 'mcp') void refreshMcpSection();
   if (!settingsDialog.open) {
     syncProvider(settings.source === 'mock' ? 'studio' : settings.source);
     syncGeneration();
@@ -543,6 +546,7 @@ async function chooseWorkspace(recentPath?: string) {
     if (!path) return;
     const recent = (settings.recent_workspaces ?? []).filter((entry) => entry !== path);
     await saveSettings({ workspace: path, recent_workspaces: [path, ...recent].slice(0, 10) });
+    scheduleSkillRoute(taskField.value, settings.workspace);
     if (projectsDialog.open) projectsDialog.close();
     if (onboarding.open) {
       onboarding.close();
@@ -663,6 +667,8 @@ async function startRun(resumeId?: string, continuation: Continuation = {}) {
       ...(useBrowser && selectedOrigin ? { browserOrigin: selectedOrigin } : {}),
       allowMcp: useMcp,
       confirmInteractive: true,
+      selectedSkills: resumeId ? undefined : getSelectedSkills(),
+      excludedSkills: resumeId ? undefined : getExcludedSkills(),
       ...(resumeId ? { resumeId, ...continuation } : { studioKeyId }),
     });
     if (resumeId && resumeDialog.open) resumeDialog.close();
@@ -676,7 +682,10 @@ async function startRun(resumeId?: string, continuation: Continuation = {}) {
     setSelected(id);
     startingResumeId = undefined;
     for (const event of pendingEvents.get(id) ?? []) consumeEvent(id, event);
-    if (!resumeId) taskField.value = '';
+    if (!resumeId) {
+      taskField.value = '';
+      clearSelectedSkills();
+    }
     if ((!resumeId || useComputer) && computerTarget()) void clearComputerTarget();
     attachments = [];
     allowChecks.checked = false;
@@ -1162,6 +1171,8 @@ permissionProfileField.addEventListener('change', async () => {
 async function init() {
   fillIcons();
   initTheme();
+  initExtensionsUi();
+  taskField.addEventListener('input', () => scheduleSkillRoute(taskField.value, settings.workspace));
   initComputer((title) => {
     if (title) modeField.value = 'agent';
     allowComputer.checked = Boolean(title);

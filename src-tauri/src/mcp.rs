@@ -7,8 +7,10 @@ use std::{
     collections::BTreeMap,
     fs::File,
     io::Read,
+    net::IpAddr,
     path::{Path, PathBuf},
     process::Stdio,
+    sync::Arc,
     time::Duration,
 };
 use tokio::{
@@ -23,14 +25,14 @@ const MAX_ARGUMENTS: usize = 12 * 1024;
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Server {
-    transport: Transport,
-    tools: Vec<String>,
+pub struct RuntimeServer {
+    pub transport: Transport,
+    pub tools: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
-enum Transport {
+pub enum Transport {
     Stdio {
         executable: PathBuf,
         #[serde(default)]
@@ -38,15 +40,28 @@ enum Transport {
     },
     Http {
         url: String,
+        #[serde(skip)]
+        headers: header::HeaderMap,
     },
 }
 
 #[derive(Clone, Debug)]
-pub struct Mcp {
-    servers: BTreeMap<String, Server>,
+pub struct ProbeTool {
+    pub name: String,
+    pub description: Option<String>,
 }
 
-fn name(value: &str) -> bool {
+#[derive(Clone, Debug)]
+pub struct ProbeResult {
+    pub tools: Vec<ProbeTool>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Mcp {
+    servers: BTreeMap<String, RuntimeServer>,
+}
+
+pub(crate) fn name(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 96
         && value
@@ -54,8 +69,8 @@ fn name(value: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.'))
 }
 
-fn endpoint(url: &str) -> Result<Url, String> {
-    Url::parse(url)
+pub(crate) fn endpoint(url: &str) -> Result<Url, String> {
+    let url = Url::parse(url)
         .ok()
         .filter(|url| {
             url.scheme() == "https"
@@ -65,9 +80,125 @@ fn endpoint(url: &str) -> Result<Url, String> {
                 && url.query().is_none()
                 && url.fragment().is_none()
         })
-        .ok_or_else(|| {
-            "Для MCP укажите точный HTTPS-адрес без параметров или учётных данных".into()
-        })
+        .ok_or("Для MCP укажите точный HTTPS-адрес без параметров или учётных данных")?;
+    if url
+        .host_str()
+        .and_then(|host| host.trim_matches(['[', ']']).parse().ok())
+        .is_some_and(|address| !is_public_ip(address))
+    {
+        return Err("Для HTTPS MCP укажите публичный адрес".into());
+    }
+    Ok(url)
+}
+
+fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => {
+            let [first, second, third, _] = ip.octets();
+            !matches!(
+                (first, second, third),
+                (0 | 10 | 127 | 224..=255, _, _)
+                    | (100, 64..=127, _)
+                    | (169, 254, _)
+                    | (172, 16..=31, _)
+                    | (192, 0, 0 | 2)
+                    | (192, 88, 99)
+                    | (192, 168, _)
+                    | (198, 18 | 19, _)
+                    | (198, 51, 100)
+                    | (203, 0, 113)
+            )
+        }
+        IpAddr::V6(ip) => {
+            let [first, second, ..] = ip.segments();
+            matches!(first, 0x2000..=0x3fff)
+                && !matches!(
+                    (first, second),
+                    (0x2001, 0..=0x01ff | 0x0db8) | (0x2002, _) | (0x3fff, 0..=0x0fff)
+                )
+        }
+    }
+}
+
+struct RejectUnpinnedDns;
+
+impl reqwest::dns::Resolve for RejectUnpinnedDns {
+    fn resolve(&self, _: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        Box::pin(async { Err(std::io::Error::other("Unpinned MCP hostname").into()) })
+    }
+}
+
+pub(crate) async fn public_client(url: &Url) -> Result<Client, String> {
+    let mut builder = Client::builder()
+        .no_proxy()
+        .dns_resolver(Arc::new(RejectUnpinnedDns))
+        .redirect(reqwest::redirect::Policy::none());
+    if let Some(domain) = url.domain() {
+        let port = url.port_or_known_default().unwrap_or(443);
+        let addresses: Vec<_> = tokio::net::lookup_host((domain, port))
+            .await
+            .map_err(|_| "Не удалось разрешить HTTPS-адрес MCP")?
+            .collect();
+        if addresses.is_empty() || addresses.iter().any(|address| !is_public_ip(address.ip())) {
+            return Err("DNS-имя MCP должно разрешаться только в публичные адреса".into());
+        }
+        builder = builder.resolve_to_addrs(domain, &addresses);
+    }
+    builder
+        .build()
+        .map_err(|_| "Не удалось создать HTTPS-клиент MCP".into())
+}
+
+impl Transport {
+    fn validate(&mut self, workspace: &Path) -> Result<(), String> {
+        match self {
+            Self::Stdio { executable, args } => {
+                if args.len() > 16
+                    || args
+                        .iter()
+                        .any(|arg| arg.len() > 1024 || arg.contains('\0'))
+                {
+                    return Err("Некорректные аргументы локального сервера MCP".into());
+                }
+                let root = workspace
+                    .canonicalize()
+                    .map_err(|_| "Для локального MCP выберите существующую рабочую папку")?;
+                *executable = executable
+                    .is_absolute()
+                    .then(|| executable.canonicalize().ok())
+                    .flatten()
+                    .filter(|path| {
+                        path.is_file()
+                            && !path.starts_with(&root)
+                            && path
+                                .extension()
+                                .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+                    })
+                    .ok_or("Локальный сервер MCP должен быть доверенным EXE вне проекта")?;
+                let shells = [
+                    "cmd.exe",
+                    "powershell.exe",
+                    "pwsh.exe",
+                    "wscript.exe",
+                    "cscript.exe",
+                    "mshta.exe",
+                ];
+                if executable.file_name().is_some_and(|file| {
+                    shells
+                        .iter()
+                        .any(|candidate| file.eq_ignore_ascii_case(candidate))
+                }) {
+                    return Err(
+                        "Локальный сервер MCP запускается напрямую без системной оболочки".into(),
+                    );
+                }
+            }
+            Self::Http { url, .. } => {
+                *url = endpoint(url)?.into();
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Mcp {
@@ -96,8 +227,15 @@ impl Mcp {
         if bytes.len() > 24_000 {
             return Err("Конфигурация MCP превышает 24 000 байт".into());
         }
-        let mut servers: BTreeMap<String, Server> =
+        let servers: BTreeMap<String, RuntimeServer> =
             serde_json::from_slice(bytes).map_err(|_| "Некорректная конфигурация MCP")?;
+        Self::from_runtime(servers, root)
+    }
+
+    pub(crate) fn from_runtime(
+        mut servers: BTreeMap<String, RuntimeServer>,
+        root: &Path,
+    ) -> Result<Self, String> {
         if !(1..=12).contains(&servers.len()) {
             return Err("Настройте от 1 до 12 серверов MCP".into());
         }
@@ -110,52 +248,38 @@ impl Mcp {
                     "Некорректное имя сервера или список разрешённых MCP-инструментов".into(),
                 );
             }
-            match &mut server.transport {
-                Transport::Stdio { executable, args } => {
-                    if args.len() > 16
-                        || args
-                            .iter()
-                            .any(|arg| arg.len() > 1024 || arg.contains('\0'))
-                    {
-                        return Err("Некорректные аргументы локального сервера MCP".into());
-                    }
-                    *executable = executable
-                        .is_absolute()
-                        .then(|| executable.canonicalize().ok())
-                        .flatten()
-                        .filter(|path| {
-                            path.is_file()
-                                && !path.starts_with(root)
-                                && path
-                                    .extension()
-                                    .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
-                        })
-                        .ok_or("Локальный сервер MCP должен быть доверенным EXE вне проекта")?;
-                    let shell = [
-                        "cmd.exe",
-                        "powershell.exe",
-                        "pwsh.exe",
-                        "wscript.exe",
-                        "cscript.exe",
-                        "mshta.exe",
-                    ];
-                    if executable.file_name().is_some_and(|file| {
-                        shell
-                            .iter()
-                            .any(|candidate| file.eq_ignore_ascii_case(candidate))
-                    }) {
-                        return Err(
-                            "Локальный сервер MCP запускается напрямую без системной оболочки"
-                                .into(),
-                        );
-                    }
-                }
-                Transport::Http { url } => {
-                    endpoint(url)?;
-                }
-            }
+            server.transport.validate(root)?;
         }
         Ok(Self { servers })
+    }
+
+    pub(crate) async fn probe_transport(
+        mut transport: Transport,
+        root: &Path,
+    ) -> Result<ProbeResult, String> {
+        transport.validate(root)?;
+        let response = tokio::time::timeout(
+            Duration::from_secs(20),
+            exchange(&transport, "tools/list", json!({})),
+        )
+        .await
+        .map_err(|_| "Сервер MCP не ответил вовремя")??;
+        let tools = response
+            .get("tools")
+            .and_then(Value::as_array)
+            .ok_or("Сервер не вернул инструменты MCP")?;
+        let parsed = tools
+            .iter()
+            .filter_map(|item| {
+                let name = item.get("name").and_then(Value::as_str)?.to_owned();
+                let description = item
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                Some(ProbeTool { name, description })
+            })
+            .collect();
+        Ok(ProbeResult { tools: parsed })
     }
 
     pub fn instructions(&self) -> String {
@@ -330,39 +454,46 @@ async fn exchange(transport: &Transport, method: &str, params: Value) -> Result<
             drop(input);
             reply
         }
-        Transport::Http { url } => {
-            let client = Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .build()
-                .map_err(|_| "Не удалось создать HTTPS-клиент MCP")?;
+        Transport::Http { url, headers } => {
             let url = endpoint(url)?;
-            let response = post(&client, &url, &initialize(), None, None).await?;
+            let client = public_client(&url).await?;
+            let response = post(&client, &url, &initialize(), None, None, headers).await?;
             let session = response.headers().get("mcp-session-id").cloned();
             let greeting = http_reply(response, 1).await?;
             let version = negotiated(&greeting)?;
-            let notified = post(
-                &client,
-                &url,
-                &initialized(),
-                session.as_ref(),
-                Some(version),
-            )
-            .await?;
-            if notified.status() != reqwest::StatusCode::ACCEPTED
-                && notified.status() != reqwest::StatusCode::NO_CONTENT
-            {
-                return Err("Сервер MCP не подтвердил уведомление об инициализации".into());
+            let value = async {
+                let notified = post(
+                    &client,
+                    &url,
+                    &initialized(),
+                    session.as_ref(),
+                    Some(version),
+                    headers,
+                )
+                .await?;
+                if notified.status() != reqwest::StatusCode::ACCEPTED
+                    && notified.status() != reqwest::StatusCode::NO_CONTENT
+                {
+                    return Err("Сервер MCP не подтвердил уведомление об инициализации".into());
+                }
+                let response = post(
+                    &client,
+                    &url,
+                    &action,
+                    session.as_ref(),
+                    Some(version),
+                    headers,
+                )
+                .await?;
+                http_reply(response, 2).await
             }
-            let value = http_reply(
-                post(&client, &url, &action, session.as_ref(), Some(version)).await?,
-                2,
-            )
             .await;
             if let Some(session) = session {
                 let _ = tokio::time::timeout(
                     Duration::from_secs(2),
                     client
                         .delete(url)
+                        .headers(headers.clone())
                         .header("mcp-session-id", session)
                         .header("mcp-protocol-version", version)
                         .send(),
@@ -407,9 +538,11 @@ async fn post(
     message: &Value,
     session: Option<&header::HeaderValue>,
     version: Option<&str>,
+    extra_headers: &header::HeaderMap,
 ) -> Result<reqwest::Response, String> {
     let mut request = client
         .post(url.clone())
+        .headers(extra_headers.clone())
         .header(header::ACCEPT, "application/json, text/event-stream")
         .json(message);
     if let Some(session) = session {
@@ -478,6 +611,22 @@ fn decode_reply(bytes: &[u8], id: u32) -> Result<Option<Value>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_mcp_rejects_nonpublic_ip_literals() {
+        for endpoint_url in [
+            "https://127.0.0.1/mcp",
+            "https://100.64.0.1/mcp",
+            "https://169.254.169.254/mcp",
+            "https://[::1]/mcp",
+            "https://[::ffff:10.1.2.3]/mcp",
+            "https://[fc00::1]/mcp",
+        ] {
+            assert!(endpoint(endpoint_url).is_err(), "{endpoint_url}");
+        }
+        assert!(endpoint("https://1.1.1.1/mcp").is_ok());
+        assert!(endpoint("https://[2606:4700:4700::1111]/mcp").is_ok());
+    }
 
     #[test]
     fn model_cannot_change_endpoint_or_call_unlisted_tool() {

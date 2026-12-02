@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 #[path = "workspace/git.rs"]
 mod git_impl;
 #[path = "workspace/paths.rs"]
-mod paths;
+pub(crate) mod paths;
 
 pub use git_impl::GitFileDiff;
 use paths::{read_text, RelativePath};
@@ -147,7 +147,8 @@ impl Workspace {
         Ok(output)
     }
 
-    const SKILL_DIRECTORIES: &[&str] = &[".agents/skills", ".codex/skills", ".giga/skills"];
+    pub(crate) const SKILL_DIRECTORIES: &[&str] =
+        &[".agents/skills", ".codex/skills", ".giga/skills"];
 
     fn valid_skill_name(name: &str) -> bool {
         !name.is_empty()
@@ -202,6 +203,14 @@ impl Workspace {
             }
         }
         Err("Skill с этим именем отсутствует в рабочей папке.".into())
+    }
+
+    pub(crate) fn skill_file(&self, relative: &str) -> Result<std::fs::File, String> {
+        let file = self.inner.resolve(relative, false)?;
+        let opened = paths::open_text_file(&file.path)?;
+        #[cfg(windows)]
+        paths::verify_open_path(&opened, &file.path)?;
+        Ok(opened)
     }
 
     pub fn skill(&self, call: &Call) -> Result<String, String> {

@@ -244,8 +244,8 @@ select option { background: var(--panel); color: var(--text); }
 .checks-toggle { display: flex; gap: 5px; align-items: center; min-width: 0; cursor: pointer; color: var(--secondary); font-size: .84rem; padding: 4px 2px; }
 .checks-toggle input { margin: 0; }
 .composer-meta { display: flex; gap: 8px; padding: 8px 1px 0; justify-content: space-between; color: var(--secondary); font-size: .77rem; }
-.composer-meta span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.composer-meta span:last-child { flex: 0 0 auto; }
+.composer-meta > span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.composer-meta > span:last-child { flex: 0 0 auto; }
 .composer-meta kbd { font-size: .72rem; }
 .run-button { flex: 0 0 auto; display: grid; place-items: center; width: 34px; height: 34px; border-radius: 7px; background: var(--accent); color: var(--ink); box-shadow: 0 0 var(--accent-glow) color-mix(in srgb, var(--accent), transparent 60%); }
 .run-button:hover { background: color-mix(in srgb, var(--accent), white 12%); }
@@ -503,4 +503,53 @@ dialog::backdrop { background: #070a09b3; }
   .run-progress { padding: 8px 12px; }
   .run-progress-meters { gap: 8px; }
   .task-dialog-body { padding-inline: 12px; }
+}
+
+/* Giga Extensions, Skill Router & MCP Manager */
+.ext-tabs { margin: 12px 0; }
+.ext-list { display: grid; gap: 10px; margin-top: 12px; }
+.ext-card { padding: 12px; border: 1px solid var(--border); border-radius: var(--control-radius); background: var(--lower); display: grid; gap: 8px; }
+.ext-card-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.ext-card-actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.ext-badge { font-size: .76rem; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--border); color: var(--secondary); white-space: nowrap; }
+.ext-badge.status-ready, .ext-badge.status-compatible, .ext-badge.status-ok { color: var(--accent); border-color: var(--accent-line); }
+.ext-badge.status-error, .ext-badge.status-incompatible { color: var(--danger); border-color: color-mix(in srgb, var(--danger), transparent 60%); }
+.ext-badge.status-requires_setup { color: var(--warning); }
+.ext-perm-select { padding: 4px 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--panel); font-size: .84rem; }
+.ext-git-form { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--border); }
+.mcp-tools-grid { display: flex; flex-wrap: wrap; gap: 6px 12px; padding: 8px; border-radius: 6px; background: var(--panel); border: 1px solid var(--border); }
+.mcp-log-list { display: grid; gap: 4px; max-height: 180px; overflow: auto; padding: 8px; border: 1px solid var(--border); border-radius: var(--control-radius); background: var(--lower); font: .8rem/1.45 var(--mono); }
+.mcp-log-row.level-error { color: var(--danger); }
+.skill-router-pill { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--border); background: var(--lower); color: var(--secondary); font-size: .78rem; }
+.skill-router-pill:hover { color: var(--text); border-color: var(--accent-line); }
+
+/* Frost Edition */
+#frost-snow { position: fixed; inset: 0; pointer-events: none; z-index: 1; }
+.brand-mark { position: relative; display: inline-flex; align-items: center; justify-content: center; flex: 0 0 auto; }
+.frost-hat { display: none; position: absolute; top: -8px; right: -7px; width: 20px; height: 15px; pointer-events: none; transform: rotate(12deg); filter: drop-shadow(0 1px 2px rgba(0, 0, 0, .45)); }
+.frost-hat-lg { top: -18px; right: -14px; width: 44px; height: 33px; }
+:root[data-festive="true"] .frost-hat { display: block; }
+:root[data-theme="frost"] {
+  --border: rgba(140, 211, 255, 0.17);
+  --accent-line: rgba(140, 211, 255, 0.36);
+}
+:root[data-theme="frost"] .shell { z-index: 2; }
+:root[data-theme="frost"] .topbar,
+:root[data-theme="frost"] .sidebar,
+:root[data-theme="frost"] .inspector,
+:root[data-theme="frost"] .log,
+:root[data-theme="frost"] .statusbar,
+:root[data-theme="frost"] dialog {
+  backdrop-filter: blur(12px) saturate(115%);
+  -webkit-backdrop-filter: blur(12px) saturate(115%);
+}
+:root[data-theme="frost"] .composer,
+:root[data-theme="frost"] dialog {
+  box-shadow: 0 0 22px rgba(140, 211, 255, 0.08);
+}
+:root[data-theme="frost"][data-festive="true"] .topbar {
+  border-bottom-color: rgba(140, 211, 255, 0.28);
+}
+:root[data-window-hidden="true"] {
+  --motion: 0ms !important;
 }

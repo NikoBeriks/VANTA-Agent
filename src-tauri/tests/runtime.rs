@@ -18,6 +18,7 @@ fn fixture_execution() -> agent::Execution {
         computer: None,
         browser: None,
         mcp: None,
+        images: Default::default(),
     }
 }
 

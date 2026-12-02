@@ -239,7 +239,7 @@ pub(super) fn kind(path: &Path) -> Result<Option<Kind>, String> {
     }
 }
 
-pub(super) fn is_reparse(metadata: &Metadata) -> bool {
+pub(crate) fn is_reparse(metadata: &Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -252,7 +252,7 @@ pub(super) fn is_reparse(metadata: &Metadata) -> bool {
     }
 }
 
-pub(super) fn guard_directory(path: &Path) -> Result<Option<File>, String> {
+pub(crate) fn guard_directory(path: &Path) -> Result<Option<File>, String> {
     if kind(path)? != Some(Kind::Directory) {
         return Err("Родительская папка не существует.".into());
     }
@@ -320,6 +320,29 @@ pub(super) fn read_open_text(file: &File) -> Result<String, String> {
     let text = String::from_utf8(data).map_err(|_| "Доступны только текстовые файлы UTF-8.")?;
     validate_text(&text)?;
     Ok(text)
+}
+
+#[cfg(windows)]
+pub(super) fn verify_open_path(file: &File, expected: &Path) -> Result<(), String> {
+    use std::os::windows::{ffi::OsStringExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
+
+    let handle = file.as_raw_handle();
+    // The File owns the handle for the duration of both Win32 calls.
+    let capacity = unsafe { GetFinalPathNameByHandleW(handle, std::ptr::null_mut(), 0, 0) };
+    if capacity == 0 || capacity > 32768 {
+        return Err("Не удалось проверить открытый путь файла навыка.".into());
+    }
+    let mut buffer = vec![0u16; capacity as usize];
+    let count = unsafe { GetFinalPathNameByHandleW(handle, buffer.as_mut_ptr(), capacity, 0) };
+    if count == 0 || count >= capacity {
+        return Err("Не удалось проверить открытый путь файла навыка.".into());
+    }
+    let opened = std::ffi::OsString::from_wide(&buffer[..count as usize]);
+    if Path::new(&opened) != expected {
+        return Err("Путь файла навыка изменился при открытии.".into());
+    }
+    Ok(())
 }
 
 pub(super) fn validate_text(text: &str) -> Result<(), String> {

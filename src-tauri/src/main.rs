@@ -5,6 +5,14 @@ mod startup;
 use giga_harness::{
     agent::{self, ConfirmDecision, ConfirmRequest, ContextPreview, Mode},
     checks, computer,
+    extensions::{
+        self,
+        catalog::{self, CatalogEntry},
+        contracts::{self, ContractsBundle, HookSpec, PluginManifest, SubagentSpec, WorkflowSpec},
+        mcp_manager::{self, McpLogEntry, McpServerInput, McpServerView},
+        router::{self, RouteRequest, SkillRouteResult},
+        skills::{self, ExtensionPermissions, SkillDetail, SkillRecord},
+    },
     provider::{ModelInfo, Provider, Source},
     store::{self, PermissionProfile, Run, Settings, Store, StudioKeyProfile},
     workspace::{GitFileDiff, Workspace},
@@ -315,6 +323,8 @@ fn start_task(
     browser_origin: Option<String>,
     allow_mcp: Option<bool>,
     studio_key_id: Option<String>,
+    selected_skills: Option<Vec<String>>,
+    excluded_skills: Option<Vec<String>>,
     state: State<'_, Desktop>,
 ) -> Result<String, String> {
     let store = state.store.clone();
@@ -372,6 +382,10 @@ fn start_task(
             settings.workspace.clone(),
         );
         run.studio_key_id = studio_key_id;
+        run.selected_skills =
+            extensions::validate_skill_selection(selected_skills.unwrap_or_default())?;
+        run.excluded_skills =
+            extensions::validate_skill_selection(excluded_skills.unwrap_or_default())?;
         run
     };
     let provider = if settings.source == Source::Studio || run.studio_key_id.is_some() {
@@ -411,9 +425,12 @@ fn start_task(
         )?);
     }
     if allow_mcp {
-        execution.mcp = Some(giga_harness::mcp::Mcp::from_environment(
-            &settings.workspace,
-        )?);
+        execution.mcp = match mcp_manager::build_runtime_mcp(&store, &settings.workspace)? {
+            Some(mcp) => Some(mcp),
+            None => Some(giga_harness::mcp::Mcp::from_environment(
+                &settings.workspace,
+            )?),
+        };
     }
     match settings.permission_profile {
         PermissionProfile::ReadOnly => {
@@ -732,12 +749,34 @@ fn main() {
             computer_clear,
             computer_monitors,
             computer_capture,
+            computer_analyze_snapshot,
             computer_input,
             computer_point,
             computer_launch,
             computer_inspect,
             computer_invoke,
-            computer_set_value
+            computer_set_value,
+            ext_skills_list,
+            ext_skill_detail,
+            ext_skill_import_folder,
+            ext_skill_import_git,
+            ext_skill_set_enabled,
+            ext_skill_set_permissions,
+            ext_skill_remove,
+            ext_route_skills,
+            ext_catalog_list,
+            ext_catalog_verify,
+            ext_mcp_list,
+            ext_mcp_save,
+            ext_mcp_set_enabled,
+            ext_mcp_set_tools,
+            ext_mcp_remove,
+            ext_mcp_test,
+            ext_mcp_logs,
+            ext_mcp_oauth_connect,
+            ext_contracts_list,
+            ext_contract_save,
+            ext_contract_remove
         ])
         .build(tauri::generate_context!());
 
@@ -798,6 +837,57 @@ async fn computer_capture(
 }
 
 #[tauri::command]
+async fn computer_analyze_snapshot(
+    image: String,
+    question: String,
+    state: State<'_, Desktop>,
+) -> Result<String, String> {
+    let _change = ConnectionChange::begin(&state)?;
+    let (settings, models, connected) = state.store.settings()?;
+    if !connected
+        || settings.source != Source::Studio
+        || !models.contains(&settings.model)
+        || !giga_harness::provider::studio_snapshot_model(&settings.model)
+    {
+        return Err(
+            "Для анализа снимка выберите проверенную модель AI Studio с поддержкой изображений"
+                .into(),
+        );
+    }
+    let png = image
+        .strip_prefix("data:image/png;base64,")
+        .unwrap_or_default();
+    if png.len() > 5_000_000
+        || !png.starts_with("iVBORw0KGgo")
+        || !png
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+    {
+        return Err("Снимок должен быть изображением PNG допустимого размера".into());
+    }
+    let question = question.trim();
+    if question.is_empty() || question.len() > 2048 {
+        return Err("Введите вопрос к снимку длиной до 2048 байт".into());
+    }
+    let keys = state.store.redaction_keys()?;
+    let question = agent::scrub_with_keys(question, &keys, 2048);
+    let provider = state.store.configured_provider(&settings, None)?;
+    let options = giga_harness::provider::Options {
+        streaming: false,
+        max_tokens: Some(1024),
+        ..Default::default()
+    };
+    let messages = [serde_json::json!({"role":"user","content":[
+        {"type":"text","text":question},
+        {"type":"image_url","image_url":{"url":image}}
+    ]})];
+    let reply = provider
+        .complete(&settings.model, &messages, &options, &mut |_| {})
+        .await?;
+    Ok(agent::scrub_with_keys(&reply.text, &keys, 8000))
+}
+
+#[tauri::command]
 async fn computer_input(
     input: computer::input::DesktopInput,
     state: State<'_, Desktop>,
@@ -855,4 +945,214 @@ async fn computer_set_value(
     state: State<'_, Desktop>,
 ) -> Result<(), String> {
     computer::set_value(&target(state.inner())?, &id, value).await
+}
+
+#[tauri::command]
+fn ext_skills_list(state: State<'_, Desktop>) -> Result<Vec<SkillRecord>, String> {
+    let workspace = state.store.settings()?.0.workspace;
+    skills::list_skills(&state.store, Some(&workspace))
+}
+
+#[tauri::command]
+fn ext_skill_detail(id: String, state: State<'_, Desktop>) -> Result<SkillDetail, String> {
+    let workspace = state.store.settings()?.0.workspace;
+    skills::read_skill_detail(&state.store, &id, Some(&workspace))
+}
+
+#[tauri::command]
+fn ext_skill_import_folder(state: State<'_, Desktop>) -> Result<SkillRecord, String> {
+    let target = rfd::FileDialog::new()
+        .set_title("Выберите папку с SKILL.md")
+        .pick_folder()
+        .ok_or("Выбор папки отменён")?;
+    skills::import_skill_from_folder(
+        &state.store,
+        target.to_str().ok_or("Недопустимый путь папки навыка")?,
+    )
+}
+
+#[tauri::command]
+async fn ext_skill_import_git(
+    repo_url: String,
+    subpath: Option<String>,
+    confirmed: bool,
+    state: State<'_, Desktop>,
+) -> Result<SkillRecord, String> {
+    skills::import_skill_from_git(&state.store, &repo_url, subpath.as_deref(), confirmed).await
+}
+
+#[tauri::command]
+fn ext_skill_set_enabled(
+    id: String,
+    enabled: bool,
+    state: State<'_, Desktop>,
+) -> Result<(), String> {
+    skills::set_skill_enabled(&state.store, &id, enabled)
+}
+
+#[tauri::command]
+fn ext_skill_set_permissions(
+    id: String,
+    permissions: ExtensionPermissions,
+    state: State<'_, Desktop>,
+) -> Result<(), String> {
+    skills::set_skill_permissions(&state.store, &id, permissions)
+}
+
+#[tauri::command]
+fn ext_skill_remove(id: String, state: State<'_, Desktop>) -> Result<(), String> {
+    skills::remove_skill(&state.store, &id)
+}
+
+#[tauri::command]
+fn ext_route_skills(
+    request: RouteRequest,
+    state: State<'_, Desktop>,
+) -> Result<SkillRouteResult, String> {
+    let mut req = request;
+    let workspace = state.store.settings()?.0.workspace;
+    req.workspace = (!workspace.trim().is_empty()).then_some(workspace);
+    router::route_skills(&state.store, &req)
+}
+
+#[tauri::command]
+fn ext_catalog_list(state: State<'_, Desktop>) -> Result<Vec<CatalogEntry>, String> {
+    Ok(catalog::load_catalog(&state.store))
+}
+
+#[tauri::command]
+async fn ext_catalog_verify(id: String, state: State<'_, Desktop>) -> Result<CatalogEntry, String> {
+    catalog::verify_catalog_entry(&state.store, &id).await
+}
+
+#[tauri::command]
+fn ext_mcp_list(state: State<'_, Desktop>) -> Result<Vec<McpServerView>, String> {
+    mcp_manager::list_mcp_servers(&state.store)
+}
+
+#[tauri::command]
+fn ext_mcp_save(input: McpServerInput, state: State<'_, Desktop>) -> Result<McpServerView, String> {
+    let _change = ConnectionChange::begin(&state)?;
+    mcp_manager::save_mcp_server(&state.store, input)
+}
+
+#[tauri::command]
+fn ext_mcp_set_enabled(id: String, enabled: bool, state: State<'_, Desktop>) -> Result<(), String> {
+    let _change = ConnectionChange::begin(&state)?;
+    mcp_manager::set_mcp_enabled(&state.store, &id, enabled)
+}
+
+#[tauri::command]
+fn ext_mcp_set_tools(
+    id: String,
+    allowed_tools: Vec<String>,
+    permission_profile: PermissionProfile,
+    state: State<'_, Desktop>,
+) -> Result<(), String> {
+    let _change = ConnectionChange::begin(&state)?;
+    mcp_manager::set_mcp_allowed_tools(&state.store, &id, allowed_tools, permission_profile)
+}
+
+#[tauri::command]
+fn ext_mcp_remove(id: String, state: State<'_, Desktop>) -> Result<(), String> {
+    let _change = ConnectionChange::begin(&state)?;
+    mcp_manager::remove_mcp_server(&state.store, &id)
+}
+
+#[tauri::command]
+async fn ext_mcp_test(id: String, state: State<'_, Desktop>) -> Result<McpServerView, String> {
+    let _change = ConnectionChange::begin(&state)?;
+    let (settings, _, _) = state.store.settings()?;
+    mcp_manager::test_mcp_server(&state.store, &id, &settings.workspace).await
+}
+
+#[tauri::command]
+fn ext_mcp_logs(
+    limit: Option<usize>,
+    state: State<'_, Desktop>,
+) -> Result<Vec<McpLogEntry>, String> {
+    mcp_manager::list_mcp_logs(&state.store, limit.unwrap_or(50))
+}
+
+#[tauri::command]
+async fn ext_mcp_oauth_connect(
+    id: String,
+    state: State<'_, Desktop>,
+) -> Result<McpServerView, String> {
+    mcp_manager::authorize_oauth(&state.store, &id, open_oauth_browser).await
+}
+
+#[cfg(windows)]
+fn open_oauth_browser(url: &reqwest::Url) -> Result<(), String> {
+    use std::ptr::null;
+    use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+
+    let wide: Vec<_> = url.as_str().encode_utf16().chain([0]).collect();
+    // The URL is built in Rust from a validated HTTPS authorization endpoint.
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            null(),
+            wide.as_ptr(),
+            null(),
+            null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if result as isize <= 32 {
+        return Err("Не удалось открыть системный браузер для OAuth".into());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn open_oauth_browser(_: &reqwest::Url) -> Result<(), String> {
+    Err("Вход OAuth через системный браузер доступен в Windows".into())
+}
+
+#[tauri::command]
+fn ext_contracts_list(state: State<'_, Desktop>) -> Result<ContractsBundle, String> {
+    contracts::list_contracts(&state.store)
+}
+
+#[tauri::command]
+fn ext_contract_save(
+    kind: String,
+    payload: serde_json::Value,
+    state: State<'_, Desktop>,
+) -> Result<(), String> {
+    let (id, enabled) = match kind.as_str() {
+        "plugin" => {
+            let item: PluginManifest = serde_json::from_value(payload.clone())
+                .map_err(|e| format!("Некорректный манифест плагина: {e}"))?;
+            contracts::validate_plugin(&item)?;
+            (item.id, item.enabled)
+        }
+        "hook" => {
+            let item: HookSpec = serde_json::from_value(payload.clone())
+                .map_err(|e| format!("Некорректный hook: {e}"))?;
+            contracts::validate_hook(&item)?;
+            (item.id, item.enabled)
+        }
+        "workflow" => {
+            let item: WorkflowSpec = serde_json::from_value(payload.clone())
+                .map_err(|e| format!("Некорректный workflow: {e}"))?;
+            contracts::validate_workflow(&item)?;
+            (item.id, item.enabled)
+        }
+        "subagent" => {
+            let item: SubagentSpec = serde_json::from_value(payload.clone())
+                .map_err(|e| format!("Некорректный субагент: {e}"))?;
+            contracts::validate_subagent(&item)?;
+            (item.id, item.enabled)
+        }
+        _ => return Err("Неизвестный тип контракта".into()),
+    };
+    let json = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
+    contracts::save_contract(&state.store, &kind, &id, &json, enabled)
+}
+
+#[tauri::command]
+fn ext_contract_remove(kind: String, id: String, state: State<'_, Desktop>) -> Result<(), String> {
+    contracts::remove_contract(&state.store, &kind, &id)
 }

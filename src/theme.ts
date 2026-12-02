@@ -1,4 +1,5 @@
 import { byId, make, readLocal, writeLocal } from './dom';
+import { updateSnowfall } from './frost';
 
 const presets = {
   obsidian: { name: 'Obsidian', accent: '#a4ebc9', bg: '#141918', panel: '#191f1e', text: '#e8edea', secondary: '#a5b3ad' },
@@ -6,19 +7,29 @@ const presets = {
   violet: { name: 'Violet', accent: '#c4a8f4', bg: '#191722', panel: '#221e2f', text: '#f0eaf7', secondary: '#b8abc8' },
   crimson: { name: 'Crimson', accent: '#f4a8ae', bg: '#211719', panel: '#2b1d21', text: '#f7eaec', secondary: '#c8a9ae' },
   midnight: { name: 'Midnight', accent: '#a5c8ff', bg: '#121a27', panel: '#172235', text: '#e5eef9', secondary: '#abbdd5' },
+  frost: { name: 'Frost Edition', accent: '#8cd3ff', bg: '#0c1320', panel: '#121c2e', text: '#eaf2fb', secondary: '#9fb4cc' },
 };
 const colorLabels = { text: 'Текст', secondary: 'Вторичный текст', accent: 'Акцент', bg: 'Фон', panel: 'Панели' };
 type Colors = Record<keyof typeof colorLabels, string>;
 
 function defaults(preset: keyof typeof presets = 'obsidian') {
   const { accent, bg, panel, text, secondary } = presets[preset];
-  return { preset, accent, bg, panel, text, secondary, opacity: 100, glow: 0, size: 14, font: 'system', density: 'regular', motion: 100,
-    fit: 'cover', position: 'center', scale: 100, blur: 0, darken: 25, saturation: 100, visibility: 100 };
+  const isFrost = preset === 'frost';
+  return {
+    preset, accent, bg, panel, text, secondary,
+    opacity: isFrost ? 86 : 100,
+    glow: isFrost ? 8 : 0,
+    size: 14, font: 'system', density: 'regular', motion: 100,
+    fit: 'cover', position: 'center', scale: 100, blur: 0, darken: 25, saturation: 100, visibility: 100,
+    snowIntensity: isFrost ? 45 : 0,
+    festiveEffects: isFrost,
+  };
 }
 
 type Theme = ReturnType<typeof defaults>;
-const numeric = { opacity: [45, 100], glow: [0, 30], size: [12, 20], motion: [0, 160], scale: [100, 180], blur: [0, 20], darken: [0, 90], saturation: [0, 160], visibility: [0, 100] } as const;
+const numeric = { opacity: [45, 100], glow: [0, 30], size: [12, 20], motion: [0, 160], scale: [100, 180], blur: [0, 20], darken: [0, 90], saturation: [0, 160], visibility: [0, 100], snowIntensity: [0, 100] } as const;
 const choices = { font: ['system', 'humanist', 'mono'], density: ['regular', 'compact'], fit: ['cover', 'contain'], position: ['center', 'top', 'bottom', 'left', 'right'] };
+const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
 let theme = sanitize(readLocal('theme', null));
 let wallpaperUrl = '';
 
@@ -35,10 +46,10 @@ function normalizeColor(value: unknown): string | undefined {
 }
 
 function sanitize(input: unknown): Theme {
-  const next = defaults();
-  if (!input || typeof input !== 'object') return next;
+  if (!input || typeof input !== 'object') return defaults();
   const data = input as Record<string, unknown>;
-  if (typeof data.preset === 'string' && Object.hasOwn(presets, data.preset)) next.preset = data.preset as keyof typeof presets;
+  const preset = typeof data.preset === 'string' && Object.hasOwn(presets, data.preset) ? data.preset as keyof typeof presets : 'obsidian';
+  const next = defaults(preset);
   for (const key of Object.keys(colorLabels) as (keyof Colors)[]) {
     next[key] = normalizeColor(data[key]) ?? presets[next.preset][key];
   }
@@ -50,6 +61,7 @@ function sanitize(input: unknown): Theme {
     const value = data[key];
     if (typeof value === 'string' && choices[key].includes(value)) next[key] = value;
   }
+  if (typeof data.festiveEffects === 'boolean') next.festiveEffects = data.festiveEffects;
   return next;
 }
 
@@ -75,6 +87,14 @@ function showContrast() {
   warning.textContent = warning.hidden ? '' : 'Контраст текста ниже 4,5:1. Увеличьте разницу между цветом текста и фоном.';
 }
 
+function applyMotion() {
+  const root = document.documentElement;
+  const festive = theme.preset === 'frost' && theme.festiveEffects && theme.motion > 0 && !reducedMotion.matches;
+  root.dataset.festive = String(festive);
+  root.dataset.windowHidden = String(document.hidden);
+  updateSnowfall(festive, theme.snowIntensity);
+}
+
 function apply() {
   const root = document.documentElement;
   for (const key of Object.keys(colorLabels) as (keyof Colors)[]) root.style.setProperty('--' + key, theme[key]);
@@ -85,6 +105,8 @@ function apply() {
   root.style.setProperty('--motion', String(theme.motion * 1.6) + 'ms');
   root.dataset.density = theme.density;
   root.dataset.font = theme.font;
+  root.dataset.theme = theme.preset;
+  applyMotion();
   const wallpaper = byId('wallpaper');
   wallpaper.style.backgroundImage = wallpaperUrl ? 'url("' + wallpaperUrl + '")' : '';
   wallpaper.style.backgroundSize = theme.fit;
@@ -99,7 +121,11 @@ function apply() {
 function syncControls() {
   document.querySelectorAll<HTMLInputElement | HTMLSelectElement>('[data-theme-value]').forEach((control) => {
     const key = control.dataset.themeValue as keyof Theme;
-    control.value = String(theme[key]);
+    if (control instanceof HTMLInputElement && control.type === 'checkbox') {
+      control.checked = Boolean(theme[key]);
+    } else {
+      control.value = String(theme[key]);
+    }
   });
   document.querySelectorAll<HTMLButtonElement>('[data-preset]').forEach((control) => {
     control.setAttribute('aria-pressed', String(control.dataset.preset === theme.preset));
@@ -182,8 +208,9 @@ export function initTheme() {
     button.style.setProperty('--preview', preset.accent);
     button.addEventListener('click', () => {
       const presetTheme = defaults(id as keyof typeof presets);
-      const { preset: name, accent, bg, panel, text, secondary } = presetTheme;
-      update({ ...theme, preset: name, accent, bg, panel, text, secondary });
+      const { preset: name, accent, bg, panel, text, secondary, opacity, glow, snowIntensity, festiveEffects } = presetTheme;
+      const frost = name === 'frost' && theme.preset !== 'frost' ? { opacity, glow, snowIntensity, festiveEffects } : {};
+      update({ ...theme, ...frost, preset: name, accent, bg, panel, text, secondary });
     });
     presetsContainer.append(button);
   }
@@ -219,7 +246,11 @@ export function initTheme() {
   document.querySelectorAll<HTMLInputElement | HTMLSelectElement>('[data-theme-value]').forEach((control) => {
     control.addEventListener('input', () => {
       const key = control.dataset.themeValue as keyof Theme;
-      const value = control instanceof HTMLInputElement && control.type === 'range' ? Number(control.value) : control.value;
+      let value: unknown = control.value;
+      if (control instanceof HTMLInputElement) {
+        if (control.type === 'range') value = Number(control.value);
+        else if (control.type === 'checkbox') value = control.checked;
+      }
       update(sanitize({ ...theme, [key]: value }), false);
     });
   });
@@ -247,6 +278,8 @@ export function initTheme() {
     }
   });
 
+  reducedMotion.addEventListener('change', applyMotion);
+  document.addEventListener('visibilitychange', applyMotion);
   apply();
   syncControls();
   void wallpaperTransaction().then(displayWallpaper).catch(() => undefined);
