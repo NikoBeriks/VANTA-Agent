@@ -30,6 +30,7 @@ type Theme = ReturnType<typeof defaults>;
 const numeric = { opacity: [45, 100], glow: [0, 30], size: [12, 20], motion: [0, 160], scale: [100, 180], blur: [0, 20], darken: [0, 90], saturation: [0, 160], visibility: [0, 100], snowIntensity: [0, 100] } as const;
 const choices = { font: ['system', 'humanist', 'mono'], density: ['regular', 'compact'], fit: ['cover', 'contain'], position: ['center', 'top', 'bottom', 'left', 'right'] };
 const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
+let windowMinimized = false;
 let theme = sanitize(readLocal('theme', null));
 let wallpaperUrl = '';
 
@@ -90,10 +91,17 @@ function showContrast() {
 function applyMotion() {
   const root = document.documentElement;
   const festive = theme.preset === 'frost' && theme.festiveEffects && theme.motion > 0 && !reducedMotion.matches;
+  const hidden = document.hidden || windowMinimized;
   root.dataset.festive = String(festive);
-  root.dataset.snowfall = String(festive && theme.snowIntensity > 0 && !document.hidden);
-  root.dataset.windowHidden = String(document.hidden);
-  updateSnowfall(festive, theme.snowIntensity);
+  root.dataset.snowfall = String(festive && theme.snowIntensity > 0 && !hidden);
+  root.dataset.windowHidden = String(hidden);
+  updateSnowfall(festive && !hidden, theme.snowIntensity);
+}
+
+export function setWindowMinimized(minimized: boolean) {
+  if (minimized === windowMinimized) return;
+  windowMinimized = minimized;
+  applyMotion();
 }
 
 function apply() {
