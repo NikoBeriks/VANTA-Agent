@@ -12,6 +12,8 @@
 
 Подробности об истории, настройках и внешних заданиях приведены в [руководстве](docs/USER.md), [Worker API](docs/WORKER.md) и [отчёте о приёмке](PROJECT_STATE.md).
 
+В режиме **Компьютер** можно выбрать окно и монитор, сделать локальный снимок, использовать мышь, клавиатуру и доступные элементы окна. Для браузера нужен Node.js в PATH. [Browser Use](docs/BROWSER.md) · [Giga Extensions](docs/EXTENSIONS.md)
+
 ## Сборка
 
 Нужны Node.js 22, Rust с x64 MSVC, Visual Studio Build Tools с C++ и WebView2. Выполните в PowerShell из корня проекта.

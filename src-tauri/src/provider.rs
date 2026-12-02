@@ -952,6 +952,15 @@ async fn mock_complete(
             _ => r#"{"final":"В журнале доступны исходная ошибка и результат повторной проверки"}"#
                 .into(),
         }
+    } else if task.starts_with("GIGA_PHASE3_FIXTURE") {
+        match requests.count() {
+            0 => r#"{"tool":"plan","title":"Проверить и исправить данные","status":"in_progress"}"#.into(),
+            1 | 4 => r#"{"tool":"check","name":"python_test"}"#.into(),
+            2 => r#"{"tool":"move","from":"answer.txt","to":"original.txt"}"#.into(),
+            3 => r#"{"tool":"write","path":"answer.txt","text":"good\n"}"#.into(),
+            5 => r#"{"tool":"browser","steps":[{"type":"navigate","path":"/"},{"type":"snapshot"},{"type":"click","role":"button","name":"Apply"},{"type":"expect_text","role":"heading","text":"Applied"}]}"#.into(),
+            _ => r#"{"final":"Сценарий третьего этапа завершён"}"#.into(),
+        }
     } else if task.starts_with("GIGA_TERMINAL_FIXTURE") {
         match requests.count() {
             0 => r#"{"tool":"terminal","name":"node_version"}"#.into(),

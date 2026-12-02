@@ -2,6 +2,7 @@ import { chromium } from '@playwright/test';
 import { execFile, spawn } from 'node:child_process';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
+import { createServer as createHttpServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import assert from 'node:assert/strict';
@@ -9,6 +10,7 @@ import { promisify } from 'node:util';
 
 const exe = resolve(process.argv[2] ?? 'src-tauri/target/release/giga-harness.exe');
 const screenshots = resolve(process.argv[3] ?? 'docs/screenshots');
+const phase3 = process.argv.includes('--phase3');
 const temporary = await mkdtemp(join(tmpdir(), 'giga-desktop-'));
 const profile = join(temporary, 'profile');
 const workspace = join(temporary, 'workspace');
@@ -40,8 +42,10 @@ async function start() {
   const port = await unusedPort();
   const url = 'http://127.0.0.1:' + port;
   const launchedAt = performance.now();
+  const testEnvironment = { ...globalThis.process.env };
+  if (phase3) delete testEnvironment.GIGA_HARNESS_BROWSER_RUNNER;
   const process = spawn(exe, ['--workspace=' + workspace], {
-    env: { ...globalThis.process.env, GIGA_HARNESS_PROFILE: profile,
+    env: { ...testEnvironment, GIGA_HARNESS_PROFILE: profile,
       WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: '--remote-debugging-port=' + port + ' --remote-debugging-address=127.0.0.1' },
     stdio: 'ignore',
   });
@@ -121,6 +125,109 @@ async function closeByWindowButton(instance) {
   await instance.browser.close().catch(() => undefined);
 }
 
+function invoke(page, command, args = {}) {
+  return page.evaluate(({ command, args }) => window.__TAURI_INTERNALS__.invoke(command, args), { command, args });
+}
+
+async function finishedRun(page, id) {
+  const deadline = Date.now() + 40_000;
+  while (Date.now() < deadline) {
+    const run = (await invoke(page, 'bootstrap')).runs.find((item) => item.id === id);
+    if (run && !['running', 'queued'].includes(run.status)) return run;
+    await pause(250);
+  }
+  throw new Error('Временная задача не завершилась в срок');
+}
+
+async function verifyCalculator(page) {
+  const isCalculator = ({ title }) => /^(calculator|калькулятор)$/iu.test(title);
+  if ((await invoke(page, 'computer_windows')).some(isCalculator)) return 'already open';
+  await invoke(page, 'computer_launch', { app: 'calculator' });
+  const deadline = Date.now() + 10_000;
+  while (Date.now() < deadline) {
+    const window = (await invoke(page, 'computer_windows')).find(isCalculator);
+    if (window) {
+      assert.match(window.handle, /^[0-9a-f]{1,16}$/u);
+      const script = [
+        'Add-Type -Name GigaCalculatorClose -Namespace Giga -MemberDefinition @\'',
+        '[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool PostMessage(System.IntPtr hwnd, uint message, System.IntPtr wParam, System.IntPtr lParam);',
+        '\'@',
+        "$hwnd = [IntPtr][Convert]::ToInt64('" + window.handle + "',16)",
+        '[void][Giga.GigaCalculatorClose]::PostMessage($hwnd, 16, [IntPtr]::Zero, [IntPtr]::Zero)',
+      ].join('\n');
+      await runFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { windowsHide: true });
+      return 'opened';
+    }
+    await pause(250);
+  }
+  throw new Error('В списке окон не появился Калькулятор');
+}
+
+async function verifyPhase3(page) {
+  await page.getByRole('combobox', { name: 'Режим работы' }).selectOption('computer');
+  await page.getByText('Снимок монитора и указатель', { exact: true }).click();
+  await page.locator('#computer-monitor option').first().waitFor({ state: 'attached' });
+  await button(page, 'Сделать снимок').click();
+  await page.waitForFunction(() => document.querySelector('#computer-image').naturalWidth > 0);
+  const monitors = await page.locator('#computer-monitor option').count();
+  await button(page, 'Закрыть управление Windows').click();
+  await page.getByRole('combobox', { name: 'Режим работы' }).selectOption('agent');
+  assert.equal(await page.locator('#computer-image').getAttribute('src'), null);
+
+  const server = createHttpServer((request, response) => {
+    response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+    response.end(request.url === '/applied.html'
+      ? '<h1>Applied</h1>'
+      : '<form action="/applied.html"><button>Apply</button></form>');
+  });
+  await new Promise((ok, fail) => {
+    server.once('error', fail);
+    server.listen(0, '127.0.0.1', ok);
+  });
+  const origin = 'http://127.0.0.1:' + server.address().port;
+  try {
+    await writeFile(join(workspace, 'answer.txt'), 'bad\n');
+    const { settings } = await invoke(page, 'bootstrap');
+    await invoke(page, 'save_settings', { settings: { ...settings, max_steps: 2 } });
+    const task = { task: 'GIGA_PHASE3_FIXTURE', mode: 'agent', allowChecks: true };
+    const id = await invoke(page, 'start_task', task);
+    const paused = await finishedRun(page, id);
+    assert.equal(paused.stop_reason, 'step_limit');
+    assert.match(paused.test_results[0], /код выхода 1/u);
+    assert.equal(await readFile(join(workspace, 'answer.txt'), 'utf8'), 'bad\n');
+
+    await pause(200);
+    const resumed = await invoke(page, 'start_task', {
+      ...task, resumeId: id, extraSteps: 8, allowBrowser: true, browserOrigin: origin,
+    });
+    assert.equal(resumed, id);
+    const approval = page.getByRole('dialog', { name: 'Подтверждение действия' });
+    await approval.waitFor({ timeout: 30_000 });
+    assert((await approval.locator('#confirm-summary').innerText()).includes(origin));
+    assert((await approval.locator('#confirm-summary').innerText()).includes('"name":"Apply"'));
+    assert.equal(await button(page, 'Разрешить для задачи').isVisible(), false);
+    await button(page, 'Разрешить один раз').click();
+    const done = await finishedRun(page, id);
+    assert.equal(done.status, 'done');
+    assert.equal(done.steps_used, 7);
+    assert.match(done.test_results.at(-1), /код выхода 0/u);
+    assert.equal(await readFile(join(workspace, 'answer.txt'), 'utf8'), 'good\n');
+    assert.equal(await readFile(join(workspace, 'original.txt'), 'utf8'), 'bad\n');
+    const browser = done.events.find((event) => event.kind === 'result' && event.text.includes('Browser Use:'));
+    assert.match(browser?.text ?? '', /Browser Use: код выхода 0/u);
+    assert.match(browser?.text ?? '', /\/applied\.html/u);
+    await pause(200);
+    await invoke(page, 'undo_task', { id });
+    assert.equal(await readFile(join(workspace, 'answer.txt'), 'utf8'), 'bad\n');
+    await assert.rejects(readFile(join(workspace, 'original.txt')), { code: 'ENOENT' });
+    const calculator = await verifyCalculator(page);
+    return { monitors, resumed_steps: done.steps_used, check_exit_codes: [1, 0], browser_origin: origin, undo: true, calculator };
+  } finally {
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+  }
+}
+
 try {
   const first = await start();
   const { page } = first;
@@ -141,6 +248,7 @@ try {
   await page.getByText('Тестовый сценарий обработан.', { exact: false }).first().waitFor({ timeout: 30_000 });
   assert.equal(await readFile(join(workspace, 'answer.txt'), 'utf8'), 'good\n');
   await page.screenshot({path:join(screenshots, 'windows-agent.png')});
+  const phase3Result = phase3 ? await verifyPhase3(page) : undefined;
 
   await button(page, 'Настройки').click();
   await button(page, 'Оформление').click();
@@ -156,7 +264,7 @@ try {
   await second.page.getByText('GIGA_FIXTURE_TEST исправь тест', {exact:false}).first().waitFor();
   await closeByWindowButton(second);
   assert.deepEqual(errors, []);
-  console.log(JSON.stringify({ status:'passed', startup_ms:first.startupMs, restart_ms:second.startupMs, window_controls:'passed', screenshots }));
+  console.log(JSON.stringify({ status:'passed', startup_ms:first.startupMs, restart_ms:second.startupMs, window_controls:'passed', screenshots, phase3:phase3Result }));
 } finally {
   for (const process of active) if (process.exitCode === null) process.kill();
   await rm(temporary, { recursive:true, force:true, maxRetries:8, retryDelay:400 });

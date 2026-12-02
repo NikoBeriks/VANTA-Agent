@@ -1,6 +1,7 @@
 param(
   [Parameter(Mandatory=$true)][string]$Executable,
-  [ValidateRange(10,300)][int]$Seconds = 20
+  [ValidateRange(10,300)][int]$Seconds = 20,
+  [ValidateRange(1,60)][int]$WarmupSeconds = 8
 )
 $ErrorActionPreference = 'Stop'
 $absoluteExe = (Resolve-Path -LiteralPath $Executable).Path
@@ -45,13 +46,14 @@ function Snapshot([int]$Root) {
   }
 }
 try {
-  Start-Sleep -Seconds 8
+  Start-Sleep -Seconds $WarmupSeconds
   if ($app.HasExited) { throw "Giga Harness exited with code $($app.ExitCode)" }
   $first = Snapshot $app.Id
   Start-Sleep -Seconds $Seconds
   $last = Snapshot $app.Id
   $duration = ($last.timestamp - $first.timestamp)/1000.0
   [ordered]@{
+    warmup_seconds = $WarmupSeconds
     duration_seconds = [math]::Round($duration,2)
     average_cpu_percent_of_one_core = [math]::Round([math]::Max(0.0,100.0*($last.cpu_seconds-$first.cpu_seconds)/$duration),2)
     first = $first
