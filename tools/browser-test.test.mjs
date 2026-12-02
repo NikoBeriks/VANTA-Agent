@@ -8,6 +8,7 @@ import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { publicHostname, resolvePublicAddress } from "./browser-network.mjs";
 
 const execute = promisify(execFile);
 const tool = fileURLToPath(new URL("./browser-test.mjs", import.meta.url));
@@ -118,3 +119,82 @@ test("browser rejects unapproved origins and absolute navigation before launch",
   assert.equal(absolute.exit, 1);
   assert.equal(absolute.report.error, "invalid_spec");
 });
+
+test("browser discovers accessible controls and interacts without CSS selectors", async (t) => {
+  const { origin } = await listen(t, (req, res) => {
+    const url = new URL(req.url, "http://unused.invalid");
+    if (url.pathname === "/done" && url.searchParams.get("name") === "Тест") {
+      html(res, "<h1>Форма получена</h1>");
+    } else {
+      html(res, '<form action="/done"><label>Имя <input name="name"></label>' +
+        '<label>Секрет <input type="password" value="xyz"></label><button>Готово</button></form>');
+    }
+  });
+  const result = await scenario(t, { origin, steps: [
+    { type: "navigate", path: "/" },
+    { type: "snapshot" },
+    { type: "fill", role: "textbox", name: "Имя", value: "Тест" },
+    { type: "click", role: "button", name: "Готово" },
+    { type: "expect_text", role: "heading", name: "Форма получена", text: "Форма получена" },
+  ] });
+  assert.equal(result.exit, 0, JSON.stringify(result.report));
+  assert.match(result.report.steps[1].tree, /textbox "Имя"/);
+  assert.match(result.report.steps[1].tree, /button "Готово"/);
+  assert.doesNotMatch(result.report.steps[1].tree, /xyz/);
+  assert.equal(result.report.steps[4].path, "/done");
+});
+
+test("browser rejects filling credential and file controls, including via CSS", async (t) => {
+  const { origin } = await listen(t, (_req, res) => {
+    html(res, '<input type="password" name="password"><input type="file" name="file">');
+  });
+  for (const selector of ['input[name=password]', 'input[name=file]']) {
+    const result = await scenario(t, { origin, steps: [
+      { type: "navigate", path: "/" },
+      { type: "fill", selector, value: "demo" },
+    ] });
+    assert.equal(result.report.error, "step_failed", JSON.stringify(result.report));
+  }
+});
+
+test("public browser requires an ordinary hostname and rejects any private DNS answer", async () => {
+  for (const origin of ["https://127.1", "https://[::1]", "https://example.local",
+    "https://user@openai.com", "https://openai.com:443", "https://openai.com/"]) {
+    assert.equal(publicHostname(origin), null, origin);
+  }
+  assert.equal(publicHostname("https://example.com"), "example.com");
+  for (const address of ["127.0.0.1", "100.100.100.200", "169.254.169.254", "192.168.1.1", "240.0.0.1"]) {
+    await assert.rejects(resolvePublicAddress("example.com", async () => ["93.184.216.34", address]));
+  }
+  assert.equal(await resolvePublicAddress("example.com", async () => ["93.184.216.34"]), "93.184.216.34");
+});
+
+test("browser sessions retain state in one scenario and start the next without it", async (t) => {
+  const { origin } = await listen(t, (req, res) => {
+    if (req.url === "/set") res.setHeader("Set-Cookie", "giga_session=1; Path=/; HttpOnly");
+    const state = req.headers.cookie === "giga_session=1" ? "session present" : "clean session";
+    html(res, "<h1>" + state + "</h1>");
+  });
+  const first = await scenario(t, { origin, steps: [
+    { type: "navigate", path: "/set" },
+    { type: "navigate", path: "/" },
+    { type: "expect_text", role: "heading", text: "session present" },
+  ] });
+  assert.equal(first.exit, 0, JSON.stringify(first.report));
+  const second = await scenario(t, { origin, steps: [
+    { type: "navigate", path: "/" },
+    { type: "expect_text", role: "heading", text: "clean session" },
+  ] });
+  assert.equal(second.exit, 0, JSON.stringify(second.report));
+});
+
+test("browser opens a real public HTTPS origin with a fresh Chromium session",
+  { skip: process.env.GIGA_BROWSER_LIVE !== "1" }, async (t) => {
+    const result = await scenario(t, { origin: "https://example.com", steps: [
+      { type: "navigate", path: "/" },
+      { type: "snapshot" },
+      { type: "expect_text", role: "link", name: "Learn more", text: "Learn more" },
+    ] });
+    assert.equal(result.exit, 0, JSON.stringify(result.report));
+    assert.match(result.report.steps[1].tree, /link "Learn more"/);
+  });

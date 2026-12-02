@@ -95,7 +95,8 @@
               <label id="allow-checks-wrap" class="checks-toggle" title="Разрешает запуск проектных проверок в выбранной папке"><input id="allow-checks" type="checkbox">Запуск проверок</label>
               <label id="allow-commands-wrap" class="checks-toggle" title="Разрешает выполнение команд терминала (с подтверждением)"><input id="allow-commands" type="checkbox">Терминал</label>
               <label id="allow-git-wrap" class="checks-toggle" title="Разрешает создание веток, коммитов и откат файлов Git (с подтверждением)"><input id="allow-git-write" type="checkbox">Git-запись</label>
-              <label id="allow-browser-wrap" class="checks-toggle" title="Разрешает работу с настроенным локальным тестовым сайтом"><input id="allow-browser" type="checkbox">Локальный сайт</label>
+              <label id="allow-browser-wrap" class="checks-toggle" title="Работа с одним выбранным сайтом в отдельной сессии"><input id="allow-browser" type="checkbox">Браузер</label>
+              <input id="browser-origin" aria-label="Источник для Browser Use" placeholder="https://example.com" maxlength="255" spellcheck="false" hidden>
               <label id="allow-mcp-wrap" class="checks-toggle" title="Разрешает вызовы инструментов из настроенного списка MCP"><input id="allow-mcp" type="checkbox">MCP</label>
               <label id="allow-computer-wrap" class="checks-toggle" hidden><input id="allow-computer" type="checkbox"><span id="allow-computer-label">Выбранное окно</span></label>
             </div>
@@ -268,6 +269,10 @@
         <label class="checks-toggle"><input id="resume-checks" type="checkbox">Запуск проверок</label>
         <label class="checks-toggle"><input id="resume-commands" type="checkbox">Терминал</label>
         <label class="checks-toggle"><input id="resume-git" type="checkbox">Git-запись</label>
+        <label id="resume-computer-wrap" class="checks-toggle" hidden><input id="resume-computer" type="checkbox"><span id="resume-computer-label"></span></label>
+        <label class="checks-toggle"><input id="resume-browser" type="checkbox">Браузер</label>
+        <input id="resume-browser-origin" aria-label="Источник для Browser Use при продолжении" placeholder="https://example.com" maxlength="255" spellcheck="false" hidden>
+        <label class="checks-toggle"><input id="resume-mcp" type="checkbox">MCP</label>
       </div>
       <p id="resume-message" class="notice error" role="alert" hidden></p>
       <div class="form-actions"><button type="submit" class="button primary"><span data-icon="play"></span>Продолжить выполнение</button><button type="button" class="button subtle" data-action="close-resume">Отмена</button></div>
@@ -298,6 +303,12 @@
       <section>
         <h3>Окна</h3>
         <button id="computer-refresh" type="button" class="button"><span data-icon="refresh"></span>Получить список окон</button>
+        <form id="computer-launch" class="computer-toolbar">
+          <select id="computer-app" aria-label="Разрешённое приложение">
+            <option value="notepad">Блокнот</option><option value="calculator">Калькулятор</option>
+          </select>
+          <button type="submit" class="button">Запустить</button>
+        </form>
         <div id="computer-windows" class="computer-window-list"></div>
       </section>
       <section>
@@ -305,7 +316,42 @@
         <p class="secondary">Нажатия и ввод применяются к выбранному локальному окну.</p>
         <button id="computer-scan" type="button" class="button" disabled><span data-icon="refresh"></span>Обновить элементы</button>
         <button id="computer-handoff" type="button" class="button" disabled><span data-icon="play"></span>Передать выбранное окно агенту</button>
+        <button id="computer-focus" type="button" class="button" disabled>Активировать окно</button>
         <p class="notice" role="status" id="computer-message"></p>
+        <details id="computer-screen">
+          <summary>Снимок монитора и указатель</summary>
+          <div class="computer-toolbar">
+            <select id="computer-monitor" aria-label="Монитор"></select>
+            <button type="button" class="button" id="computer-capture">Сделать снимок</button>
+            <button type="button" class="button" id="computer-displays">Обновить мониторы</button>
+          </div>
+          <img id="computer-image" alt="Локальный снимок выбранного монитора" hidden>
+          <form id="computer-point" class="computer-toolbar">
+            <label>X <input type="number" id="computer-x" min="0" required></label>
+            <label>Y <input type="number" id="computer-y" min="0" required></label>
+            <button type="submit" name="move" class="button" disabled>Переместить</button>
+            <button type="submit" name="click" class="button" disabled>Нажать в точке</button>
+          </form>
+        </details>
+        <details>
+          <summary>Клавиатура выбранного окна</summary>
+          <form id="computer-text-form" class="computer-toolbar">
+            <input id="computer-text" aria-label="Текст для активного поля" maxlength="1024" required>
+            <button type="submit" class="button" disabled>Ввести текст</button>
+          </form>
+          <form id="computer-key-form" class="computer-toolbar">
+            <select id="computer-key" aria-label="Клавиша">
+              <option value="tab">Tab</option><option value="enter">Enter</option>
+              <option value="escape">Escape</option><option value="backspace">Backspace</option>
+              <option value="delete">Delete</option><option value="space">Пробел</option>
+              <option value="left">←</option><option value="right">→</option>
+              <option value="up">↑</option><option value="down">↓</option>
+              <option value="home">Home</option><option value="end">End</option>
+              <option value="page_up">Page Up</option><option value="page_down">Page Down</option>
+            </select>
+            <button type="submit" class="button" disabled>Нажать клавишу</button>
+          </form>
+        </details>
         <div id="computer-tree"></div>
       </section>
     </div>

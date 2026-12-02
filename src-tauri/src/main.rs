@@ -312,6 +312,7 @@ fn start_task(
     continuation_note: Option<String>,
     allow_computer: Option<bool>,
     allow_browser: Option<bool>,
+    browser_origin: Option<String>,
     allow_mcp: Option<bool>,
     studio_key_id: Option<String>,
     state: State<'_, Desktop>,
@@ -336,11 +337,11 @@ fn start_task(
     let allow_browser = allow_browser.unwrap_or(false);
     let allow_mcp = allow_mcp.unwrap_or(false);
     if (allow_computer || allow_browser || allow_mcp)
-        && (mode != Mode::Agent
-            || resuming
-            || settings.permission_profile == PermissionProfile::ReadOnly)
+        && (mode != Mode::Agent || settings.permission_profile == PermissionProfile::ReadOnly)
     {
-        return Err("Внешние инструменты доступны для новой задачи агента с интерфейсом разрешений на действия".into());
+        return Err(
+            "Внешние инструменты доступны в режиме агента с разрешениями на действия".into(),
+        );
     }
     if !resuming && (extra_steps.is_some() || extra_tokens.is_some() || continuation_note.is_some())
     {
@@ -402,6 +403,11 @@ fn start_task(
     if allow_browser {
         execution.browser = Some(giga_harness::browser::Browser::from_environment(
             &settings.workspace,
+            browser_origin.as_deref(),
+            app.path()
+                .resource_dir()
+                .ok()
+                .map(|directory| directory.join("browser/browser-test.mjs")),
         )?);
     }
     if allow_mcp {
@@ -724,6 +730,11 @@ fn main() {
             computer_windows,
             computer_select,
             computer_clear,
+            computer_monitors,
+            computer_capture,
+            computer_input,
+            computer_point,
+            computer_launch,
             computer_inspect,
             computer_invoke,
             computer_set_value
@@ -769,6 +780,52 @@ fn computer_select(handle: String, pid: u32, state: State<'_, Desktop>) -> Resul
 fn computer_clear(state: State<'_, Desktop>) -> Result<(), String> {
     state.session.lock().map_err(|e| e.to_string())?.target = None;
     Ok(())
+}
+
+#[tauri::command]
+fn computer_monitors() -> Result<Vec<computer::display::Monitor>, String> {
+    computer::display::monitors()
+}
+
+#[tauri::command]
+async fn computer_capture(
+    monitor: computer::display::Monitor,
+) -> Result<tauri::ipc::Response, String> {
+    tokio::task::spawn_blocking(move || computer::display::capture(&monitor))
+        .await
+        .map_err(|_| "Поток захвата монитора завершился с ошибкой")?
+        .map(tauri::ipc::Response::new)
+}
+
+#[tauri::command]
+async fn computer_input(
+    input: computer::input::DesktopInput,
+    state: State<'_, Desktop>,
+) -> Result<(), String> {
+    computer::input::perform(&target(state.inner())?, input).await
+}
+
+#[tauri::command]
+async fn computer_point(
+    monitor: computer::display::Monitor,
+    x: i32,
+    y: i32,
+    click: bool,
+    state: State<'_, Desktop>,
+) -> Result<(), String> {
+    use computer::input::DesktopInput;
+    let (x, y) = monitor.physical_point(x, y)?;
+    let input = if click {
+        DesktopInput::Click { x, y }
+    } else {
+        DesktopInput::Move { x, y }
+    };
+    computer::input::perform(&target(state.inner())?, input).await
+}
+
+#[tauri::command]
+fn computer_launch(app: computer::input::App) -> Result<(), String> {
+    computer::input::launch(app)
 }
 
 fn target(state: &Desktop) -> Result<computer::Target, String> {

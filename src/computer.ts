@@ -4,6 +4,7 @@ import { byId, icon, make } from './dom';
 type WindowInfo = { handle: string; pid: number; title: string };
 type Control = { id: string; name: string; kind: string; automation_id: string; depth: number; enabled: boolean; can_invoke: boolean; can_set_value: boolean };
 type Inspection = { elements: Control[]; truncated: boolean };
+type Monitor = { id: string; primary: boolean; x: number; y: number; width: number; height: number };
 
 const dialog = byId<HTMLDialogElement>('computer-dialog');
 const list = byId('computer-windows');
@@ -13,10 +14,60 @@ const title = byId('computer-selection');
 const scan = byId<HTMLButtonElement>('computer-scan');
 const refresh = byId<HTMLButtonElement>('computer-refresh');
 const handoff = byId<HTMLButtonElement>('computer-handoff');
+const focus = byId<HTMLButtonElement>('computer-focus');
+const screen = byId<HTMLDetailsElement>('computer-screen');
+const monitorSelect = byId<HTMLSelectElement>('computer-monitor');
+const screenshot = byId<HTMLImageElement>('computer-image');
+const pointForm = byId<HTMLFormElement>('computer-point');
+const pointX = byId<HTMLInputElement>('computer-x');
+const pointY = byId<HTMLInputElement>('computer-y');
+const inputButtons = [...dialog.querySelectorAll<HTMLButtonElement>(
+  '#computer-point button, #computer-text-form button, #computer-key-form button',
+)];
+let monitors: Monitor[] = [];
+let previewUrl: string | undefined;
 let selected: WindowInfo | undefined;
 let handedOff: WindowInfo | undefined;
 let delegate: ((title: string) => void) | undefined;
 let busy = false;
+
+function updateControls() {
+  refresh.disabled = busy;
+  for (const control of [scan, handoff, focus, ...inputButtons]) {
+    control.disabled = busy || !selected || (pointForm.contains(control) && !monitors.length);
+  }
+}
+
+function clearPreview() {
+  if (previewUrl) URL.revokeObjectURL(previewUrl);
+  previewUrl = undefined;
+  screenshot.hidden = true;
+  screenshot.removeAttribute('src');
+}
+
+function currentMonitor() {
+  return monitors.find(({ id }) => id === monitorSelect.value);
+}
+
+function monitorChanged() {
+  clearPreview();
+  const monitor = currentMonitor();
+  pointX.max = monitor ? String(monitor.width - 1) : '';
+  pointY.max = monitor ? String(monitor.height - 1) : '';
+  pointX.value = pointY.value = '';
+}
+
+async function loadMonitors() {
+  const previous = monitorSelect.value;
+  monitors = await invoke<Monitor[]>('computer_monitors');
+  monitorSelect.replaceChildren(...monitors.map((monitor) => {
+    const option = make('option', '', `${monitor.primary ? 'Основной' : monitor.id} · ${monitor.width} × ${monitor.height}`);
+    option.value = monitor.id;
+    return option;
+  }));
+  if (monitors.some(({ id }) => id === previous)) monitorSelect.value = previous;
+  monitorChanged();
+}
 
 function message(text: string, error = false) {
   notice.textContent = text;
@@ -33,18 +84,14 @@ function button(label: string, name: string) {
 async function perform(operation: () => Promise<void>) {
   if (busy) return;
   busy = true;
-  refresh.disabled = true;
-  scan.disabled = true;
-  handoff.disabled = true;
+  updateControls();
   try {
     await operation();
   } catch (error) {
     message(error instanceof Error ? error.message : String(error), true);
   } finally {
     busy = false;
-    refresh.disabled = false;
-    scan.disabled = !selected;
-    handoff.disabled = !selected;
+    updateControls();
   }
 }
 
@@ -124,8 +171,7 @@ function reloadWindows() {
 
 export function openComputer() {
   if (dialog.open) return;
-  scan.disabled = !selected;
-  handoff.disabled = !selected;
+  updateControls();
   dialog.showModal();
 }
 
@@ -139,8 +185,7 @@ export async function clearComputerTarget() {
   title.textContent = 'Окно не выбрано';
   list.replaceChildren();
   tree.replaceChildren();
-  scan.disabled = true;
-  handoff.disabled = true;
+  updateControls();
   message('');
   await invoke('computer_clear').catch(() => undefined);
 }
@@ -150,6 +195,73 @@ export function initComputer(onDelegate: (title: string) => void) {
   byId('computer-close').addEventListener('click', () => dialog.close());
   refresh.addEventListener('click', reloadWindows);
   scan.addEventListener('click', inspect);
+  focus.addEventListener('click', () => void perform(async () => {
+    await invoke('computer_input', { input: { type: 'focus' } });
+    message('Окно активировано');
+  }));
+  byId<HTMLFormElement>('computer-launch').addEventListener('submit', (event) => {
+    event.preventDefault();
+    const app = byId<HTMLSelectElement>('computer-app');
+    void perform(async () => {
+      await invoke('computer_launch', { app: app.value });
+      message('Windows приняла запрос на запуск. Обновите список окон.');
+    });
+  });
+  screen.addEventListener('toggle', () => {
+    if (screen.open && !monitors.length) void perform(loadMonitors);
+  });
+  byId('computer-displays').addEventListener('click', () => void perform(loadMonitors));
+  monitorSelect.addEventListener('change', monitorChanged);
+  byId('computer-capture').addEventListener('click', () => void perform(async () => {
+    const monitor = currentMonitor();
+    if (!monitor) throw new Error('Выберите монитор');
+    const bytes = await invoke<ArrayBuffer>('computer_capture', { monitor });
+    if (!dialog.open || currentMonitor() !== monitor) return;
+    clearPreview();
+    previewUrl = URL.createObjectURL(new Blob([bytes], { type: 'image/bmp' }));
+    screenshot.src = previewUrl;
+    screenshot.hidden = false;
+    message('Снимок доступен в этом окне до закрытия');
+  }));
+  screenshot.addEventListener('click', (event) => {
+    const monitor = currentMonitor();
+    if (!monitor) return;
+    const bounds = screenshot.getBoundingClientRect();
+    pointX.value = String(Math.min(monitor.width - 1, Math.max(0,
+      Math.floor((event.clientX - bounds.left) * monitor.width / bounds.width))));
+    pointY.value = String(Math.min(monitor.height - 1, Math.max(0,
+      Math.floor((event.clientY - bounds.top) * monitor.height / bounds.height))));
+  });
+  pointForm.addEventListener('submit', (event) => {
+    event.preventDefault();
+    const monitor = currentMonitor();
+    if (!monitor || !selected) return;
+    const click = event.submitter?.getAttribute('name') === 'click';
+    const x = pointX.valueAsNumber;
+    const y = pointY.valueAsNumber;
+    if (click && !window.confirm(`Нажать в окне «${selected.title}» на координатах монитора ${x}, ${y}?`)) return;
+    void perform(async () => {
+      await invoke('computer_point', { monitor, x, y, click });
+      message(click ? 'Нажатие передано' : 'Указатель перемещён');
+    });
+  });
+  byId<HTMLFormElement>('computer-text-form').addEventListener('submit', (event) => {
+    event.preventDefault();
+    const text = byId<HTMLInputElement>('computer-text');
+    void perform(async () => {
+      await invoke('computer_input', { input: { type: 'text', text: text.value } });
+      text.value = '';
+      message('Текст передан активному полю');
+    });
+  });
+  byId<HTMLFormElement>('computer-key-form').addEventListener('submit', (event) => {
+    event.preventDefault();
+    const key = byId<HTMLSelectElement>('computer-key').value;
+    void perform(async () => {
+      await invoke('computer_input', { input: { type: 'key', key } });
+      message('Клавиша передана');
+    });
+  });
   handoff.addEventListener('click', () => {
     if (!selected) return;
     handedOff = selected;
@@ -157,6 +269,8 @@ export function initComputer(onDelegate: (title: string) => void) {
     delegate?.(computerTarget());
   });
   dialog.addEventListener('close', () => {
+    clearPreview();
+    byId<HTMLInputElement>('computer-text').value = '';
     if (dialog.returnValue === 'handoff') {
       dialog.returnValue = '';
       return;

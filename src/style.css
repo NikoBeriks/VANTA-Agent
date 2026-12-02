@@ -410,6 +410,12 @@ dialog::backdrop { background: #070a09b3; }
 .computer-control-name small { margin-top: 2px; color: var(--secondary); }
 .computer-value { flex: 1 1 165px; display: flex; gap: 5px; }
 .computer-value input { flex: 1; min-width: 0; background: var(--lower); border: 1px solid var(--border); border-radius: 5px; padding: 4px; }
+.computer-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-block: 8px; }
+.computer-toolbar input, .computer-toolbar select { padding: 5px; }
+.computer-toolbar input[type="number"] { width: 7ch; }
+.computer-layout details { margin: 8px 0; }
+.computer-layout summary { cursor: pointer; }
+#computer-image { width: 100%; height: auto; margin-block: 4px; cursor: crosshair; border: 1px solid var(--border); }
 @media (max-width: 620px) {
   .computer-layout { display: block; overflow: auto; }
   .computer-layout > section { overflow: visible; }

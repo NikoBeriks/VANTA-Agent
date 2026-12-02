@@ -32,21 +32,72 @@ fn approved_origin(origin: &str) -> bool {
         })
 }
 
+fn public_origin(origin: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(origin) else {
+        return false;
+    };
+    let Some(domain) = url.domain() else {
+        return false;
+    };
+    let mut labels = domain.rsplit('.');
+    let tld = labels.next().unwrap_or_default();
+    url.scheme() == "https"
+        && url.port().is_none()
+        && origin.len() <= 255
+        && origin == url.origin().ascii_serialization()
+        && tld.len() >= 2
+        && tld.starts_with(|c: char| c.is_ascii_lowercase())
+        && !matches!(
+            tld,
+            "localhost"
+                | "local"
+                | "internal"
+                | "onion"
+                | "test"
+                | "invalid"
+                | "example"
+                | "home"
+                | "lan"
+                | "arpa"
+        )
+        && labels.next().is_some()
+        && domain.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+        })
+}
+
 impl Browser {
-    pub fn from_environment(workspace: &str) -> Result<Self, String> {
+    pub fn from_environment(
+        workspace: &str,
+        selected_origin: Option<&str>,
+        bundled_runner: Option<PathBuf>,
+    ) -> Result<Self, String> {
         let root = Path::new(workspace)
             .canonicalize()
             .map_err(|_| "Рабочая папка не найдена")?;
-        let origin = std::env::var("GIGA_HARNESS_BROWSER_ORIGIN")
-            .map_err(|_| "Укажите GIGA_HARNESS_BROWSER_ORIGIN при запуске Giga Harness")?;
-        if !approved_origin(&origin) {
+        let origin = match selected_origin
+            .map(str::trim)
+            .filter(|site| !site.is_empty())
+        {
+            Some(site) => site.to_owned(),
+            None => std::env::var("GIGA_HARNESS_BROWSER_ORIGIN")
+                .map_err(|_| "Укажите адрес HTTPS сайта или настройте локальный источник")?,
+        };
+        if !approved_origin(&origin) && !public_origin(&origin) {
             return Err(
-                "Для Browser Use разрешён только один HTTP-источник на localhost с явным портом"
+                "Укажите один HTTPS-источник без пути и порта или HTTP на loopback с явным портом"
                     .into(),
             );
         }
         let runner = std::env::var_os("GIGA_HARNESS_BROWSER_RUNNER")
             .map(PathBuf::from)
+            .or(bundled_runner)
             .filter(|path| path.is_absolute())
             .and_then(|path| path.canonicalize().ok())
             .filter(|path| !path.starts_with(&root) && path.is_file()
@@ -60,8 +111,19 @@ impl Browser {
         })
     }
 
-    pub fn instructions(&self) -> &'static str {
-        r#"Browser Use для выбранного локального сайта: {"tool":"browser","steps":[{"type":"navigate","path":"/"},{"type":"expect_text","selector":"main","text":"..."},{"type":"dom","selector":"main"}]}. Доступны также click (selector), fill (selector,value), screenshot. Каждый сценарий начинай с navigate, абсолютный адрес не передавай. Используй до 20 действий."#
+    pub fn instructions(&self) -> String {
+        format!(
+            r#"Browser Use для источника {}. Передай steps, начиная с {{"type":"navigate","path":"/"}}. snapshot возвращает доступные роли и имена. Для click, fill, dom и expect_text используй role и необязательное точное name или CSS selector. Для fill передай value, для expect_text передай text. screenshot сохраняет PNG локально. До 20 шагов в чистой сессии, переходы по относительным путям."#,
+            self.origin
+        )
+    }
+
+    pub fn origin(&self) -> &str {
+        &self.origin
+    }
+
+    pub fn is_public(&self) -> bool {
+        self.origin.starts_with("https://")
     }
 
     pub async fn run(
@@ -187,6 +249,25 @@ mod tests {
             "http://localhost:65536",
         ] {
             assert!(!approved_origin(value), "{value}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn public_browser_origin_excludes_addresses_credentials_and_paths() {
+        assert!(public_origin("https://example.com"));
+        for origin in [
+            "https://127.0.0.1",
+            "https://2130706433",
+            "https://[::1]",
+            "https://example.com:443",
+            "https://example.com:8443",
+            "https://example.com/",
+            "https://operator@example.com",
+            "https://example.local",
+            "http://example.com",
+        ] {
+            assert!(!public_origin(origin), "{origin}");
         }
     }
 

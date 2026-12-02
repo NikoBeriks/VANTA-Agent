@@ -33,6 +33,11 @@ use windows::{
     },
 };
 
+#[path = "computer/display.rs"]
+pub mod display;
+#[path = "computer/input.rs"]
+pub mod input;
+
 const MAX_WINDOWS: usize = 180;
 const MAX_ELEMENTS: usize = 160;
 const MAX_DEPTH: u8 = 8;
@@ -72,6 +77,7 @@ pub struct Element {
     pub enabled: bool,
     pub can_invoke: bool,
     pub can_set_value: bool,
+    pub bounds: Option<[i32; 4]>,
 }
 
 pub fn list_windows() -> Result<Vec<Window>, String> {
@@ -132,6 +138,11 @@ pub async fn inspect(target: &Target) -> Result<Snapshot, String> {
             let automation_id = label(unsafe { control.CurrentAutomationId() });
             let can_invoke = enabled && depth != 0 && invoke_pattern(control).is_some();
             let can_set_value = enabled && depth != 0 && value_pattern(control).is_some();
+            let bounds = enabled
+                .then(|| unsafe { control.CurrentBoundingRectangle() }.ok())
+                .flatten()
+                .filter(|rect| rect.left < rect.right && rect.top < rect.bottom)
+                .map(|rect| [rect.left, rect.top, rect.right, rect.bottom]);
             elements.push(Element {
                 id,
                 name,
@@ -141,6 +152,7 @@ pub async fn inspect(target: &Target) -> Result<Snapshot, String> {
                 enabled,
                 can_invoke,
                 can_set_value,
+                bounds,
             });
             Ok(false)
         })?;
@@ -325,6 +337,13 @@ impl Session {
 }
 
 impl Target {
+    pub fn title(&self) -> Result<String, String> {
+        self.validate()?;
+        let mut title = [0; 257];
+        let length = unsafe { GetWindowTextW(self.hwnd(), &mut title) };
+        Ok(String::from_utf16_lossy(&title[..length.max(0) as usize]))
+    }
+
     fn hwnd(&self) -> HWND {
         HWND(self.handle as *mut c_void)
     }

@@ -172,13 +172,15 @@ test('selected test window is handed to one agent run explicitly', async ({ page
   await page.getByRole('button', { name: 'Передать выбранное окно агенту' }).click();
   await expect(picker).toHaveValue('agent');
   await expect(page.getByRole('checkbox', { name: 'Тестовое окно' })).toBeChecked();
-  await page.getByRole('checkbox', { name: 'Локальный сайт' }).check();
+  await page.getByRole('checkbox', { name: 'Браузер' }).check();
+  await page.getByRole('textbox', { name: 'Источник для Browser Use', exact: true })
+    .fill('https://example.com');
   await page.getByRole('checkbox', { name: 'MCP' }).check();
   await page.getByRole('textbox', { name: 'Задание' }).fill('Прочитай тестовое окно');
   await page.getByRole('button', { name: 'Запустить задачу' }).click();
   await expect(page.getByText('Тестовый результат')).toBeVisible();
   await expect(page.getByRole('checkbox', { name: 'Тестовое окно' })).toBeHidden();
-  await expect(page.getByRole('checkbox', { name: 'Локальный сайт' })).not.toBeChecked();
+  await expect(page.getByRole('checkbox', { name: 'Браузер' })).not.toBeChecked();
   await expect(page.getByRole('checkbox', { name: 'MCP' })).not.toBeChecked();
 });
 

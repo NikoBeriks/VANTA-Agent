@@ -53,6 +53,7 @@ const allowChecks = byId<HTMLInputElement>('allow-checks');
 const allowCommands = byId<HTMLInputElement>('allow-commands');
 const allowGitWrite = byId<HTMLInputElement>('allow-git-write');
 const allowBrowser = byId<HTMLInputElement>('allow-browser');
+const browserOrigin = byId<HTMLInputElement>('browser-origin');
 const allowMcp = byId<HTMLInputElement>('allow-mcp');
 const allowComputer = byId<HTMLInputElement>('allow-computer');
 const permissionProfileField = byId<HTMLSelectElement>('permission-profile');
@@ -80,6 +81,10 @@ const tokenLimitField = byId<HTMLInputElement>('limit-tokens');
 const resumeChecks = byId<HTMLInputElement>('resume-checks');
 const resumeCommands = byId<HTMLInputElement>('resume-commands');
 const resumeGit = byId<HTMLInputElement>('resume-git');
+const resumeComputer = byId<HTMLInputElement>('resume-computer');
+const resumeBrowser = byId<HTMLInputElement>('resume-browser');
+const resumeOrigin = byId<HTMLInputElement>('resume-browser-origin');
+const resumeMcp = byId<HTMLInputElement>('resume-mcp');
 const pendingEvents = new Map<string, RunEvent[]>();
 
 let settings = fallback;
@@ -161,6 +166,8 @@ function renderStatus() {
   allowCommands.disabled = active() || readonly;
   allowGitWrite.disabled = active() || readonly;
   allowBrowser.disabled = active() || readonly;
+  browserOrigin.hidden = !isAgent || !allowBrowser.checked;
+  browserOrigin.disabled = allowBrowser.disabled;
   allowMcp.disabled = active() || readonly;
   allowComputer.disabled = active() || readonly || !target;
   const computer = modeField.value === 'computer';
@@ -592,6 +599,10 @@ function showResume() {
   resumeChecks.checked = permitted && Boolean(run.allow_checks);
   resumeCommands.checked = permitted && Boolean(run.allow_commands);
   resumeGit.checked = permitted && Boolean(run.allow_git_write);
+  const target = computerTarget();
+  byId('resume-computer-wrap').hidden = !permitted || !target;
+  byId('resume-computer-label').textContent = target;
+  resumeOrigin.hidden = true;
   showNotice('resume-message', '');
   resumeDialog.showModal();
 }
@@ -628,9 +639,11 @@ async function startRun(resumeId?: string, continuation: Continuation = {}) {
   showNotice('resume-message', '');
   const submitResume = resumeForm.querySelector<HTMLButtonElement>('[type=submit]')!;
   const studioKeyId = !resumeId ? chosenStudioKey() : undefined;
-  const useComputer = !resumeId && mode === 'agent' && !allowComputer.disabled && allowComputer.checked;
-  const useBrowser = !resumeId && mode === 'agent' && !allowBrowser.disabled && allowBrowser.checked;
-  const useMcp = !resumeId && mode === 'agent' && !allowMcp.disabled && allowMcp.checked;
+  const externalTools = mode === 'agent' && settings.permission_profile !== 'read_only';
+  const useComputer = externalTools && Boolean(computerTarget()) && (resumeId ? resumeComputer.checked : allowComputer.checked);
+  const useBrowser = externalTools && (resumeId ? resumeBrowser.checked : allowBrowser.checked);
+  const useMcp = externalTools && (resumeId ? resumeMcp.checked : allowMcp.checked);
+  const selectedOrigin = (resumeId ? resumeOrigin : browserOrigin).value.trim();
   const access = {
     allowChecks: mode === 'agent' && (resumeId ? resumeChecks.checked : allowChecks.checked),
     allowCommands: mode === 'agent' && (resumeId ? resumeCommands.checked : allowCommands.checked),
@@ -647,6 +660,7 @@ async function startRun(resumeId?: string, continuation: Continuation = {}) {
       ...access,
       allowComputer: useComputer,
       allowBrowser: useBrowser,
+      ...(useBrowser && selectedOrigin ? { browserOrigin: selectedOrigin } : {}),
       allowMcp: useMcp,
       confirmInteractive: true,
       ...(resumeId ? { resumeId, ...continuation } : { studioKeyId }),
@@ -663,12 +677,13 @@ async function startRun(resumeId?: string, continuation: Continuation = {}) {
     startingResumeId = undefined;
     for (const event of pendingEvents.get(id) ?? []) consumeEvent(id, event);
     if (!resumeId) taskField.value = '';
-    if (!resumeId && computerTarget()) void clearComputerTarget();
+    if ((!resumeId || useComputer) && computerTarget()) void clearComputerTarget();
     attachments = [];
     allowChecks.checked = false;
     allowCommands.checked = false;
     allowGitWrite.checked = false;
     allowBrowser.checked = false;
+    browserOrigin.value = '';
     allowMcp.checked = false;
     allowComputer.checked = false;
     renderAttachments();
@@ -1050,6 +1065,8 @@ instructionsForm.addEventListener('submit', async (event) => {
   }
 });
 modeField.addEventListener('change', () => { renderStatus(); if (modeField.value === 'computer') openComputer(); });
+allowBrowser.addEventListener('change', renderStatus);
+resumeBrowser.addEventListener('change', () => { resumeOrigin.hidden = !resumeBrowser.checked; });
 byId('history-filter').addEventListener('input', () => { historyLimit = 50; renderHistory(); });
 byId('inspector-content').addEventListener('focusout', () => {
   if (!toolDialog.open && activeInspector === 'tools') scheduleDetails();
@@ -1121,6 +1138,7 @@ function showConfirmDialog(payload: ConfirmPayload) {
   risk.textContent = payload.request.risk ?? '';
   risk.hidden = !payload.request.risk;
   byId('confirm-summary').textContent = payload.request.summary;
+  byId('confirm-run').hidden = ['browser', 'computer', 'mcp'].includes(payload.request.tool);
   if (!confirmDialog.open) confirmDialog.showModal();
 }
 

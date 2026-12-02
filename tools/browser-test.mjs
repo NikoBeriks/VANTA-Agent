@@ -1,9 +1,11 @@
 import { once } from "node:events";
+import { existsSync } from "node:fs";
 import { mkdtemp, open, realpath, writeFile } from "node:fs/promises";
 import { createServer, request } from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { chromium } from "@playwright/test";
+import { chromium } from "playwright-core";
+import { allowPublicTunnels, publicHostname, resolvePublicAddress } from "./browser-network.mjs";
 
 const LIMITS = Object.freeze({ steps: 20, input: 64 * 1024, action: 4_000, request: 5_000, requests: 250 });
 const LOOPBACK = "127.0.0.1";
@@ -12,6 +14,11 @@ const CONNECTION_HEADERS = [
   "connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "proxy-connection",
   "te", "trailer", "transfer-encoding", "upgrade",
 ];
+const ROLES = new Set([
+  "article", "button", "checkbox", "combobox", "dialog", "form", "heading", "link", "list",
+  "listitem", "main", "menu", "menuitem", "navigation", "option", "radio", "region",
+  "searchbox", "status", "switch", "tab", "table", "textbox",
+]);
 
 function fields(value, keys) {
   return value !== null && typeof value === "object" && !Array.isArray(value) &&
@@ -25,23 +32,29 @@ function bounded(value, max, empty = false) {
 function sameOrigin(input, origin, base = origin) {
   try {
     const url = new URL(input, base);
-    return url.protocol === "http:" && url.origin === origin && !url.username && !url.password ? url : null;
+    return url.origin === origin && /^https?:$/.test(url.protocol) && !url.username && !url.password ? url : null;
   } catch {
     return null;
   }
 }
 
 function validate(data) {
-  if (!fields(data, ["origin", "steps"]) || !bounded(data.origin, 40)) throw new Error();
+  if (!fields(data, ["origin", "steps"]) || !bounded(data.origin, 255)) throw new Error();
   const match = /^http:\/\/(127\.0\.0\.1|localhost):([1-9]\d{0,4})$/.exec(data.origin);
   const port = Number(match?.[2]);
-  if (!match || port > 65_535 || !Array.isArray(data.steps) || !data.steps.length || data.steps.length > LIMITS.steps) {
+  const hostname = publicHostname(data.origin);
+  if ((!hostname && (!match || port > 65_535)) || !Array.isArray(data.steps) ||
+      !data.steps.length || data.steps.length > LIMITS.steps) {
     throw new Error();
   }
   const origin = new URL(data.origin).origin;
   if (data.steps[0]?.type !== "navigate") throw new Error();
   for (const step of data.steps) {
-    const hasSelector = bounded(step?.selector, 250);
+    const hasLocator = step?.selector === undefined
+      ? ROLES.has(step?.role) && (step.name === undefined || bounded(step.name, 250))
+      : bounded(step.selector, 250) && step.role === undefined && step.name === undefined;
+    const noLocator = step?.selector === undefined && step?.role === undefined && step?.name === undefined;
+    const locatorFields = ["type", "selector", "role", "name"];
     const valid = (() => {
       switch (step?.type) {
         case "navigate":
@@ -49,13 +62,14 @@ function validate(data) {
             step.path.startsWith("/") && !step.path.startsWith("//") &&
             !/[\u0000-\u0020\\]/.test(step.path) && sameOrigin(step.path, origin);
         case "dom":
-          return fields(step, ["type", "selector"]) && (hasSelector || step.selector === undefined);
+        case "snapshot":
+          return fields(step, locatorFields) && (hasLocator || noLocator);
         case "click":
-          return fields(step, ["type", "selector"]) && hasSelector;
+          return fields(step, locatorFields) && hasLocator;
         case "fill":
-          return fields(step, ["type", "selector", "value"]) && hasSelector && bounded(step.value, 2_000, true);
+          return fields(step, [...locatorFields, "value"]) && hasLocator && bounded(step.value, 2_000, true);
         case "expect_text":
-          return fields(step, ["type", "selector", "text"]) && hasSelector && bounded(step.text, 500);
+          return fields(step, [...locatorFields, "text"]) && hasLocator && bounded(step.text, 500);
         case "screenshot":
           return fields(step, ["type"]);
         default:
@@ -64,7 +78,7 @@ function validate(data) {
     })();
     if (!valid) throw new Error();
   }
-  return { origin, port, steps: data.steps };
+  return { origin, port, hostname, steps: data.steps };
 }
 
 async function readScenario(file) {
@@ -87,10 +101,32 @@ function forwardedHeaders(headers) {
   return Object.fromEntries(Object.entries(headers).filter(([name]) => !denied.has(name)));
 }
 
-async function proxyFor({ origin, port }, blocked) {
+function readableTree(nodes) {
+  const lines = [];
+  let length = 0;
+  const valueRoles = new Set(["textbox", "searchbox", "combobox", "slider", "spinbutton"]);
+  function walk(items, depth) {
+    for (const node of items) {
+      const name = node.name ? " " + JSON.stringify(node.name.slice(0, 250)) : "";
+      const value = valueRoles.has(node.role);
+      const text = !value && node.text ? ": " + JSON.stringify(node.text.slice(0, 250)) : "";
+      const line = "  ".repeat(depth) + node.role + name + text;
+      length += line.length + 1;
+      if (length > 6_000) return;
+      lines.push(line);
+      if (!value && Array.isArray(node.children)) walk(node.children, depth + 1);
+      if (length > 6_000) return;
+    }
+  }
+  walk(nodes, 0);
+  return { tree: lines.join("\n"), truncated: length > 6_000 };
+}
+
+async function proxyFor({ origin, port, hostname }, blocked) {
+  const address = hostname ? await resolvePublicAddress(hostname) : null;
   let total = 0;
   const server = createServer({ headersTimeout: LIMITS.request, requestTimeout: LIMITS.request }, (incoming, outgoing) => {
-    const target = /^http:\/\//.test(incoming.url ?? "") ? sameOrigin(incoming.url, origin) : null;
+    const target = !hostname && /^http:\/\//.test(incoming.url ?? "") ? sameOrigin(incoming.url, origin) : null;
     if (!target || ++total > LIMITS.requests || !METHODS.has(incoming.method)) {
       blocked.http += 1;
       incoming.resume();
@@ -123,7 +159,12 @@ async function proxyFor({ origin, port }, blocked) {
     incoming.pipe(upstream);
   });
   const closeSocket = (_request, socket) => socket.destroy();
-  server.on("connect", closeSocket);
+  let closeTunnels;
+  if (hostname) {
+    closeTunnels = allowPublicTunnels(server, { hostname, address, blocked, limit: LIMITS.requests, timeout: LIMITS.request });
+  } else {
+    server.on("connect", closeSocket);
+  }
   server.on("upgrade", closeSocket);
   server.on("clientError", (_error, socket) => socket.destroy());
   server.listen(0, LOOPBACK);
@@ -131,6 +172,7 @@ async function proxyFor({ origin, port }, blocked) {
   return {
     url: "http://" + LOOPBACK + ":" + server.address().port,
     async close() {
+      closeTunnels?.();
       server.closeAllConnections();
       await new Promise((resolve) => server.close(resolve));
     },
@@ -149,18 +191,32 @@ async function runStep(page, origin, step, index, report, output) {
     return { path: allowedPage(), status: response.status() };
   }
   allowedPage();
-  const locator = page.locator("css=" + (step.selector ?? "body"));
+  const locator = step.role
+    ? page.getByRole(step.role, { name: step.name, exact: true })
+    : page.locator("css=" + (step.selector ?? "body"));
   switch (step.type) {
     case "dom": {
       const text = (await locator.innerText()).trim();
       return { path: allowedPage(), text: text.slice(0, 1_600), truncated: text.length > 1_600 };
     }
+    case "snapshot": {
+      const nodes = await locator.ariaSnapshotJSON({ depth: 10 });
+      return { path: allowedPage(), ...readableTree(nodes) };
+    }
     case "click":
-      await locator.click();
+    case "fill": {
+      const element = await locator.elementHandle();
+      try {
+        const restricted = await element.evaluate((node) =>
+          node.matches('input[type="password"], input[type="file"], [autocomplete="one-time-code"]'));
+        if (restricted) throw new Error();
+        if (step.type === "click") await element.click();
+        else await element.fill(step.value);
+      } finally {
+        await element.dispose();
+      }
       break;
-    case "fill":
-      await locator.fill(step.value);
-      break;
+    }
     case "expect_text":
       await locator.filter({ hasText: step.text }).waitFor({ state: "visible" });
       break;
@@ -197,6 +253,8 @@ async function main(args) {
     localProxy = await proxyFor(scenario, blocked);
     browser = await chromium.launch({
       headless: true,
+      chromiumSandbox: true,
+      ...(process.platform === "win32" && !existsSync(chromium.executablePath()) ? { channel: "msedge" } : {}),
       timeout: 12_000,
       proxy: { server: localProxy.url, bypass: "<-loopback>" },
       args: [
@@ -207,6 +265,7 @@ async function main(args) {
     });
     const context = await browser.newContext({
       acceptDownloads: false, serviceWorkers: "block", viewport: { width: 1280, height: 800 },
+      permissions: [],
     });
     context.setDefaultTimeout(LIMITS.action);
     context.setDefaultNavigationTimeout(LIMITS.action);

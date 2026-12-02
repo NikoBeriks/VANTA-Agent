@@ -163,6 +163,12 @@ fn text_protocol(enabled: impl Fn(&str) -> bool) -> String {
             "git_restore",
             r#"{"tool":"git","action":"restore","path":"file"}"#,
         ),
+        ("computer", r#"{"tool":"computer","action":"inspect"}"#),
+        (
+            "browser",
+            r#"{"tool":"browser","steps":[{"type":"navigate","path":"/"},{"type":"snapshot"}]}"#,
+        ),
+        ("mcp", r#"{"tool":"mcp","action":"list","server":"alias"}"#),
     ] {
         if enabled(name) {
             protocol.push('\n');
@@ -338,7 +344,7 @@ fn decode(text: &str) -> Result<Action, &'static str> {
         "move" => &["from", "to"],
         "check" => &["name"],
         "terminal" => &["name"],
-        "computer" => &["action", "target", "value"],
+        "computer" => &["action", "target", "value", "input", "app"],
         "browser" => &["steps"],
         "mcp" => &["action", "server", "name", "arguments"],
         "skill" => &["action", "name"],
@@ -736,7 +742,7 @@ async fn drive(
         "Ты помощник Giga Harness. Ответь на языке пользователя. Инструменты в режиме чата недоступны.".to_owned()
     };
     if execution.computer.is_some() && run.mode == Mode::Agent && !readonly {
-        system.push_str("\nВыбранное окно Windows: {\"tool\":\"computer\",\"action\":\"inspect|invoke|set_value\",\"target\":\"идентификатор элемента\",\"value\":\"текст\"}. Сначала осмотри окно. Изменения требуют подтверждения.");
+        system.push_str("\nComputer Use работает с выбранным оператором окном. Начни с inspect. Для invoke и set_value передай target из дерева; для set_value также value. Действие input принимает объект: {\"type\":\"focus\"}, {\"type\":\"click\",\"x\":0,\"y\":0}, {\"type\":\"move\",\"x\":0,\"y\":0}, {\"type\":\"key\",\"key\":\"tab\"} или {\"type\":\"text\",\"text\":\"строка\"}. Координаты физические, левый верхний угол bounds задаёт x/y в пределах рабочего стола. Клавиши: tab, enter, escape, backspace, delete, space, left, right, up, down, home, end, page_up, page_down. Действие launch принимает app notepad или calculator. Запуск не меняет выбранное окно. Мутации подтверждаются по одному действию.");
     }
     if let Some(browser) = execution
         .browser
@@ -744,7 +750,7 @@ async fn drive(
         .filter(|_| run.mode == Mode::Agent && !readonly)
     {
         system.push_str("\nBrowser Use: ");
-        system.push_str(browser.instructions());
+        system.push_str(&browser.instructions());
     }
     if let Some(mcp) = execution
         .mcp
@@ -1180,6 +1186,8 @@ async fn run_computer_tool(
     readonly: bool,
     cancel: &CancellationToken,
 ) -> Result<String, String> {
+    use crate::computer::input::{self, App, DesktopInput};
+
     let target = execution
         .computer
         .as_ref()
@@ -1190,27 +1198,79 @@ async fn run_computer_tool(
         let snapshot = crate::computer::inspect(target).await?;
         return serde_json::to_string(&snapshot).map_err(|error| error.to_string());
     }
+    let title = target.title()?;
+    if action == "input" || action == "launch" {
+        let argument = if action == "input" { "input" } else { "app" };
+        let details = call.args[argument].clone();
+        enum Operation {
+            Input(DesktopInput),
+            Launch(App),
+        }
+        let operation = if action == "input" {
+            let input: DesktopInput = serde_json::from_value(details.clone())
+                .map_err(|_| "Укажите допустимое действие Windows и его аргументы")?;
+            input.validate()?;
+            Operation::Input(input)
+        } else {
+            Operation::Launch(
+                serde_json::from_value(details.clone())
+                    .map_err(|_| "Выберите приложение notepad или calculator")?,
+            )
+        };
+        let summary = match &operation {
+            Operation::Launch(app) => format!("Запустить «{}»", app.label()),
+            Operation::Input(_) => format!("Действие в окне «{title}»\n{details}"),
+        };
+        confirm_once(
+            execution,
+            cancel,
+            ConfirmRequest {
+                tool: "computer".into(),
+                summary,
+                risk: Some("Изменение состояния Windows".into()),
+                details,
+            },
+        )
+        .await?;
+        match operation {
+            Operation::Launch(app) => {
+                input::launch(app)?;
+                return Ok(
+                    "Windows приняла запрос на запуск. Выбранное окно осталось прежним".into(),
+                );
+            }
+            Operation::Input(operation) => input::perform(target, operation).await?,
+        }
+        return Ok("Действие в выбранном окне выполнено".into());
+    }
     if !matches!(action, "invoke" | "set_value") {
-        return Err("Доступные действия для окна: inspect, invoke, set_value. Изменения требуют разрешения.".into());
+        return Err("Доступные действия: inspect, invoke, set_value, input, launch".into());
     }
     let element = call.args["target"]
         .as_str()
         .filter(|id| id.len() <= 256 && !id.is_empty())
         .ok_or("Укажите идентификатор элемента из последнего осмотра окна")?;
+    let value = if action == "set_value" {
+        Some(
+            call.args["value"]
+                .as_str()
+                .ok_or("Укажите текстовое значение")?,
+        )
+    } else {
+        None
+    };
+    let details = json!({"action":action,"target":element,"value":value});
     let request = ConfirmRequest {
         tool: "computer".into(),
-        summary: format!("Действие в выбранном ранее окне Windows: {action}"),
+        summary: format!("Действие в окне «{title}»\n{details}"),
         risk: Some("Изменение состояния приложения".into()),
-        details: json!({"action":action,"target":element}),
+        details,
     };
     confirm_once(execution, cancel, request).await?;
-    if action == "invoke" {
-        crate::computer::invoke(target, element).await?;
-    } else {
-        let value = call.args["value"]
-            .as_str()
-            .ok_or("Укажите текстовое значение")?;
+    if let Some(value) = value {
         crate::computer::set_value(target, element, value.to_owned()).await?;
+    } else {
+        crate::computer::invoke(target, element).await?;
     }
     Ok("Действие в выбранном окне выполнено".into())
 }
@@ -1259,27 +1319,36 @@ async fn run_browser_tool(
         .get("steps")
         .filter(|steps| steps.is_array())
         .ok_or("Нужен список шагов браузера")?;
-    let changes = steps
+    let steps_list = steps
         .as_array()
-        .unwrap()
+        .filter(|steps| (1..=20).contains(&steps.len()))
+        .ok_or("Передайте от 1 до 20 действий браузера")?;
+    let changes = steps_list
         .iter()
-        .filter_map(|step| {
-            let action = step.get("type")?.as_str()?;
-            matches!(action, "click" | "fill").then_some(action)
-        })
+        .filter(|step| matches!(step["type"].as_str(), Some("click" | "fill")))
         .collect::<Vec<_>>();
-    if !changes.is_empty() {
+    if browser.is_public() || !changes.is_empty() {
+        let reviewed = if browser.is_public() {
+            json!(steps_list)
+        } else {
+            json!(changes)
+        };
+        let reviewed_text = reviewed.to_string();
+        if reviewed_text.len() > 32000 {
+            return Err("Сценарий браузера превышает допустимый размер".into());
+        }
         confirm_once(
             execution,
             cancel,
             ConfirmRequest {
                 tool: "browser".into(),
                 summary: format!(
-                    "Выполнить действия на локальной странице: {}",
-                    changes.join(", ")
+                    "Выполнить сценарий на {}\n{}",
+                    browser.origin(),
+                    reviewed_text
                 ),
-                risk: Some("Сценарий может изменить состояние локального сайта".into()),
-                details: json!({"actions":changes}),
+                risk: Some("Сайт получит запросы. Сценарий может изменить его состояние".into()),
+                details: reviewed,
             },
         )
         .await?;

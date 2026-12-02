@@ -122,7 +122,7 @@ const SPECS: &[Spec] = &[
         name: "computer",
         description: "Осмотреть выбранное окно Windows или подтвердить действие в нём.",
         required: &["action"],
-        optional: &["target", "value"],
+        optional: &["target", "value", "input", "app"],
     },
     Spec {
         name: "browser",
@@ -161,7 +161,15 @@ fn schema(tool: &str, field: &str) -> Value {
         ("terminal", "name") => {
             json!({"type":"string","enum":["python_version","node_version","rust_version","python_test","cargo_test","npm_test","cargo_build","npm_build"]})
         }
-        ("computer", "action") => json!({"type":"string","enum":["inspect","invoke","set_value"]}),
+        ("computer", "action") => {
+            json!({"type":"string","enum":["inspect","invoke","set_value","input","launch"]})
+        }
+        ("computer", "app") => json!({"type":"string","enum":["notepad","calculator"]}),
+        ("computer", "input") => json!({"type":"object","properties":{
+            "type":{"type":"string","enum":["focus","move","click","key","text"]},
+            "x":{"type":"integer"},"y":{"type":"integer"},
+            "key":{"type":"string"},"text":{"type":"string"}
+        },"required":["type"],"additionalProperties":false}),
         ("mcp", "action") => json!({"type":"string","enum":["list","call"]}),
         _ => json!({"type":"string"}),
     }

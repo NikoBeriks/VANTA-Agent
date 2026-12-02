@@ -5,7 +5,7 @@ $form = New-Object System.Windows.Forms.Form
 $form.Text = 'Giga Harness UIA fixture'
 $form.Width = 430
 $form.Height = 185
-$form.TopMost = $false
+$form.TopMost = $true
 $form.ShowInTaskbar = $false
 $form.StartPosition = 'Manual'
 $form.Left = 24
@@ -47,6 +47,7 @@ $other.StartPosition = 'Manual'
 $other.Left = 500
 $other.Top = 24
 $other.ShowInTaskbar = $false
+$other.TopMost = $true
 $otherButton = New-Object System.Windows.Forms.Button
 $otherButton.Text = 'Other window apply'
 $otherButton.AccessibleName = 'Other window apply'
@@ -55,7 +56,7 @@ $otherButton.Left = 12
 $otherButton.Top = 12
 $otherButton.Add_Click({ $other.Text = 'Wrong window was modified' })
 $other.Controls.Add($otherButton)
-$form.Add_Shown({ $other.Show() })
+$form.Add_Shown({ $other.Show(); $form.Activate() })
 
 [System.Windows.Forms.Application]::Run($form)
 
