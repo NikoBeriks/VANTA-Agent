@@ -120,10 +120,9 @@ let pinned = new Set(readLocal<string[]>('pinned', []));
 let attachments: Attachment[] = [];
 let visionModels = new Set<string>();
 let toolModels = new Set<string>();
-const narrowInspector = window.matchMedia('(max-width: 850px)');
 const mobileNav = window.matchMedia('(max-width: 610px)');
 let mobileNavOpen = false;
-const layout = { nav: 230, inspector: 310, log: 172, navOpen: true, inspectorOpen: !narrowInspector.matches, logOpen: false, ...readLocal('layout', {}) };
+const layout = { nav: 230, inspector: 310, log: 172, navOpen: true, inspectorOpen: false, logOpen: false, ...readLocal('layout', {}) };
 
 function selected() {
   return runs.find((run) => run.id === selectedId);
@@ -322,20 +321,26 @@ function renderFeed() {
   pin.title = pin.getAttribute('aria-label')!;
   byId('resume-run').hidden = !run || !resumable.has(run.status) || active();
   byId('undo-run').hidden = !run || !completed.has(run.status) || run.mode !== 'agent' || !run.changed_files?.length || active();
+  const previousTrace = conversation.querySelector<HTMLDetailsElement>('.run-details');
+  const traceWasOpen = previousTrace?.open && previousTrace.dataset.runId === run?.id;
   conversation.replaceChildren();
   if (!run) return;
   const heading = make('div', 'run-meta');
   heading.append(make('span', '', modes[run.mode] ?? run.mode), make('span', 'run-state', statusLabels[run.status] ?? run.status));
   const prompt = make('blockquote', 'prompt', run.task.split('\n\n--- Контекст из приложенных файлов ---')[0]);
+  const details = make('details', 'run-details');
+  details.dataset.runId = run.id;
+  details.open = Boolean(traceWasOpen);
   const trace = make('div', 'trace');
   trace.append(...renderEvents(run.events, traceKinds, 100));
+  details.append(make('summary', '', 'Действия и проверки'), trace);
   const response = make('section', 'response');
   const label = make('h2', '', 'Ответ агента');
   const body = make('div', 'response-body', run.answer || (run.status === 'running' ? 'В работе…' : ''));
   body.id = 'response-body';
   response.append(label, body);
   response.hidden = !run.answer && run.status !== 'running';
-  conversation.append(heading, prompt, trace, response);
+  conversation.append(heading, prompt, response, details);
 }
 
 function button(label: string, action: string, iconName?: string) {
@@ -473,11 +478,11 @@ function syncProvider(source: Source) {
   byId('reasoning-wrap').hidden = source !== 'studio';
 }
 
-type SettingsSection = 'provider' | 'theme' | 'limits' | 'keys' | 'extensions' | 'mcp';
+type SettingsSection = 'task' | 'provider' | 'theme' | 'limits' | 'keys' | 'extensions' | 'mcp';
 
 function showSettings(section: SettingsSection) {
   document.querySelectorAll<HTMLButtonElement>('[data-settings]').forEach((control) => control.setAttribute('aria-pressed', String(control.dataset.settings === section)));
-  for (const name of ['provider', 'theme', 'limits', 'keys', 'extensions', 'mcp']) byId(name + '-settings').hidden = section !== name;
+  for (const name of ['task', 'provider', 'theme', 'limits', 'keys', 'extensions', 'mcp']) byId(name + '-settings').hidden = section !== name;
   if (section === 'keys') void refreshStudioKeys(true);
   if (section === 'extensions') void refreshExtensionsSection();
   if (section === 'mcp') void refreshMcpSection();
@@ -983,6 +988,7 @@ const actionHandlers: Record<string, (control: HTMLElement) => void> = {
   'switch-project': (control) => { if (control.dataset.path) void chooseWorkspace(control.dataset.path); },
   provider: () => showSettings('provider'),
   settings: () => showSettings('provider'),
+  'task-settings': () => showSettings('task'),
   'close-settings': () => settingsDialog.close(),
   demo: () => void connect('mock'),
   git: () => {

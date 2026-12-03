@@ -4,13 +4,13 @@ test.describe('Giga Extensions, MCP Manager & Frost Edition', () => {
   test('renders Extensions, MCP Manager, Skill Router, and Frost Edition controls', async ({ page }) => {
     await page.goto('/');
 
-    // Skill Router pill in composer
+    await page.getByRole('button', { name: 'Параметры задачи' }).click();
+    // Skill Router in task settings
     const routerBtn = page.locator('#skill-router-btn');
     await expect(routerBtn).toBeVisible();
     await expect(routerBtn).toContainText('Навыки: авто');
 
     // Open Settings -> Extensions
-    await page.locator('[data-action="settings"]').click();
     await expect(page.locator('#settings-dialog')).toBeVisible();
 
     await page.locator('button[data-settings="extensions"]').click();
@@ -137,6 +137,7 @@ test.describe('Giga Extensions, MCP Manager & Frost Edition', () => {
     await task.fill('old preview');
     await expect(page.locator('body')).toHaveAttribute('data-old-preview-pending', 'true');
     await task.fill('new preview');
+    await page.getByRole('button', { name: 'Параметры задачи' }).click();
     const router = page.locator('#skill-router-btn');
     await expect(router).toContainText('Code Review');
     await page.evaluate(() => window.dispatchEvent(new Event('release-preview')));

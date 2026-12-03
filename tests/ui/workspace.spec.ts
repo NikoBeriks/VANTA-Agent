@@ -128,12 +128,16 @@ test('vision composer previews images and requires an image-capable model', asyn
   });
   await page.locator('#attachment-list summary').click();
   await expect(page.getByRole('img', { name: 'fixture.png' })).toBeVisible();
+  await page.getByRole('button', { name: 'Параметры задачи' }).click();
   await page.locator('#mode').selectOption('chat');
   await page.locator('#model').selectOption('text-model');
+  await page.getByRole('button', { name: 'Закрыть настройки' }).click();
   await page.locator('#task').fill('Describe the color');
   await page.locator('#start').click();
   await expect(page.locator('#composer-notice')).toContainText('модель с пометкой');
+  await page.getByRole('button', { name: 'Параметры задачи' }).click();
   await page.locator('#model').selectOption({ label: 'test-model · изображения' });
+  await page.getByRole('button', { name: 'Закрыть настройки' }).click();
   await page.locator('#start').click();
   await expect(page.locator('#feed')).toContainText('Тестовый результат');
   await expect(page.locator('#attachment-list')).toBeHidden();
@@ -154,7 +158,9 @@ test('budget pause exposes progress, tool output and resumes the same run', asyn
   await expect(page.locator('#steps-count')).toHaveText('2 / 2');
   await expect(page.locator('#tokens-label')).toContainText('Токены (с оценкой)');
   await expect(page.locator('#run-warning')).toHaveText('Достигнут лимит шагов');
+  await page.getByRole('button', { name: 'Инспектор' }).click();
   await expect(page.locator('.plan-step')).toHaveText('Проверить сборкуГотово');
+  await page.getByText('Действия и проверки', { exact: true }).click();
   await page.getByRole('button', { name: 'Открыть полностью · Проверка результата' }).first().click();
   await expect(page.getByRole('dialog', { name: 'Результат' })).toContainText('Код завершения 0');
   await page.keyboard.press('Escape');
@@ -181,7 +187,9 @@ test('AI Studio profiles are usable for a task without exposing the secret', asy
   await expect(page.getByText('Профиль добавлен')).toBeVisible();
   await expect(page.getByLabel('Ключ AI Studio', { exact: true })).toHaveValue('');
   await page.keyboard.press('Escape');
+  await page.getByRole('button', { name: 'Параметры задачи' }).click();
   await page.getByRole('combobox', { name: 'Профиль ключа AI Studio' }).selectOption('new-key');
+  await page.getByRole('button', { name: 'Закрыть настройки' }).click();
   await page.getByRole('textbox', { name: 'Задание' }).fill('Проверь новый профиль');
   await page.getByRole('button', { name: 'Запустить задачу' }).click();
   await expect(page.getByText('Тестовый результат')).toBeVisible();
@@ -193,6 +201,7 @@ test('window controls and themed picker retain keyboard interaction', async ({ p
   await page.getByRole('button', { name: 'Развернуть', exact: true }).click();
   await page.getByRole('button', { name: 'Восстановить размер' }).click();
   await expect(page.getByRole('button', { name: 'Развернуть', exact: true })).toBeVisible();
+  await page.getByRole('button', { name: 'Параметры задачи' }).click();
   const picker = page.getByRole('combobox', { name: 'Режим работы' });
   await expect(picker).toHaveCSS('appearance', 'base-select');
   await picker.focus();
@@ -218,6 +227,7 @@ test('native window minimization stops Frost rendering while the page is visible
 
 test('selected test window is handed to one agent run explicitly', async ({ page }) => {
   await page.goto('/?scenario=handoff');
+  await page.getByRole('button', { name: 'Параметры задачи' }).click();
   const picker = page.getByRole('combobox', { name: 'Режим работы' });
   await picker.selectOption('computer');
   await page.getByRole('button', { name: 'Получить список окон' }).click();
@@ -229,9 +239,11 @@ test('selected test window is handed to one agent run explicitly', async ({ page
   await page.getByRole('textbox', { name: 'Источник для Browser Use', exact: true })
     .fill('https://example.com');
   await page.getByRole('checkbox', { name: 'MCP' }).check();
+  await page.getByRole('button', { name: 'Закрыть настройки' }).click();
   await page.getByRole('textbox', { name: 'Задание' }).fill('Прочитай тестовое окно');
   await page.getByRole('button', { name: 'Запустить задачу' }).click();
   await expect(page.getByText('Тестовый результат')).toBeVisible();
+  await page.getByRole('button', { name: 'Параметры задачи' }).click();
   await expect(page.getByRole('checkbox', { name: 'Тестовое окно' })).toBeHidden();
   await expect(page.getByRole('checkbox', { name: 'Браузер' })).not.toBeChecked();
   await expect(page.getByRole('checkbox', { name: 'MCP' })).not.toBeChecked();
@@ -257,10 +269,13 @@ test('recent folder selection and agent instructions use persisted settings', as
 
 test('task shows tool output and final streaming answer from IPC', async ({ page }) => {
   await page.goto('/');
+  await page.getByRole('button', { name: 'Параметры задачи' }).click();
   await expect(page.getByRole('combobox', { name: 'Модель' })).toBeEnabled();
+  await page.getByRole('button', { name: 'Закрыть настройки' }).click();
   await page.getByRole('textbox', { name: 'Задание' }).fill('Проверь тестовый проект');
   await page.getByRole('button', { name: 'Запустить задачу' }).click();
   await expect(page.getByText('Тестовый результат')).toBeVisible();
+  await page.getByText('Действия и проверки', { exact: true }).click();
   await expect(page.getByText('Чтение файла', { exact: true }).first()).toBeVisible();
   await page.screenshot({ path: test.info().outputPath('workspace-stream.png') });
 });
@@ -279,13 +294,14 @@ test('theme preview survives reload', async ({ page }) => {
 
 test('Windows inspector requests explicit selection before applying an action', async ({ page }) => {
   await page.goto('/');
+  await page.getByRole('button', { name: 'Параметры задачи' }).click();
   await page.getByRole('combobox', { name: 'Режим работы' }).selectOption('computer');
   await page.getByRole('button', { name: 'Получить список окон' }).click();
   await page.getByRole('button', { name: 'Тестовое окно' }).click();
   await page.getByRole('button', { name: 'Нажать', exact: true }).click();
   await expect(page.getByText('Нажатие передано в «Тестовое окно»')).toBeVisible();
   await page.getByRole('button', { name: 'Закрыть управление Windows' }).click();
-  await expect(page.getByRole('dialog')).toHaveCount(0);
+  await expect(page.locator('#settings-dialog')).toBeVisible();
 });
 
 test('wallpaper, panel transparency, blur and text color persist after reload', async ({ page }) => {
@@ -330,9 +346,25 @@ test('desktop layout keeps primary controls visible when panels resize', async (
 
 test('clicking the composer preserves the inspector selection', async ({ page }) => {
   await page.goto('/');
+  await page.getByRole('button', { name: 'Инспектор' }).click();
   const plan = page.getByRole('button', { name: 'План', exact: true });
   await expect(plan).toHaveAttribute('aria-pressed', 'true');
   await page.screenshot({ path: test.info().outputPath('workspace-home.png'), animations: 'disabled' });
   await page.getByRole('textbox', { name: 'Задание' }).click();
   await expect(plan).toHaveAttribute('aria-pressed', 'true');
+});
+
+test('advanced task controls and activity open on demand', async ({ page }) => {
+  await page.goto('/?scenario=limits');
+  await expect(page.locator('#mode')).toBeHidden();
+  await expect(page.locator('.inspector')).toBeHidden();
+  await page.getByRole('button', { name: 'Параметры задачи' }).click();
+  await expect(page.getByRole('combobox', { name: 'Режим работы' })).toBeVisible();
+  await page.getByRole('button', { name: 'Закрыть настройки' }).click();
+  await page.locator('#task').fill('Проверь сборку');
+  await page.locator('#start').click();
+  await expect(page.locator('#run-warning')).toContainText('Достигнут лимит');
+  await expect(page.getByRole('button', { name: 'Открыть полностью · Проверка результата' })).toBeHidden();
+  await page.getByText('Действия и проверки', { exact: true }).click();
+  await expect(page.getByRole('button', { name: 'Открыть полностью · Проверка результата' })).toBeVisible();
 });

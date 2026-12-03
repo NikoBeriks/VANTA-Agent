@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="theme-color" content="#141918">
-  <title>Giga Harness</title>
+  <title>VANTA AGENT</title>
   <link rel="icon" href="/mark.svg" type="image/svg+xml">
 </head>
 <body>
@@ -20,14 +20,14 @@
           </svg>
           <svg class="frost-hat" viewBox="0 0 32 24" aria-hidden="true"><path d="M5 18c2-8 9-14 18-13 2 .2 4 1.5 5 3-3 1-5 3-6 6l-17 4z" fill="#c93642"/><path d="M3 17.5c0-1.4 1.2-2.5 2.6-2.5h17.8c1.4 0 2.6 1.1 2.6 2.5S24.8 20 23.4 20H5.6C4.2 20 3 18.9 3 17.5z" fill="#eef6ff"/><circle cx="27.5" cy="9.5" r="2.8" fill="#eef6ff"/></svg>
         </span>
-        <span>Giga Harness</span>
+        <span class="brand-name">VANTA AGENT</span>
       </div>
       <button type="button" class="icon-button" id="toggle-nav" data-action="toggle-nav" aria-expanded="true" data-icon="left" title="Боковая панель" aria-label="Боковая панель"></button>
       <button type="button" id="workspace-button" class="workspace-button" data-action="projects" aria-haspopup="dialog"><span data-icon="folder"></span><span id="workspace-name">Рабочая папка</span><span data-icon="chevron"></span></button>
       <div class="window-drag" data-tauri-drag-region aria-hidden="true"></div>
       <div class="top-actions">
         <button type="button" id="connect-indicator" class="connection-button" data-action="provider"><span class="status-dot"></span><span>Нет подключения</span></button>
-        <button type="button" id="toggle-inspector" class="icon-button" data-action="toggle-inspector" data-icon="right" title="Инспектор" aria-label="Инспектор" aria-expanded="true"></button>
+        <button type="button" id="toggle-inspector" class="icon-button" data-action="toggle-inspector" data-icon="right" title="Инспектор" aria-label="Инспектор" aria-expanded="false"></button>
       </div>
       <div id="window-controls" class="window-controls" role="group" aria-label="Управление окном" hidden>
         <button id="window-minimize" type="button" data-icon="minimize" aria-label="Свернуть" title="Свернуть"></button>
@@ -84,7 +84,7 @@
             </span>
           </div>
           <h2>Поставьте задачу агенту</h2>
-          <p>Опишите результат, который нужен от проекта. Действия агента и результаты проверок появятся здесь.</p>
+          <p>Опишите результат, который хотите получить в проекте.</p>
           <div class="suggestions" aria-label="Примеры заданий">
             <button type="button" data-action="suggest" data-mode="plan" data-prompt="Изучи структуру проекта и составь план его проверки."><span data-icon="map"></span>Изучить проект<span class="suggest-arrow" data-icon="corner"></span></button>
             <button type="button" data-action="suggest" data-mode="review" data-prompt="Проверь текущие изменения в проекте и укажи на возможные ошибки."><span data-icon="git-diff"></span>Проверить изменения<span class="suggest-arrow" data-icon="corner"></span></button>
@@ -102,26 +102,13 @@
             <div class="composer-options">
               <button type="button" class="icon-button" data-action="attach" data-icon="clip" title="Прикрепить текстовый файл" aria-label="Прикрепить текстовый файл"></button>
               <input id="attachments" type="file" accept=".txt,.md,.json,.toml,.yaml,.yml,.csv,.log,.js,.ts,.rs,.py,.html,.css,image/png,image/jpeg,text/plain" multiple hidden>
-              <label class="select-pill"><span data-icon="bolt"></span><select id="mode" aria-label="Режим работы">
-                <option value="agent">Агент</option><option value="chat">Чат</option><option value="plan">План</option><option value="review">Проверка</option><option value="computer">Компьютер</option>
-              </select><span data-icon="chevron"></span></label>
-              <label class="select-pill model-pill"><select id="model" aria-label="Модель"><option value="">Модель</option></select><span data-icon="chevron"></span></label>
-              <label class="select-pill model-pill" id="run-key-wrap" hidden><select id="run-key" aria-label="Профиль ключа AI Studio"><option value="">Автовыбор профиля</option></select><span data-icon="chevron"></span></label>
-            </div>
-            <div class="composer-permissions" id="composer-permissions" role="group" aria-label="Доступы для задачи">
-              <label id="allow-checks-wrap" class="checks-toggle" title="Разрешает запуск проектных проверок в выбранной папке"><input id="allow-checks" type="checkbox">Запуск проверок</label>
-              <label id="allow-commands-wrap" class="checks-toggle" title="Разрешает выполнение команд терминала (с подтверждением)"><input id="allow-commands" type="checkbox">Терминал</label>
-              <label id="allow-git-wrap" class="checks-toggle" title="Разрешает создание веток, коммитов и откат файлов Git (с подтверждением)"><input id="allow-git-write" type="checkbox">Git-запись</label>
-              <label id="allow-browser-wrap" class="checks-toggle" title="Работа с одним выбранным сайтом в отдельной сессии"><input id="allow-browser" type="checkbox">Браузер</label>
-              <input id="browser-origin" aria-label="Источник для Browser Use" placeholder="https://example.com" maxlength="255" spellcheck="false" hidden>
-              <label id="allow-mcp-wrap" class="checks-toggle" title="Разрешает вызовы инструментов из настроенного списка MCP"><input id="allow-mcp" type="checkbox">MCP</label>
-              <label id="allow-computer-wrap" class="checks-toggle" hidden><input id="allow-computer" type="checkbox"><span id="allow-computer-label">Выбранное окно</span></label>
+              <button type="button" class="button subtle task-options" data-action="task-settings"><span data-icon="settings"></span>Параметры задачи</button>
             </div>
             <button type="submit" class="run-button" id="start" data-icon="up" title="Запустить задачу (Ctrl+Enter)" aria-label="Запустить задачу"></button>
             <button type="button" class="run-button stop-button" hidden id="stop" data-action="stop" data-icon="stop" title="Остановить задачу" aria-label="Остановить задачу"></button>
           </div>
         </div>
-        <div class="composer-meta"><span id="workspace-hint"></span><button type="button" id="skill-router-btn" class="skill-router-pill" title="Настройка автоматического выбора навыков"><span id="skill-router-summary">Навыки: авто</span></button><button type="button" id="orchestrator-btn" class="skill-router-pill" title="Giga Orchestrator: управление субагентами и режимами">Оркестратор</button><span><kbd>Ctrl</kbd> <kbd>Enter</kbd> запуск</span></div>
+        <div class="composer-meta"><span id="workspace-hint"></span><span><kbd>Ctrl</kbd> <kbd>Enter</kbd> запуск</span></div>
       </form>
     </main>
 
@@ -162,6 +149,7 @@
       <nav class="settings-nav" aria-label="Разделы настроек">
         <button type="button" data-settings="provider" aria-pressed="true"><span data-icon="link"></span>Подключение</button>
         <button type="button" data-settings="keys" aria-pressed="false"><span data-icon="key"></span>Ключи AI Studio</button>
+        <button type="button" data-settings="task" aria-pressed="false"><span data-icon="command"></span>Задача</button>
         <button type="button" data-settings="limits" aria-pressed="false"><span data-icon="bolt"></span>Лимиты задач</button>
         <button type="button" data-settings="extensions" aria-pressed="false"><span data-icon="map"></span>Расширения</button>
         <button type="button" data-settings="mcp" aria-pressed="false"><span data-icon="terminal"></span>MCP-серверы</button>
@@ -221,6 +209,27 @@
             <div class="form-actions"><button type="submit" class="button primary">Проверить и добавить</button></div>
           </form>
           <p id="studio-key-message" class="notice" role="status" hidden></p>
+        </section>
+        <section id="task-settings" hidden>
+          <h3>Параметры задачи</h3>
+          <p class="secondary">Агент подбирает инструменты в пределах выданных доступов и лимитов. Провайдер задаётся в разделе «Подключение».</p>
+          <div class="task-selects">
+              <label class="select-pill"><span data-icon="bolt"></span><select id="mode" aria-label="Режим работы">
+                <option value="agent">Агент</option><option value="chat">Чат</option><option value="plan">План</option><option value="review">Проверка</option><option value="computer">Компьютер</option>
+              </select><span data-icon="chevron"></span></label>
+              <label class="select-pill model-pill"><select id="model" aria-label="Модель"><option value="">Модель</option></select><span data-icon="chevron"></span></label>
+              <label class="select-pill model-pill" id="run-key-wrap" hidden><select id="run-key" aria-label="Профиль ключа AI Studio"><option value="">Автовыбор профиля</option></select><span data-icon="chevron"></span></label>
+          </div>
+            <div class="composer-permissions" id="composer-permissions" role="group" aria-label="Доступы для задачи">
+              <label id="allow-checks-wrap" class="checks-toggle" title="Разрешает запуск проектных проверок в выбранной папке"><input id="allow-checks" type="checkbox">Запуск проверок</label>
+              <label id="allow-commands-wrap" class="checks-toggle" title="Разрешает выполнение команд терминала (с подтверждением)"><input id="allow-commands" type="checkbox">Терминал</label>
+              <label id="allow-git-wrap" class="checks-toggle" title="Разрешает создание веток, коммитов и откат файлов Git (с подтверждением)"><input id="allow-git-write" type="checkbox">Git-запись</label>
+              <label id="allow-browser-wrap" class="checks-toggle" title="Работа с одним выбранным сайтом в отдельной сессии"><input id="allow-browser" type="checkbox">Браузер</label>
+              <input id="browser-origin" aria-label="Источник для Browser Use" placeholder="https://example.com" maxlength="255" spellcheck="false" hidden>
+              <label id="allow-mcp-wrap" class="checks-toggle" title="Разрешает вызовы инструментов из настроенного списка MCP"><input id="allow-mcp" type="checkbox">MCP</label>
+              <label id="allow-computer-wrap" class="checks-toggle" hidden><input id="allow-computer" type="checkbox"><span id="allow-computer-label">Выбранное окно</span></label>
+            </div>
+          <div class="form-actions"><button type="button" id="skill-router-btn" class="skill-router-pill" title="Настройка автоматического выбора навыков"><span id="skill-router-summary">Навыки: авто</span></button><button type="button" id="orchestrator-btn" class="skill-router-pill" title="Giga Orchestrator: управление субагентами и режимами">Оркестратор</button></div>
         </section>
         <section id="limits-settings" hidden>
           <h3>Лимиты новых задач</h3>

@@ -234,8 +234,13 @@ details .event-text { max-height: 230px; overflow: auto; padding: 8px; border: 1
 .composer textarea { display: block; width: 100%; background: transparent; padding: 14px 14px 0; min-height: 60px; max-height: min(28vh, 180px); resize: vertical; outline: none; line-height: 1.5; }
 .composer-controls { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: 4px 12px; padding: 8px; }
 .composer-options { grid-column: 1; grid-row: 1; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
-.composer-permissions { grid-column: 1; grid-row: 2; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; padding: 4px 0 0 4px; }
-.composer-controls > .run-button { grid-column: 2; grid-row: 1 / span 2; }
+.composer-permissions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; }
+.task-selects { display: flex; flex-wrap: wrap; gap: 10px; margin-block: 18px; }
+#task-settings .form-actions { margin-top: 20px; }
+.run-details { border-top: 1px solid var(--border); }
+.run-details > summary { cursor: pointer; color: var(--secondary); padding: 12px 0; }
+.run-details > summary:hover { color: var(--text); }
+.composer-controls > .run-button { grid-column: 2; grid-row: 1; }
 .select-pill { display: inline-flex; align-items: center; gap: 4px; padding: 0 8px; background: var(--lower); border: 1px solid var(--border); min-height: 32px; border-radius: var(--control-radius); color: var(--secondary); min-width: 0; }
 .select-pill:focus-within { outline: 2px solid var(--accent); outline-offset: 2px; }
 .select-pill select { appearance: none; outline: 0; background: transparent; font-size: .87rem; padding: 4px 0; min-width: 0; max-width: 170px; text-overflow: ellipsis; }
