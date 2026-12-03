@@ -1,4 +1,8 @@
-use crate::store::{StudioAccess, StudioAttempt, MAX_QUEUE_WAIT};
+use crate::{
+    agent::estimate_tokens,
+    extensions::api_budget::{ApiBudgetManager, BudgetLease},
+    store::{StudioAccess, StudioAttempt, MAX_QUEUE_WAIT},
+};
 use reqwest::{
     header::{HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER},
     Client, Method, RequestBuilder, Response, StatusCode,
@@ -7,10 +11,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::HashSet,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc,
+    },
     time::{Duration, Instant, SystemTime},
 };
 use tokio::{sync::Mutex, time::sleep};
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 const STUDIO_BASE: &str = "https://api.aistudio.giga.chat/v1";
@@ -77,6 +85,94 @@ pub struct NativeCall {
     pub id: String,
     pub name: String,
     pub arguments: String,
+}
+
+impl Reply {
+    pub(crate) fn estimated_output_tokens(&self) -> u64 {
+        estimate_tokens(&self.text)
+            + self
+                .native_call
+                .as_ref()
+                .map_or(0, |call| estimate_tokens(&call.arguments))
+    }
+}
+
+/// Accounting for the model attempts made by one completion, including HTTP retries.
+pub(crate) struct CompletionBudget<'a> {
+    manager: &'a ApiBudgetManager,
+    actor: &'a str,
+    prompt_tokens: u64,
+    cancel: &'a CancellationToken,
+    sent: AtomicU64,
+    rejected: AtomicBool,
+}
+
+impl<'a> CompletionBudget<'a> {
+    pub(crate) fn new(
+        manager: &'a ApiBudgetManager,
+        actor: &'a str,
+        prompt_tokens: u64,
+        cancel: &'a CancellationToken,
+    ) -> Self {
+        Self {
+            manager,
+            actor,
+            prompt_tokens,
+            cancel,
+            sent: AtomicU64::new(0),
+            rejected: AtomicBool::new(false),
+        }
+    }
+
+    pub(crate) fn sent(&self) -> u64 {
+        self.sent.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn rejected(&self) -> bool {
+        self.rejected.load(Ordering::Relaxed)
+    }
+
+    fn check(&self) -> Result<(), String> {
+        self.track_rejection(self.manager.can_reserve(self.actor, self.prompt_tokens))
+    }
+
+    fn track_rejection<T>(&self, result: Result<T, String>) -> Result<T, String> {
+        result.inspect_err(|_| self.rejected.store(true, Ordering::Relaxed))
+    }
+
+    async fn reserve(budget: Option<&Self>) -> Result<Option<BudgetLease>, String> {
+        let Some(budget) = budget else {
+            return Ok(None);
+        };
+        let lease = budget
+            .manager
+            .acquire_request_slot(budget.actor, budget.prompt_tokens, budget.cancel)
+            .await;
+        budget.track_rejection(lease).map(Some)
+    }
+
+    fn mark_sent(budget: Option<&Self>, lease: &mut Option<BudgetLease>) {
+        if let (Some(budget), Some(lease)) = (budget, lease) {
+            lease.mark_sent();
+            budget.sent.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn record_rate_limit(budget: Option<&Self>) {
+        if let Some(budget) = budget {
+            budget.manager.record_rate_limit();
+        }
+    }
+
+    fn finish(budget: Option<&Self>, lease: Option<BudgetLease>, reply: &Reply) {
+        if let (Some(budget), Some(lease)) = (budget, lease) {
+            lease.commit(reply.tokens.unwrap_or_else(|| {
+                budget
+                    .prompt_tokens
+                    .saturating_add(reply.estimated_output_tokens())
+            }));
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -207,8 +303,8 @@ impl Provider {
 
         let deadline = Instant::now() + MAX_QUEUE_WAIT;
         let _lease = self.acquire_studio_queue(deadline).await?;
-        let (response, attempt) = match self
-            .request(Method::GET, "models", None, false, deadline)
+        let (response, attempt, _) = match self
+            .request(Method::GET, "models", None, false, deadline, None)
             .await
         {
             Ok(response) => response,
@@ -267,7 +363,7 @@ impl Provider {
         options: &Options,
         emit: &mut (dyn FnMut(String) + Send),
     ) -> Result<Reply, String> {
-        self.complete_with_mode(model, messages, options, &[], emit)
+        self.complete_with_mode(model, messages, options, &[], emit, None)
             .await
     }
 
@@ -279,24 +375,36 @@ impl Provider {
         tools: &[Value],
         emit: &mut (dyn FnMut(String) + Send),
     ) -> Result<Reply, String> {
-        self.complete_with_mode(model, messages, options, tools, emit)
+        self.complete_with_mode(model, messages, options, tools, emit, None)
             .await
     }
 
-    async fn complete_with_mode(
+    pub(crate) async fn complete_with_mode(
         &self,
         model: &str,
         messages: &[Value],
         options: &Options,
         tools: &[Value],
         emit: &mut (dyn FnMut(String) + Send),
+        budget: Option<&CompletionBudget<'_>>,
     ) -> Result<Reply, String> {
         if model.trim().is_empty() || messages.is_empty() {
             return Err("Выберите модель и добавьте сообщение".into());
         }
         let mut body = completion_body(model, messages, self.source, options)?;
         if self.source == Source::Mock {
-            return mock_complete(model, messages, options.streaming, emit).await;
+            let mut lease = CompletionBudget::reserve(budget).await?;
+            CompletionBudget::mark_sent(budget, &mut lease);
+            let result = mock_complete(model, messages, options.streaming, emit).await;
+            if let Ok(reply) = &result {
+                CompletionBudget::finish(budget, lease, reply);
+            } else if result
+                .as_ref()
+                .is_err_and(|error| error.starts_with("HTTP 429"))
+            {
+                CompletionBudget::record_rate_limit(budget);
+            }
+            return result;
         }
         if !tools.is_empty() {
             body["tools"] = json!(tools);
@@ -308,13 +416,14 @@ impl Provider {
 
         let deadline = Instant::now() + MAX_QUEUE_WAIT;
         let _lease = self.acquire_studio_queue(deadline).await?;
-        let (response, attempt) = self
+        let (response, attempt, model_lease) = self
             .request(
                 Method::POST,
                 "chat/completions",
                 Some(&body),
                 options.streaming,
                 deadline,
+                budget,
             )
             .await?;
         let event_stream = response
@@ -336,6 +445,7 @@ impl Provider {
         if let Some(attempt) = attempt {
             attempt.finish(reply.tokens)?;
         }
+        CompletionBudget::finish(budget, model_lease, &reply);
         Ok(reply)
     }
 
@@ -356,7 +466,8 @@ impl Provider {
         body: Option<&Value>,
         streaming: bool,
         deadline: Instant,
-    ) -> Result<(Response, Option<StudioAttempt>), String> {
+        budget: Option<&CompletionBudget<'_>>,
+    ) -> Result<(Response, Option<StudioAttempt>, Option<BudgetLease>), String> {
         let endpoint = format!("{}/{}", self.base, endpoint);
         let send = |authorization: &HeaderValue| {
             let mut request = self
@@ -377,30 +488,38 @@ impl Provider {
             request
         };
 
+        if let Some(budget) = budget {
+            budget.check()?;
+        }
         if let Some(access) = &self.studio {
-            return Self::request_studio(access, send, deadline).await;
+            return Self::request_studio(access, send, deadline, budget).await;
         }
 
         let mut authorization = self.active_authorization().await?;
-        let mut response = send_with_retry(|| send(&authorization)).await?;
+        let (mut response, mut lease) = send_with_retry(|| send(&authorization), budget).await?;
         if self.source == Source::Developers && response.status() == StatusCode::UNAUTHORIZED {
             drop(response);
+            drop(lease);
             self.invalidate(&authorization).await;
+            if let Some(budget) = budget {
+                budget.check()?;
+            }
             authorization = self.active_authorization().await?;
-            response = send_with_retry(|| send(&authorization)).await?;
+            (response, lease) = send_with_retry(|| send(&authorization), budget).await?;
             if response.status() == StatusCode::UNAUTHORIZED {
                 self.invalidate(&authorization).await;
             }
         }
 
-        Ok((check_status(response)?, None))
+        Ok((check_status(response)?, None, lease))
     }
 
     async fn request_studio(
         access: &StudioAccess,
         send: impl Fn(&HeaderValue) -> RequestBuilder,
         deadline: Instant,
-    ) -> Result<(Response, Option<StudioAttempt>), String> {
+        budget: Option<&CompletionBudget<'_>>,
+    ) -> Result<(Response, Option<StudioAttempt>, Option<BudgetLease>), String> {
         let mut rejected = 0;
         for credential in &access.credentials {
             if !access.ignore_auth_cooldown
@@ -410,11 +529,14 @@ impl Provider {
             }
             let authorization = secret_header("Bearer", &credential.secret)?;
             for attempt_index in 0..MAX_ATTEMPTS {
+                let mut lease = CompletionBudget::reserve(budget).await?;
                 let attempt = access.store.studio_attempt(credential, deadline).await?;
                 let fallback = Duration::from_millis(450 * 2u64.pow(attempt_index));
+                CompletionBudget::mark_sent(budget, &mut lease);
                 let response = match send(&authorization).send().await {
                     Ok(response) => response,
                     Err(error) if error.is_connect() && attempt_index + 1 < MAX_ATTEMPTS => {
+                        drop(lease);
                         drop(attempt);
                         sleep(fallback).await;
                         continue;
@@ -438,6 +560,7 @@ impl Provider {
                     }
                 }
                 if status == StatusCode::TOO_MANY_REQUESTS {
+                    CompletionBudget::record_rate_limit(budget);
                     let delay = requested.unwrap_or(Duration::from_secs(60));
                     access.store.set_studio_rate_cooldown(delay)?;
                     if attempt_index + 1 < MAX_ATTEMPTS
@@ -452,12 +575,13 @@ impl Provider {
                 {
                     let delay = requested.unwrap_or(fallback);
                     if delay < deadline.saturating_duration_since(Instant::now()) {
+                        drop(lease);
                         drop(attempt);
                         sleep(delay).await;
                         continue;
                     }
                 }
-                return Ok((check_status(response)?, Some(attempt)));
+                return Ok((check_status(response)?, Some(attempt), lease));
             }
             // A failed credential may use one reserve. Quota and administrative
             // failures never reach another credential.
@@ -492,14 +616,17 @@ impl Provider {
             .scope
             .as_deref()
             .ok_or("Для Developers не настроен тип доступа")?;
-        let response = send_with_retry(|| {
-            self.client
-                .post(&self.oauth)
-                .header(AUTHORIZATION, authorization.clone())
-                .header(ACCEPT, "application/json")
-                .header("RqUID", Uuid::new_v4().to_string())
-                .form(&[("scope", scope)])
-        })
+        let (response, _) = send_with_retry(
+            || {
+                self.client
+                    .post(&self.oauth)
+                    .header(AUTHORIZATION, authorization.clone())
+                    .header(ACCEPT, "application/json")
+                    .header("RqUID", Uuid::new_v4().to_string())
+                    .form(&[("scope", scope)])
+            },
+            None,
+        )
         .await?;
         let response = check_status(response)
             .map_err(|error| format!("Авторизация GigaChat Developers. {error}"))?;
@@ -703,14 +830,22 @@ fn completion_body(
     Ok(body)
 }
 
-async fn send_with_retry(make: impl Fn() -> RequestBuilder) -> Result<Response, String> {
+async fn send_with_retry(
+    make: impl Fn() -> RequestBuilder,
+    budget: Option<&CompletionBudget<'_>>,
+) -> Result<(Response, Option<BudgetLease>), String> {
     for attempt in 0..MAX_ATTEMPTS {
+        let mut lease = CompletionBudget::reserve(budget).await?;
         let fallback = Duration::from_millis(450 * 2u64.pow(attempt));
+        CompletionBudget::mark_sent(budget, &mut lease);
         let delay = match make().send().await {
             Ok(response) => {
                 let status = response.status().as_u16();
+                if status == 429 {
+                    CompletionBudget::record_rate_limit(budget);
+                }
                 if attempt + 1 == MAX_ATTEMPTS || !matches!(status, 429 | 500 | 502 | 503 | 504) {
-                    return Ok(response);
+                    return Ok((response, lease));
                 }
                 let requested = response
                     .headers()
@@ -718,13 +853,14 @@ async fn send_with_retry(make: impl Fn() -> RequestBuilder) -> Result<Response, 
                     .and_then(|value| value.to_str().ok())
                     .and_then(|value| retry_after(value, SystemTime::now()));
                 if requested.is_some_and(|wait| wait > MAX_RETRY_WAIT) {
-                    return Ok(response);
+                    return Ok((response, lease));
                 }
                 requested.unwrap_or(fallback)
             }
             Err(error) if error.is_connect() && attempt + 1 < MAX_ATTEMPTS => fallback,
             Err(error) => return Err(network_error(&error)),
         };
+        drop(lease);
         sleep(delay).await;
     }
     unreachable!("каждая последняя попытка возвращает ответ или ошибку")

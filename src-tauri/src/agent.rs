@@ -1,11 +1,11 @@
 use crate::{
     checks,
     extensions::{
-        api_budget::ApiBudgetManager,
+        api_budget::{ApiBudgetConfig, ApiBudgetManager},
         hooks_engine::{HookDispatchInput, HookEvent, HooksEngine},
         plugin_runtime::PluginRuntime,
     },
-    provider::{NativeCall, Provider, Source},
+    provider::{CompletionBudget, NativeCall, Provider, Source},
     store::{CommandRecord, Event, PermissionProfile, PlanStep, Run, Settings, Store},
     workspace::{Call, Workspace},
 };
@@ -973,6 +973,16 @@ async fn drive(
     let mut allowed_for_run = HashSet::<String>::new();
     let mut malformed = 0;
     let mut warned_steps = false;
+    let worker_budget = (run.mode == Mode::Worker && execution.api_budget.is_none()).then(|| {
+        (
+            Arc::new(ApiBudgetManager::new(ApiBudgetConfig {
+                total_token_budget: run.token_limit.saturating_sub(run.tokens_used()),
+                ..ApiBudgetConfig::default()
+            })),
+            run.id.clone(),
+        )
+    });
+    let shared_budget = execution.api_budget.as_ref().or(worker_budget.as_ref());
     let mut warned_tokens = false;
     loop {
         if cancel.is_cancelled() {
@@ -1040,7 +1050,9 @@ async fn drive(
         options.max_tokens =
             Some(available_output.min(u64::from(options.max_tokens.unwrap_or(16_384))) as u32);
         run.steps_used += 1;
-        run.estimated_tokens = run.estimated_tokens.saturating_add(prompt_tokens);
+        if shared_budget.is_none() {
+            run.estimated_tokens = run.estimated_tokens.saturating_add(prompt_tokens);
+        }
         progress(run, notify);
         store.save_run(run)?;
         let id = run.id.clone();
@@ -1061,51 +1073,40 @@ async fn drive(
                 }
             }
         };
-        let budget_lease = if let Some((mgr, sub_id)) = &execution.api_budget {
-            match mgr.acquire_request_slot(sub_id, prompt_tokens, cancel).await {
-                Ok(lease) => Some(lease),
-                Err(err) => {
-                    return Err(paused(run, "token_budget", &err));
-                }
+        let completion_budget = shared_budget.map(|(manager, actor)| {
+            CompletionBudget::new(manager, actor, prompt_tokens, cancel)
+        });
+        let tools = if chat { &[][..] } else { &native_tools };
+        let outcome = tokio::select! {
+            _ = cancel.cancelled() => Err("Задача остановлена".into()),
+            _ = tokio::time::sleep_until(deadline) => Err(paused(run, "time_limit", "Время выполнения истекло. Вы можете продолжить задачу.")),
+            result = provider.complete_with_mode(
+                &settings.model, &messages, &options, tools, &mut stream, completion_budget.as_ref(),
+            ) => result,
+        };
+        if let Some(budget) = &completion_budget {
+            run.estimated_tokens = run
+                .estimated_tokens
+                .saturating_add(prompt_tokens.saturating_mul(budget.sent()));
+            if budget.rejected() && !cancel.is_cancelled() && run.stop_reason.is_none() {
+                let reason = if worker_budget.is_some() {
+                    "token_limit"
+                } else {
+                    "token_budget"
+                };
+                run.stop_reason = Some(reason.into());
             }
-        } else {
-            None
-        };
-        let reply = tokio::select! {
-            _ = cancel.cancelled() => return Err("Задача остановлена".into()),
-            _ = tokio::time::sleep_until(deadline) => return Err(paused(run, "time_limit", "Время выполнения истекло. Вы можете продолжить задачу.")),
-            result = async {
-                if chat { provider.complete(&settings.model, &messages, &options, &mut stream).await }
-                else { provider.complete_agent(&settings.model, &messages, &options, &native_tools, &mut stream).await }
-            } => match result {
-                Ok(reply) => reply,
-                Err(err) => {
-                    if let Some((mgr, _)) = &execution.api_budget {
-                        if err.contains("429") || err.to_lowercase().contains("лимит") {
-                            mgr.record_rate_limit();
-                        }
-                    }
-                    return Err(err);
-                }
-            },
-        };
-        let call_tokens = if let Some(tokens) = reply.tokens {
+        }
+        let reply = outcome?;
+        if let Some(tokens) = reply.tokens {
             run.estimated_tokens = run.estimated_tokens.saturating_sub(prompt_tokens);
             let total = run.tokens.unwrap_or(0).saturating_add(tokens);
             run.tokens = Some(total);
             record(run, notify, "tokens", total.to_string());
-            tokens
         } else {
-            let output_tokens = estimate_tokens(&reply.text)
-                + reply
-                    .native_call
-                    .as_ref()
-                    .map_or(0, |call| estimate_tokens(&call.arguments));
-            run.estimated_tokens = run.estimated_tokens.saturating_add(output_tokens);
-            prompt_tokens.saturating_add(output_tokens)
-        };
-        if let Some(lease) = budget_lease {
-            lease.commit(call_tokens);
+            run.estimated_tokens = run
+                .estimated_tokens
+                .saturating_add(reply.estimated_output_tokens());
         }
         if chat {
             return Ok(scrub_with_keys(&reply.text, keys, 64_000));

@@ -60,16 +60,22 @@ pub struct ApiBudgetManager {
 }
 
 /// RAII lease for a single API request. Reserves estimated tokens upfront and releases
-/// the reservation automatically if dropped without calling `commit()`.
+/// the reservation if dropped before sending. A sent lease without a reply
+/// charges the prompt estimate when dropped.
 pub struct BudgetLease {
     manager: ApiBudgetManager,
     subagent_id: String,
     reserved_tokens: u64,
     _permit: OwnedSemaphorePermit,
     committed: bool,
+    charge_if_dropped: bool,
 }
 
 impl BudgetLease {
+    pub(crate) fn mark_sent(&mut self) {
+        self.charge_if_dropped = true;
+    }
+
     pub fn commit(mut self, actual_tokens: u64) {
         self.committed = true;
         self.manager
@@ -79,7 +85,16 @@ impl BudgetLease {
 
 impl Drop for BudgetLease {
     fn drop(&mut self) {
-        if !self.committed {
+        if self.committed {
+            return;
+        }
+        if self.charge_if_dropped {
+            self.manager.commit_reservation(
+                &self.subagent_id,
+                self.reserved_tokens,
+                self.reserved_tokens,
+            );
+        } else {
             self.manager
                 .release_reservation(&self.subagent_id, self.reserved_tokens);
         }
@@ -155,7 +170,7 @@ impl ApiBudgetManager {
         self.can_reserve(subagent_id, 0)
     }
 
-    fn can_reserve(&self, subagent_id: &str, estimated_tokens: u64) -> Result<(), String> {
+    pub(crate) fn can_reserve(&self, subagent_id: &str, estimated_tokens: u64) -> Result<(), String> {
         let st = self.lock_state();
         let global_committed = st.total_tokens_used.saturating_add(st.total_reserved_tokens);
         if global_committed >= self.config.total_token_budget
@@ -324,17 +339,16 @@ impl ApiBudgetManager {
             res = self.semaphore.clone().acquire_owned() => res.map_err(|_| "Семафор закрыт".to_string())?,
         };
         self.try_reserve(subagent_id, estimated_tokens)?;
-        if let Err(err) = self.wait_rpm_window(cancel).await {
-            self.release_reservation(subagent_id, estimated_tokens);
-            return Err(err);
-        }
-        Ok(BudgetLease {
+        let lease = BudgetLease {
             manager: self.clone(),
             subagent_id: subagent_id.to_string(),
             reserved_tokens: estimated_tokens,
             _permit: permit,
             committed: false,
-        })
+            charge_if_dropped: false,
+        };
+        self.wait_rpm_window(cancel).await?;
+        Ok(lease)
     }
 
     /// Computes HTTP 429 exponential backoff with jitter.

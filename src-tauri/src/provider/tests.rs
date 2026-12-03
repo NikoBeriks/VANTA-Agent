@@ -622,3 +622,106 @@ fn model_capabilities_reflect_tools_reasoning_and_vision() {
     assert!(max.supports_tools);
     assert!(max.supports_vision);
 }
+
+#[tokio::test]
+async fn worker_agent_charges_provider_attempts_and_stops_at_shared_budget() {
+    use crate::{
+        agent::{self, Execution, Mode},
+        extensions::api_budget::{ApiBudgetConfig, ApiBudgetManager},
+        store::{Run, Settings, Store},
+    };
+    use std::sync::Arc;
+    use tokio_util::sync::CancellationToken;
+
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    let store = Store::open(temp.path().join("state.db")).unwrap();
+    let settings = Settings {
+        source: Source::Studio,
+        model: "GigaChat-4-708B-A41B".into(),
+        workspace: workspace.display().to_string(),
+        token_limit: 100_000,
+        options: Options {
+            streaming: false,
+            ..Options::default()
+        },
+        ..Settings::default()
+    };
+    let retry = ("503 Service Unavailable", "Retry-After: 0\r\n", "");
+    let plan = (
+        "200 OK",
+        "Content-Type: application/json\r\n",
+        r#"{"choices":[{"message":{"content":"{\"plan\":\"Continue\"}"}}],"usage":{"total_tokens":50000}}"#,
+    );
+    let final_reply = (
+        "200 OK",
+        "Content-Type: application/json\r\n",
+        r#"{"choices":[{"message":{"content":"{\"final\":\"Done\"}"}}]}"#,
+    );
+
+    let mut budget_limit = 50_000;
+    for (expected_attempts, use_worker_default) in [(2, false), (1, false), (1, true)] {
+        let (base, requests) = http_fixture(vec![retry, plan, final_reply]);
+        let mut provider = fixture_provider(Source::Studio, base);
+        #[cfg(windows)]
+        if use_worker_default {
+            let models = [settings.model.clone()];
+            let id = store.add_studio_key("Worker", KEY, &models).unwrap();
+            provider.studio = Some(store.studio_access(Some(&id), Some(&models[0])).unwrap());
+        }
+        let budget = Arc::new(ApiBudgetManager::new(ApiBudgetConfig {
+            total_token_budget: budget_limit,
+            ..ApiBudgetConfig::default()
+        }));
+        let mut run = Run::new(
+            "Test the model budget".into(),
+            Mode::Worker,
+            settings.workspace.clone(),
+        );
+        let mut execution = Execution::current_process(false).unwrap();
+        if use_worker_default {
+            run.token_limit = budget_limit + 1;
+        } else {
+            execution.api_budget = Some((budget.clone(), "worker".into()));
+        }
+
+        let run = agent::execute(
+            &store,
+            run,
+            &settings,
+            provider,
+            execution,
+            CancellationToken::new(),
+            &mut |_| {},
+        )
+        .await;
+
+        let observed = requests.try_iter().collect::<Vec<_>>();
+        let usage = budget.snapshot();
+        assert_eq!(observed.len(), expected_attempts, "{:?}", run.events);
+        assert!(observed
+            .iter()
+            .all(|request| request.starts_with("POST /v1/chat/completions ")));
+        assert_eq!(run.status, "paused", "{:?}", run.events);
+        if use_worker_default {
+            assert_eq!(run.stop_reason.as_deref(), Some("token_limit"));
+            assert_eq!(run.tokens_used(), budget_limit);
+            assert_eq!(store.get_run(&run.id).unwrap().tokens_used(), budget_limit);
+            #[cfg(windows)]
+            assert_eq!(store.studio_keys().unwrap()[0].requests, 1);
+            continue;
+        }
+        assert_eq!(usage.total_requests, expected_attempts as u64);
+        assert_eq!(usage.total_reserved_tokens, 0);
+        assert_eq!(run.tokens_used(), usage.total_tokens_used);
+        assert_eq!(run.stop_reason.as_deref(), Some("token_budget"));
+
+        if expected_attempts == 2 {
+            budget_limit = usage.total_tokens_used - 50_000;
+            assert!(budget_limit > 0);
+        } else {
+            assert_eq!(usage.total_tokens_used, budget_limit);
+        }
+    }
+}
