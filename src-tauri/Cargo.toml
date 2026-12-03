@@ -9,6 +9,7 @@ default-run = "giga-harness"
 default = ["desktop"]
 custom-protocol = ["desktop", "tauri/custom-protocol"]
 desktop = ["dep:tauri", "dep:rfd"]
+local-api-fixture = []
 
 [[bin]]
 name = "giga-harness"

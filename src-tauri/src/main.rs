@@ -21,7 +21,7 @@ use giga_harness::{
         subagent_runtime::{SubagentProfile, SubagentRuntime},
         workflow_engine::{self, WorkflowDefinition, WorkflowEngine, WorkflowLogEntry, WorkflowRunState},
     },
-    provider::{ModelInfo, Provider, Source},
+    provider::{custom_endpoint, ModelInfo, Provider, Source},
     store::{self, PermissionProfile, Run, Settings, Store, StudioKeyProfile},
     vision::{ImageInput, Images},
     workspace::{GitFileDiff, Workspace},
@@ -117,59 +117,51 @@ async fn connect(
     state: State<'_, Desktop>,
 ) -> Result<Connected, String> {
     let _change = ConnectionChange::begin(&state)?;
-    {
-        let (mut settings, _, _) = state.store.settings()?;
-        let scope = scope.unwrap_or_else(|| settings.scope.clone());
-        let custom_base = custom_base_url.or_else(|| settings.custom_base_url.clone());
-        let key = key.trim();
+    let (mut settings, _, _) = state.store.settings()?;
+    settings.source = source;
+    if source == Source::Developers {
+        if let Some(scope) = scope {
+            settings.scope = scope;
+        }
+    }
+    if source == Source::Custom {
+        settings.custom_base_url = Some(custom_endpoint(
+            custom_base_url.as_deref().or(settings.custom_base_url.as_deref()),
+        )?);
+    }
+
+    let key = key.trim();
+    let (provider, models, recommended) = if key.is_empty() && source != Source::Mock {
+        let models = state.store.activate_connection(&settings)?;
+        let (saved, _, _) = state.store.settings()?;
+        (None, models, saved.model)
+    } else {
+        state.store.validate_custom_key(&settings, key)?;
         let (provider, models) = if source == Source::Studio {
-            let provider = state
-                .store
-                .studio_key_provider(None, Some(key.to_owned()))?;
-            let models = provider.validated_studio_models().await?;
-            (None, models)
+            let client = state.store.studio_key_provider(None, Some(key.to_owned()))?;
+            (None, client.validated_studio_models().await?)
         } else {
-            let provider = Provider::new_with_base(
+            let client = Provider::new_with_base(
                 source,
                 key.to_owned(),
-                Some(scope.clone()),
-                custom_base.clone(),
+                Some(settings.scope.clone()),
+                settings.custom_base_url.clone(),
             )?;
-            let models = provider.models().await?;
-            (Some(provider), models)
+            let models = client.models().await?;
+            (Some(client), models)
         };
-        let recommended = [
-            "GigaChat-4-708B-A41B",
-            "GigaChat-4-37B-A4B",
-            "GigaChat-Ultra",
-            "GigaChat-Max",
-            "GigaChat-Pro",
-            "GigaChat",
-        ]
-        .iter()
-        .find_map(|preferred| models.iter().find(|model| model == preferred))
-        .or_else(|| models.first())
-        .ok_or("Провайдер вернул пустой список моделей")?
-        .clone();
-        settings.source = source;
-        settings.scope = scope;
-        if source == Source::Custom {
-            settings.custom_base_url = custom_base;
-        }
+        let recommended = models.first().ok_or("Провайдер вернул пустой список моделей")?.clone();
         settings.model = recommended.clone();
-        if source == Source::Studio {
-            state.store.save_studio_connection(settings, key, &models)?;
-        } else {
-            let secret = (!matches!(source, Source::Mock)).then_some(key);
-            state.store.save_connection(&settings, &models, secret)?;
-        }
-        state.session.lock().map_err(|e| e.to_string())?.provider = provider;
-        Ok(Connected {
-            vision_models: vision_models(source, &models),
-            models,
-            recommended,
-        })
-    }
+        let secret = (source != Source::Mock).then_some(key);
+        state.store.save_connection(&settings, &models, secret)?;
+        (provider, models, recommended)
+    };
+    state.session.lock().map_err(|e| e.to_string())?.provider = provider;
+    Ok(Connected {
+        vision_models: vision_models(source, &models),
+        models,
+        recommended,
+    })
 }
 
 fn vision_models(source: Source, models: &[String]) -> Vec<String> {
@@ -317,9 +309,7 @@ fn save_settings(mut settings: Settings, state: State<'_, Desktop>) -> Result<()
     let (old, models, connected) = state.store.settings()?;
     settings.source = old.source;
     settings.scope = old.scope;
-    if settings.custom_base_url.is_none() && old.source == Source::Custom {
-        settings.custom_base_url = old.custom_base_url;
-    }
+    settings.custom_base_url = old.custom_base_url;
     if settings.max_steps == 0 {
         settings.max_steps = store::default_max_steps();
     }

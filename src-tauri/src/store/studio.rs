@@ -343,7 +343,7 @@ impl Store {
         }
         Provider::new_with_base(
             settings.source,
-            self.key()?.unwrap_or_default(),
+            self.connection_key(settings)?.unwrap_or_default(),
             Some(settings.scope.clone()),
             settings.custom_base_url.clone(),
         )
@@ -378,7 +378,7 @@ impl Store {
 
     pub fn redaction_keys(&self) -> Result<Vec<String>, String> {
         let db = self.connection()?;
-        let mut query = db.prepare("SELECT secret FROM studio_keys UNION ALL SELECT secret FROM prefs WHERE secret IS NOT NULL")
+        let mut query = db.prepare("SELECT secret FROM studio_keys UNION ALL SELECT secret FROM provider_connections UNION ALL SELECT secret FROM prefs WHERE secret IS NOT NULL")
             .map_err(local_error)?;
         let secrets = query
             .query_map([], |r| r.get::<_, Vec<u8>>(0))
@@ -668,7 +668,7 @@ fn refresh_active_connection(tx: &Transaction<'_>) -> Result<(), String> {
     Ok(())
 }
 
-fn set_connection(
+pub(super) fn set_connection(
     tx: &Transaction<'_>,
     mut settings: Settings,
     models: &[String],

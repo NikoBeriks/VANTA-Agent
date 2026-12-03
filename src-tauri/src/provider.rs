@@ -21,8 +21,11 @@ use tokio::{sync::Mutex, time::sleep};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+#[cfg(all(debug_assertions, feature = "local-api-fixture"))]
+mod local_fixture;
+
 const STUDIO_BASE: &str = "https://api.aistudio.giga.chat/v1";
-const DEVELOPERS_BASE: &str = "https://api.giga.chat/v1";
+pub(crate) const DEVELOPERS_BASE: &str = "https://api.giga.chat/v1";
 const DEVELOPERS_OAUTH: &str = "https://ngw.devices.sberbank.ru:9443/api/v2/oauth";
 const MOCK_MODEL: &str = "giga-harness-mock";
 const MAX_ATTEMPTS: u32 = 3;
@@ -203,35 +206,26 @@ impl Provider {
         scope: Option<String>,
         custom_base: Option<String>,
     ) -> Result<Self, String> {
+        let (base, scheme) = match source {
+            Source::Studio => (STUDIO_BASE.to_string(), Some("Bearer")),
+            Source::Developers => (DEVELOPERS_BASE.to_string(), Some("Basic")),
+            Source::Mock => (String::new(), None),
+            Source::Custom => (custom_endpoint(custom_base.as_deref())?, Some("Bearer")),
+        };
         let client = Client::builder()
             .https_only(true)
             .retry(reqwest::retry::never())
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(12))
             .read_timeout(Duration::from_secs(60))
-            .timeout(Duration::from_secs(180))
+            .timeout(Duration::from_secs(180));
+        #[cfg(all(debug_assertions, feature = "local-api-fixture"))]
+        let (client, base, oauth) = local_fixture::configure(client, source, &key, base)?;
+        #[cfg(not(all(debug_assertions, feature = "local-api-fixture")))]
+        let oauth = DEVELOPERS_OAUTH.into();
+        let client = client
             .build()
             .map_err(|_| "Не удалось создать защищённый HTTP-клиент".to_string())?;
-
-        let (base, scheme) = match source {
-            Source::Studio => (STUDIO_BASE.to_string(), Some("Bearer")),
-            Source::Developers => (DEVELOPERS_BASE.to_string(), Some("Basic")),
-            Source::Mock => (String::new(), None),
-            Source::Custom => {
-                let url = custom_base
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or("Укажите HTTPS Base URL для OpenAI-совместимого провайдера")?;
-                if !url.starts_with("https://")
-                    || url.len() > 256
-                    || url.chars().any(|c| c.is_whitespace() || c.is_control())
-                {
-                    return Err("OpenAI-совместимый провайдер требует корректный HTTPS URL".into());
-                }
-                (url.trim_end_matches('/').to_string(), Some("Bearer"))
-            }
-        };
         let authorization = scheme
             .map(|scheme| {
                 let key = key.trim();
@@ -260,13 +254,15 @@ impl Provider {
             authorization,
             scope,
             base,
-            oauth: DEVELOPERS_OAUTH.into(),
+            oauth,
             token: Arc::new(Mutex::new(None)),
             studio: None,
         })
     }
 
     pub(crate) fn with_studio_access(access: StudioAccess) -> Result<Self, String> {
+        #[cfg(all(debug_assertions, feature = "local-api-fixture"))]
+        local_fixture::validate_studio_credentials(&access)?;
         let secret = access
             .credentials
             .first()
@@ -759,6 +755,27 @@ fn model_priority(source: Source, name: &str) -> u8 {
         }
         Source::Mock | Source::Custom => 0,
     }
+}
+
+pub fn custom_endpoint(raw: Option<&str>) -> Result<String, String> {
+    let raw = raw.unwrap_or_default().trim();
+    let error = "Укажите корректный HTTPS-адрес API без логина, пароля, параметров и фрагмента";
+    if raw.len() > 256 || raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(error.into());
+    }
+    let url = reqwest::Url::parse(raw).map_err(|_| error)?;
+    if !raw.starts_with("https://")
+        || url.scheme() != "https"
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || raw[8..].split('/').next().is_some_and(|authority| authority.contains('@'))
+    {
+        return Err(error.into());
+    }
+    Ok(url.as_str().trim_end_matches('/').to_owned())
 }
 
 fn secret_header(scheme: &str, value: &str) -> Result<HeaderValue, String> {

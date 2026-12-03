@@ -486,11 +486,6 @@ async function connect(source: Source) {
     return;
   }
   const key = source === 'mock' ? '' : keyField.value.trim();
-  if (source !== 'mock' && !key) {
-    showNotice('provider-message', 'Вставьте API-ключ', true);
-    keyField.focus();
-    return;
-  }
   connecting = true;
   const submit = byId<HTMLButtonElement>('connect');
   submit.disabled = true;

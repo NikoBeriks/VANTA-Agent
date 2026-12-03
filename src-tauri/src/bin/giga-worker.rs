@@ -63,7 +63,7 @@ impl Worker {
             settings.model = "giga-harness-mock".into();
         } else if !connected || matches!(settings.source, Source::Mock) {
             return Err(
-                "Подключите GigaChat в настройках или явно запустите Worker с --mock".into(),
+                "Подключите или переподключите профиль API в настройках либо запустите Worker с --mock".into(),
             );
         }
         let provider = (settings.source != Source::Studio)

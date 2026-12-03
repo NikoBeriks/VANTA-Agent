@@ -1,15 +1,16 @@
 use crate::{
     agent::Mode,
-    provider::{Options, Source},
+    provider::{custom_endpoint, Options, Source, DEVELOPERS_BASE},
     workspace::Change,
 };
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
 
+mod connections;
 mod studio;
 pub use studio::StudioKeyProfile;
 pub(crate) use studio::{StudioAccess, StudioAttempt, MAX_QUEUE_WAIT};
@@ -290,6 +291,7 @@ impl Store {
              CREATE TABLE IF NOT EXISTS project_memory (workspace TEXT PRIMARY KEY, content TEXT NOT NULL, updated_at INTEGER NOT NULL);",
         ).map_err(local_error)?;
         studio::init(&store)?;
+        connections::init(&store)?;
         crate::extensions::init_store(&store)?;
         Ok(store)
     }
@@ -311,77 +313,6 @@ impl Store {
         db.busy_timeout(Duration::from_secs(3))
             .map_err(local_error)?;
         Ok(db)
-    }
-
-    pub fn settings(&self) -> Result<(Settings, Vec<String>, bool), String> {
-        let row: Option<(String, String, bool)> = self
-            .connection()?
-            .query_row(
-                "SELECT settings, models, secret IS NOT NULL OR
-                    (json_extract(settings,'$.source')='studio' AND EXISTS(
-                        SELECT 1 FROM studio_keys WHERE is_primary=1
-                    )) FROM prefs WHERE id=1",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()
-            .map_err(local_error)?;
-        match row {
-            Some((settings, models, secret)) => {
-                let settings: Settings = serde_json::from_str(&settings).map_err(local_error)?;
-                let models: Vec<String> = serde_json::from_str(&models).map_err(local_error)?;
-                let connected =
-                    !models.is_empty() && (matches!(settings.source, Source::Mock) || secret);
-                Ok((settings, models, connected))
-            }
-            None => Ok((Settings::default(), vec![], false)),
-        }
-    }
-
-    pub fn save_settings(&self, settings: &Settings) -> Result<(), String> {
-        let settings = serde_json::to_string(settings).map_err(local_error)?;
-        self.connection()?.execute(
-            "INSERT INTO prefs VALUES (1,?1,'[]',NULL) ON CONFLICT(id) DO UPDATE SET settings=excluded.settings",
-            [settings],
-        ).map_err(local_error)?;
-        Ok(())
-    }
-
-    pub fn save_connection(
-        &self,
-        settings: &Settings,
-        models: &[String],
-        key: Option<&str>,
-    ) -> Result<(), String> {
-        if let (Source::Studio, Some(key)) = (settings.source, key) {
-            return self.save_studio_connection(settings.clone(), key, models);
-        }
-        let settings = serde_json::to_string(settings).map_err(local_error)?;
-        let models = serde_json::to_string(models).map_err(local_error)?;
-        let secret = key.map(|value| crypt(value.as_bytes(), true)).transpose()?;
-        self.connection()?.execute(
-            "INSERT INTO prefs VALUES (1,?1,?2,?3) ON CONFLICT(id) DO UPDATE SET settings=excluded.settings, models=excluded.models, secret=excluded.secret",
-            params![settings, models, secret],
-        ).map_err(local_error)?;
-        Ok(())
-    }
-
-    pub fn key(&self) -> Result<Option<String>, String> {
-        let value: Option<Vec<u8>> = self
-            .connection()?
-            .query_row(
-                "SELECT CASE WHEN json_extract(settings,'$.source')='studio'
-                    THEN coalesce((SELECT secret FROM studio_keys WHERE is_primary=1), secret)
-                    ELSE secret END FROM prefs WHERE id=1",
-                [],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(local_error)?
-            .flatten();
-        value
-            .map(|bytes| String::from_utf8(crypt(&bytes, false)?).map_err(local_error))
-            .transpose()
     }
 
     pub fn save_run(&self, run: &Run) -> Result<(), String> {
@@ -604,6 +535,90 @@ pub fn workspace_lease(path: &str) -> Result<std::fs::File, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn provider_keys_survive_switching_and_settings_cannot_rebind_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("db.sqlite3");
+        let store = Store::open(&db_path).unwrap();
+        let models = [String::from("fixture-model")];
+        let developers = Settings {
+            source: Source::Developers,
+            model: models[0].clone(),
+            ..Settings::default()
+        };
+        let custom = Settings {
+            source: Source::Custom,
+            model: models[0].clone(),
+            custom_base_url: Some("https://first.example/v1".into()),
+            ..Settings::default()
+        };
+        store
+            .save_connection(&developers, &models, Some("fixture-developers"))
+            .unwrap();
+        store
+            .save_connection(&custom, &models, Some("fixture-custom"))
+            .unwrap();
+        let mut edited = custom.clone();
+        edited.custom_base_url = Some("https://second.example/v1".into());
+        edited.theme = "fixture-theme".into();
+        store.save_settings(&edited).unwrap();
+
+        let reopened = Store::open(db_path).unwrap();
+        let (saved, _, connected) = reopened.settings().unwrap();
+        assert_eq!(saved.custom_base_url, custom.custom_base_url);
+        assert_eq!(saved.theme, edited.theme);
+        assert!(connected);
+        assert!(reopened.configured_provider(&edited, None).is_err());
+        assert_eq!(reopened.key().unwrap().as_deref(), Some("fixture-custom"));
+        assert!(reopened
+            .redaction_keys()
+            .unwrap()
+            .contains(&"fixture-developers".into()));
+
+        reopened
+            .save_connection(&developers, &models, None)
+            .unwrap();
+        assert_eq!(
+            reopened.key().unwrap().as_deref(),
+            Some("fixture-developers")
+        );
+        reopened.save_connection(&custom, &models, None).unwrap();
+        assert_eq!(reopened.key().unwrap().as_deref(), Some("fixture-custom"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn legacy_custom_key_requires_reconnect_after_opening() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("db.sqlite3");
+        let store = Store::open(&db_path).unwrap();
+        let settings = Settings {
+            source: Source::Custom,
+            model: "fixture-model".into(),
+            custom_base_url: Some("https://legacy.example/v1".into()),
+            ..Settings::default()
+        };
+        store
+            .connection()
+            .unwrap()
+            .execute(
+                "INSERT INTO prefs VALUES (1,?1,?2,?3)",
+                params![
+                    serde_json::to_string(&settings).unwrap(),
+                    "[\"fixture-model\"]",
+                    crypt(b"fixture-unverified", true).unwrap()
+                ],
+            )
+            .unwrap();
+
+        let reopened = Store::open(db_path).unwrap();
+        let (saved, _, connected) = reopened.settings().unwrap();
+        assert_eq!(saved.model, settings.model);
+        assert!(!connected);
+        assert!(reopened.configured_provider(&saved, None).is_err());
+    }
 
     #[test]
     fn settings_deserialize_legacy_json_with_new_defaults() {
