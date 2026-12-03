@@ -137,7 +137,7 @@
       <div id="inspector-content" class="inspector-content"></div>
       <div class="inspector-context">
         <h3>Контекст задачи</h3>
-        <dl><div><dt>Провайдер</dt><dd id="source-name">–</dd></div><div><dt>Модель</dt><dd id="inspector-model">–</dd></div><div><dt>Токены по данным API</dt><dd id="inspector-tokens">–</dd></div></dl>
+        <dl><div><dt>Провайдер</dt><dd id="source-name">–</dd></div><div><dt>Модель</dt><dd id="inspector-model">–</dd></div><div><dt>Запросы к API</dt><dd id="inspector-requests">–</dd></div><div><dt>Токены по данным API</dt><dd id="inspector-tokens">–</dd></div></dl>
       </div>
     </aside>
 
@@ -169,8 +169,8 @@
       </nav>
       <div class="settings-content">
         <section id="provider-settings">
-          <h3>Подключение GigaChat</h3>
-          <p class="secondary">Выберите источник ключа. Приложение запросит доступные модели и предложит модель для начала работы.</p>
+          <h3>Подключение провайдера</h3>
+          <p id="provider-capabilities" class="secondary" hidden></p>
           <form id="provider-form">
             <fieldset class="provider-options">
               <legend>Источник ключа</legend>
@@ -183,6 +183,11 @@
               <select id="scope"><option value="GIGACHAT_API_PERS">Для физлиц</option><option value="GIGACHAT_API_B2B">Для организаций</option><option value="GIGACHAT_API_CORP">Корпоративный</option></select>
             </label>
             <label id="custom-base-wrap" class="field" hidden>Базовый HTTPS-адрес<input id="custom-base-url" type="url" autocomplete="off" placeholder="https://example.com/v1" disabled></label>
+            <div id="custom-model-wrap" hidden>
+              <label class="field">Имя модели<input id="custom-model" type="text" maxlength="256" autocomplete="off" spellcheck="false"></label>
+              <label class="checks-toggle"><input id="custom-tools" type="checkbox">Модель поддерживает вызов инструментов</label>
+              <label class="checks-toggle"><input id="custom-vision" type="checkbox">Модель принимает изображения</label>
+            </div>
             <p class="notice" role="status" id="provider-message" hidden></p>
             <div class="form-actions"><button type="submit" class="button primary" id="connect">Подключить</button><button type="button" class="button subtle" data-action="demo">Подключить тестовый провайдер</button></div>
           </form>

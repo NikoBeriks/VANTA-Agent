@@ -85,6 +85,7 @@ impl Worker {
             Mode::Worker,
             self.settings.workspace.clone(),
         );
+        run.provider_identity = Some(self.settings.provider_identity());
         run.max_steps = task.max_steps.unwrap_or_default();
         run.token_limit = task.token_limit.unwrap_or_default();
         run.allow_checks = self.allow_checks && task.allow_checks;
@@ -110,7 +111,13 @@ impl Worker {
             resume.continuation_note.as_deref(),
         )?;
         let run = self.store.get_run(&resume.id)?;
-        if run.mode != Mode::Worker || run.workspace != self.settings.workspace || !run.resumable()
+        if run.mode != Mode::Worker
+            || run.workspace != self.settings.workspace
+            || !run.resumable()
+            || run
+                .provider_identity
+                .as_ref()
+                .is_some_and(|identity| identity != &self.settings.provider_identity())
         {
             return Err("Эту задачу нельзя продолжить в текущей рабочей папке Worker".into());
         }

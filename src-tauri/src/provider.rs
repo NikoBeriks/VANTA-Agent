@@ -45,6 +45,31 @@ pub enum Source {
     Custom,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CustomCapabilities {
+    pub tools: bool,
+    pub vision: bool,
+}
+
+impl CustomCapabilities {
+    pub fn model(self, id: &str) -> ModelInfo {
+        ModelInfo {
+            supports_tools: self.tools,
+            supports_vision: self.vision,
+            ..model_capabilities(Source::Custom, id, false)
+        }
+    }
+}
+
+pub fn validate_model_name(model: &str) -> Result<&str, String> {
+    let model = model.trim();
+    if model.is_empty() || model.len() > 256 || model.chars().any(|c| c.is_control()) {
+        return Err("Укажите имя модели длиной до 256 байт".into());
+    }
+    Ok(model)
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct ModelInfo {
     pub id: String,
@@ -100,6 +125,12 @@ impl Reply {
     }
 }
 
+#[derive(Clone, Copy)]
+enum RequestKind {
+    Inference,
+    Authorization,
+}
+
 /// Accounting for the model attempts made by one completion, including HTTP retries.
 pub(crate) struct CompletionBudget<'a> {
     manager: &'a ApiBudgetManager,
@@ -107,6 +138,7 @@ pub(crate) struct CompletionBudget<'a> {
     prompt_tokens: u64,
     cancel: &'a CancellationToken,
     sent: AtomicU64,
+    auth_sent: AtomicU64,
     rejected: AtomicBool,
 }
 
@@ -123,12 +155,18 @@ impl<'a> CompletionBudget<'a> {
             prompt_tokens,
             cancel,
             sent: AtomicU64::new(0),
+            auth_sent: AtomicU64::new(0),
             rejected: AtomicBool::new(false),
         }
     }
 
     pub(crate) fn sent(&self) -> u64 {
         self.sent.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn total_requests(&self) -> u64 {
+        self.sent()
+            .saturating_add(self.auth_sent.load(Ordering::Relaxed))
     }
 
     pub(crate) fn rejected(&self) -> bool {
@@ -143,21 +181,32 @@ impl<'a> CompletionBudget<'a> {
         result.inspect_err(|_| self.rejected.store(true, Ordering::Relaxed))
     }
 
-    async fn reserve(budget: Option<&Self>) -> Result<Option<BudgetLease>, String> {
+    async fn reserve(
+        budget: Option<&Self>,
+        kind: RequestKind,
+    ) -> Result<Option<BudgetLease>, String> {
         let Some(budget) = budget else {
             return Ok(None);
         };
+        let tokens = match kind {
+            RequestKind::Inference => budget.prompt_tokens,
+            RequestKind::Authorization => 0,
+        };
         let lease = budget
             .manager
-            .acquire_request_slot(budget.actor, budget.prompt_tokens, budget.cancel)
+            .acquire_request_slot(budget.actor, tokens, budget.cancel)
             .await;
         budget.track_rejection(lease).map(Some)
     }
 
-    fn mark_sent(budget: Option<&Self>, lease: &mut Option<BudgetLease>) {
+    fn mark_sent(budget: Option<&Self>, lease: &mut Option<BudgetLease>, kind: RequestKind) {
         if let (Some(budget), Some(lease)) = (budget, lease) {
             lease.mark_sent();
-            budget.sent.fetch_add(1, Ordering::Relaxed);
+            let counter = match kind {
+                RequestKind::Inference => &budget.sent,
+                RequestKind::Authorization => &budget.auth_sent,
+            };
+            counter.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -188,6 +237,7 @@ pub struct Provider {
     oauth: String,
     token: Arc<Mutex<Option<Token>>>,
     studio: Option<StudioAccess>,
+    custom: CustomCapabilities,
 }
 
 struct Token {
@@ -257,7 +307,25 @@ impl Provider {
             oauth,
             token: Arc::new(Mutex::new(None)),
             studio: None,
+            custom: CustomCapabilities::default(),
         })
+    }
+
+    pub fn with_custom_capabilities(mut self, capabilities: CustomCapabilities) -> Self {
+        self.custom = capabilities;
+        self
+    }
+
+    pub async fn validate_custom_model(&self, model: &str) -> Result<(), String> {
+        let options = Options {
+            streaming: true,
+            max_tokens: Some(32),
+            ..Options::default()
+        };
+        let messages = [json!({"role":"user","content":"Reply with OK."})];
+        self.complete(model, &messages, &options, &mut |_| {})
+            .await
+            .map(|_| ())
     }
 
     pub(crate) fn with_studio_access(access: StudioAccess) -> Result<Self, String> {
@@ -387,10 +455,13 @@ impl Provider {
         if model.trim().is_empty() || messages.is_empty() {
             return Err("Выберите модель и добавьте сообщение".into());
         }
-        let mut body = completion_body(model, messages, self.source, options)?;
+        let mut body = completion_body(model, messages, self.source, options, self.custom)?;
+        if self.source == Source::Custom && !self.custom.tools && !tools.is_empty() {
+            return Err("У этого профиля выключены вызовы инструментов".into());
+        }
         if self.source == Source::Mock {
-            let mut lease = CompletionBudget::reserve(budget).await?;
-            CompletionBudget::mark_sent(budget, &mut lease);
+            let mut lease = CompletionBudget::reserve(budget, RequestKind::Inference).await?;
+            CompletionBudget::mark_sent(budget, &mut lease, RequestKind::Inference);
             let result = mock_complete(model, messages, options.streaming, emit).await;
             if let Ok(reply) = &result {
                 CompletionBudget::finish(budget, lease, reply);
@@ -405,7 +476,7 @@ impl Provider {
         if !tools.is_empty() {
             body["tools"] = json!(tools);
             body["tool_choice"] = json!("auto");
-            if self.source == Source::Studio {
+            if matches!(self.source, Source::Studio | Source::Custom) {
                 body["parallel_tool_calls"] = json!(false);
             }
         }
@@ -491,8 +562,9 @@ impl Provider {
             return Self::request_studio(access, send, deadline, budget).await;
         }
 
-        let mut authorization = self.active_authorization().await?;
-        let (mut response, mut lease) = send_with_retry(|| send(&authorization), budget).await?;
+        let mut authorization = self.active_authorization(budget).await?;
+        let (mut response, mut lease) =
+            send_with_retry(|| send(&authorization), budget, RequestKind::Inference).await?;
         if self.source == Source::Developers && response.status() == StatusCode::UNAUTHORIZED {
             drop(response);
             drop(lease);
@@ -500,8 +572,9 @@ impl Provider {
             if let Some(budget) = budget {
                 budget.check()?;
             }
-            authorization = self.active_authorization().await?;
-            (response, lease) = send_with_retry(|| send(&authorization), budget).await?;
+            authorization = self.active_authorization(budget).await?;
+            (response, lease) =
+                send_with_retry(|| send(&authorization), budget, RequestKind::Inference).await?;
             if response.status() == StatusCode::UNAUTHORIZED {
                 self.invalidate(&authorization).await;
             }
@@ -525,10 +598,10 @@ impl Provider {
             }
             let authorization = secret_header("Bearer", &credential.secret)?;
             for attempt_index in 0..MAX_ATTEMPTS {
-                let mut lease = CompletionBudget::reserve(budget).await?;
+                let mut lease = CompletionBudget::reserve(budget, RequestKind::Inference).await?;
                 let attempt = access.store.studio_attempt(credential, deadline).await?;
                 let fallback = Duration::from_millis(450 * 2u64.pow(attempt_index));
-                CompletionBudget::mark_sent(budget, &mut lease);
+                CompletionBudget::mark_sent(budget, &mut lease, RequestKind::Inference);
                 let response = match send(&authorization).send().await {
                     Ok(response) => response,
                     Err(error) if error.is_connect() && attempt_index + 1 < MAX_ATTEMPTS => {
@@ -592,7 +665,10 @@ impl Provider {
         })
     }
 
-    async fn active_authorization(&self) -> Result<HeaderValue, String> {
+    async fn active_authorization(
+        &self,
+        budget: Option<&CompletionBudget<'_>>,
+    ) -> Result<HeaderValue, String> {
         let authorization = self
             .authorization
             .as_ref()
@@ -612,7 +688,7 @@ impl Provider {
             .scope
             .as_deref()
             .ok_or("Для Developers не настроен тип доступа")?;
-        let (response, _) = send_with_retry(
+        let (response, lease) = send_with_retry(
             || {
                 self.client
                     .post(&self.oauth)
@@ -621,9 +697,13 @@ impl Provider {
                     .header("RqUID", Uuid::new_v4().to_string())
                     .form(&[("scope", scope)])
             },
-            None,
+            budget,
+            RequestKind::Authorization,
         )
         .await?;
+        if let Some(lease) = lease {
+            lease.commit(0);
+        }
         let response = check_status(response)
             .map_err(|error| format!("Авторизация GigaChat Developers. {error}"))?;
         let value = read_json(response).await?;
@@ -677,16 +757,21 @@ pub fn studio_snapshot_model(id: &str) -> bool {
 }
 
 pub fn model_capabilities(source: Source, id: &str, verified_from_catalog: bool) -> ModelInfo {
+    if source == Source::Custom {
+        return ModelInfo {
+            id: id.into(),
+            supports_tools: false,
+            supports_vision: false,
+            supports_reasoning: false,
+            verified_from_catalog,
+        };
+    }
     let lower = id.to_ascii_lowercase();
     let supports_reasoning = lower.contains("gigachat-4") || lower.contains("reasoning");
-    let supports_vision = (source == Source::Studio && studio_snapshot_model(id)) || lower.contains("omni")
-        || matches!(
-            lower.as_str(),
-            "gigachat-2-max" | "gigachat-2-pro" | "gigachat-max" | "gigachat-pro"
-        );
+    let supports_vision = source == Source::Studio && studio_snapshot_model(id);
     let supports_tools = match source {
         Source::Mock => true,
-        Source::Custom => true,
+        Source::Custom => false,
         Source::Studio => {
             lower.contains("gigachat-4")
                 || lower.contains("gigachat-3.5")
@@ -794,17 +879,23 @@ fn completion_body(
     messages: &[Value],
     source: Source,
     options: &Options,
+    custom: CustomCapabilities,
 ) -> Result<Value, String> {
     let has_image = messages.iter().any(|message| {
-        message["content"].as_array().is_some_and(|parts| {
-            parts.iter().any(|part| part["type"] == "image_url")
-        })
+        message["content"]
+            .as_array()
+            .is_some_and(|parts| parts.iter().any(|part| part["type"] == "image_url"))
     });
-    if has_image && (source != Source::Studio || !studio_snapshot_model(model)) {
-        return Err("Изображения можно отправлять только проверенным моделям AI Studio".into());
+    let supports_vision = match source {
+        Source::Studio => studio_snapshot_model(model),
+        Source::Custom => custom.vision,
+        _ => false,
+    };
+    if has_image && !supports_vision {
+        return Err("Выбранная модель не поддерживает передачу изображений".into());
     }
     let mut body = json!({"model":model, "messages":messages, "stream":options.streaming});
-    if source == Source::Studio && options.streaming {
+    if matches!(source, Source::Studio | Source::Custom) && options.streaming {
         body["stream_options"] = json!({"include_usage":true});
     }
     if let Some(value) = options.temperature {
@@ -840,7 +931,7 @@ fn completion_body(
                 "Уровень рассуждений должен быть коротким текстовым параметром модели".into(),
             );
         }
-        if source != Source::Mock {
+        if matches!(source, Source::Studio | Source::Developers) {
             body["reasoning_effort"] = json!(value);
         }
     }
@@ -850,11 +941,12 @@ fn completion_body(
 async fn send_with_retry(
     make: impl Fn() -> RequestBuilder,
     budget: Option<&CompletionBudget<'_>>,
+    kind: RequestKind,
 ) -> Result<(Response, Option<BudgetLease>), String> {
     for attempt in 0..MAX_ATTEMPTS {
-        let mut lease = CompletionBudget::reserve(budget).await?;
+        let mut lease = CompletionBudget::reserve(budget, kind).await?;
         let fallback = Duration::from_millis(450 * 2u64.pow(attempt));
-        CompletionBudget::mark_sent(budget, &mut lease);
+        CompletionBudget::mark_sent(budget, &mut lease, kind);
         let delay = match make().send().await {
             Ok(response) => {
                 let status = response.status().as_u16();

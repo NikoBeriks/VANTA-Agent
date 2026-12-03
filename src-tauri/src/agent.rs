@@ -585,6 +585,11 @@ pub fn validate_budgets(
 }
 
 fn prepare_run(run: &mut Run, settings: &Settings, execution: &Execution) -> Result<(), String> {
+    let identity = settings.provider_identity();
+    if run.provider_identity.as_ref().is_some_and(|previous| previous != &identity) {
+        return Err("Для продолжения выберите профиль исходной задачи".into());
+    }
+    run.provider_identity = Some(identity);
     validate_budgets(
         execution.extra_steps,
         execution.extra_tokens,
@@ -791,7 +796,8 @@ async fn drive(
     if settings.model.is_empty() {
         return Err("Сначала подключите модель".into());
     }
-    let mut workspace = if run.mode == Mode::Chat {
+    let custom_without_tools = settings.source == Source::Custom && !settings.custom_capabilities.tools;
+    let mut workspace = if run.mode == Mode::Chat || custom_without_tools {
         None
     } else {
         Some(Workspace::new(&run.workspace)?)
@@ -911,8 +917,7 @@ async fn drive(
     let mut native_tools = if workspace.is_some()
         && settings.source != Source::Mock
         && run.text_protocol_for.as_ref() != Some(&protocol_key)
-        && crate::provider::model_capabilities(settings.source, &settings.model, true)
-            .supports_tools
+        && settings.model_info(&settings.model).supports_tools
     {
         native::definitions(enabled)
     } else {
@@ -1105,6 +1110,7 @@ async fn drive(
             ) => result,
         };
         if let Some(budget) = &completion_budget {
+            run.api_requests = run.api_requests.saturating_add(budget.total_requests());
             run.estimated_tokens = run
                 .estimated_tokens
                 .saturating_add(prompt_tokens.saturating_mul(budget.sent()));
@@ -1128,7 +1134,10 @@ async fn drive(
                 .estimated_tokens
                 .saturating_add(reply.estimated_output_tokens());
         }
-        if chat {
+        if chat || (settings.source == Source::Custom && reply.native_call.is_none()) {
+            if reply.text.is_empty() {
+                return Err("Провайдер не вернул текст ответа".into());
+            }
             return Ok(scrub_with_keys(&reply.text, keys, 64_000));
         }
         let native = reply.native_call.as_ref().filter(|call| {
@@ -1493,7 +1502,7 @@ async fn drive(
                     format!("{error}. Верни одно действие согласно инструкции."),
                     keys,
                 );
-                if malformed == 2 && !native_tools.is_empty() {
+                if malformed == 2 && !native_tools.is_empty() && settings.source != Source::Custom {
                     native_tools.clear();
                     tool_schema_tokens = 0;
                     malformed = 0;

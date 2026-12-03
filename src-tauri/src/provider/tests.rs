@@ -79,7 +79,8 @@ async fn desktop_vision_sends_multipart_without_storing_the_input_pixels() {
         &settings.model,
         body["messages"].as_array().unwrap(),
         Source::Custom,
-        &settings.options
+        &settings.options,
+        CustomCapabilities::default(),
     )
     .is_err());
 }
@@ -540,10 +541,24 @@ fn studio_passes_explicit_reasoning_options_without_changing_provider_defaults()
     let source = Source::Studio;
     let model = "GigaChat-4-708B-A41B";
     let messages = &[json!({"role":"user","content":"Задача"})];
-    let neutral = completion_body(model, messages, source, &Options::default()).unwrap();
+    let neutral = completion_body(
+        model,
+        messages,
+        source,
+        &Options::default(),
+        CustomCapabilities::default(),
+    )
+    .unwrap();
     assert!(neutral.get("reasoning_effort").is_none());
     let options: Options = serde_json::from_value(json!({"reasoning_effort":"off"})).unwrap();
-    let explicit = completion_body(model, messages, source, &options).unwrap();
+    let explicit = completion_body(
+        model,
+        messages,
+        source,
+        &options,
+        CustomCapabilities::default(),
+    )
+    .unwrap();
     assert_eq!(explicit["reasoning_effort"], "off");
 }
 
@@ -620,7 +635,7 @@ fn model_capabilities_reflect_tools_reasoning_and_vision() {
 
     let max = model_capabilities(Source::Developers, "GigaChat-2-Max", true);
     assert!(max.supports_tools);
-    assert!(max.supports_vision);
+    assert!(!max.supports_vision);
 }
 
 #[tokio::test]
@@ -724,4 +739,29 @@ async fn worker_agent_charges_provider_attempts_and_stops_at_shared_budget() {
             assert_eq!(usage.total_tokens_used, budget_limit);
         }
     }
+}
+
+#[test]
+fn compatible_model_does_not_infer_features_from_its_name() {
+    let model = model_capabilities(Source::Custom, "fixture-omni-reasoning", false);
+    assert!(!model.supports_tools);
+    assert!(!model.supports_vision);
+    assert!(!model.supports_reasoning);
+}
+
+#[test]
+fn compatible_stream_requests_final_usage() {
+    let options = Options {
+        streaming: true,
+        ..Options::default()
+    };
+    let body = completion_body(
+        "fixture-model",
+        &[json!({"role":"user","content":"Hello"})],
+        Source::Custom,
+        &options,
+        CustomCapabilities::default(),
+    )
+    .unwrap();
+    assert_eq!(body["stream_options"]["include_usage"], true);
 }

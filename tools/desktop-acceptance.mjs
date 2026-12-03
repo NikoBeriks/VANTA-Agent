@@ -16,6 +16,10 @@ const measureFrost = process.argv.includes('--measure-frost');
 const office = process.argv.includes('--office');
 const upgradeOption = process.argv.indexOf('--upgrade-to');
 const upgradeTo = upgradeOption < 0 ? undefined : resolve(process.argv[upgradeOption + 1]);
+const checkProviderUpgrade = process.argv.includes('--provider-upgrade');
+assert(!checkProviderUpgrade || upgradeTo, '--provider-upgrade requires --upgrade-to');
+const upgradeModel = 'GigaChat-2-Max';
+const upgradeStudioId = 'c0dedead-2222-4222-8222-555555555555';
 const upgradeMemory = 'Acceptance memory retained across install upgrade';
 const temporary = await mkdtemp(join(tmpdir(), 'giga-desktop-'));
 const profile = join(temporary, 'profile');
@@ -133,6 +137,50 @@ async function closeByWindowButton(instance) {
 
 function invoke(page, command, args = {}) {
   return page.evaluate(({ command, args }) => window.__TAURI_INTERNALS__.invoke(command, args), { command, args });
+}
+
+async function seedOldProviderRecords(settings) {
+  const { DatabaseSync } = await import('node:sqlite');
+  async function encrypted(label) {
+    // All values here belong to the temporary acceptance profile.
+    const ps = "Add-Type -AssemblyName System.Security; [Convert]::ToBase64String([System.Security.Cryptography.ProtectedData]::Protect([Text.Encoding]::UTF8.GetBytes('fixture-vanta-upgrade-" + label + "'), $null, [System.Security.Cryptography.DataProtectionScope]::CurrentUser))";
+    const { stdout } = await runFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], { windowsHide: true });
+    return Buffer.from(stdout.trim(), 'base64');
+  }
+  const studioSecret = await encrypted('studio');
+  const developersSecret = await encrypted('developers');
+  assert(studioSecret.length > 32 && developersSecret.length > 32);
+  const db = new DatabaseSync(join(profile, 'state.sqlite3'));
+  try {
+    db.prepare('INSERT INTO studio_keys(id,name,secret,models,is_primary) VALUES (?,?,?,?,1)')
+      .run(upgradeStudioId, 'Тест переноса AI Studio', studioSecret, JSON.stringify(['GigaChat-4-708B-A41B']));
+    db.prepare('UPDATE prefs SET settings=?, models=?, secret=? WHERE id=1')
+      .run(JSON.stringify({ ...settings, source: 'developers', model: upgradeModel, scope: 'GIGACHAT_API_PERS' }),
+        JSON.stringify([upgradeModel]), developersSecret);
+  } finally { db.close(); }
+}
+
+async function verifyUpgradedProviders(page) {
+  const boot = await invoke(page, 'bootstrap');
+  assert.equal(boot.connected, true);
+  assert.equal(boot.settings.source, 'developers');
+  assert.equal(boot.settings.model, upgradeModel);
+  const profiles = await invoke(page, 'studio_keys');
+  assert(profiles.some(({ id }) => id === upgradeStudioId), 'Профиль AI Studio должен сохраниться');
+  const migratedWorker = spawn(join(dirname(exe), 'giga-worker.exe'), ['serve', '--workspace', workspace], {
+    env: { ...process.env, GIGA_HARNESS_PROFILE: profile }, windowsHide: true, stdio: 'ignore',
+  });
+  const result = await new Promise((resolve, reject) => {
+    migratedWorker.once('exit', resolve);
+    migratedWorker.once('error', reject);
+  });
+  assert.equal(result, 0, 'Установленный Worker должен открыть мигрированный профиль Developers');
+  await invoke(page, 'connect', { source: 'studio', key: '' });
+  assert.equal((await invoke(page, 'bootstrap')).connected, true);
+  await invoke(page, 'connect', { source: 'developers', key: '', scope: 'GIGACHAT_API_PERS' });
+  assert.equal((await invoke(page, 'bootstrap')).settings.model, upgradeModel);
+  await invoke(page, 'connect', { source: 'mock', key: '' });
+  await page.reload();
 }
 
 async function finishedRun(page, id) {
@@ -372,12 +420,15 @@ try {
   if (upgradeTo) {
     await page.evaluate((content) => window.__TAURI_INTERNALS__.invoke('save_memory', { content }), upgradeMemory);
   }
+  const oldSettings = checkProviderUpgrade ? (await invoke(page, 'bootstrap')).settings : undefined;
   await close(first);
+  if (oldSettings) await seedOldProviderRecords(oldSettings);
   if (upgradeTo) {
     await runFile(upgradeTo, ['/S', '/D=' + dirname(exe)], { windowsHide: true, timeout: 180_000 });
   }
 
   const second = await start();
+  if (checkProviderUpgrade) await verifyUpgradedProviders(second.page);
   await second.page.waitForFunction(() => document.querySelector('#model').value === 'giga-harness-mock');
   assert.equal(await second.page.locator('html').evaluate((node) => getComputedStyle(node).getPropertyValue('--accent').trim()), phase4 ? '#8cd3ff' : '#c4a8f4');
   if (phase4) {
@@ -394,7 +445,7 @@ try {
     assert.equal(persistedTaskId, previousTaskId);
     assert.equal(await second.page.evaluate(() => window.__TAURI_INTERNALS__.invoke('get_memory')), upgradeMemory);
     assert.equal(await readFile(join(workspace, 'answer.txt'), 'utf8'), 'good\n');
-    upgrade = { history_id: previousTaskId, preferences: 'retained', project_memory: 'retained', project_file: 'retained' };
+    upgrade = { history_id: previousTaskId, preferences: 'retained', project_memory: 'retained', project_file: 'retained', providers: checkProviderUpgrade ? ['AI Studio', 'Developers'] : undefined };
   }
   const officeResult = office ? await verifyOffice(second.page) : undefined;
   await closeByWindowButton(second);

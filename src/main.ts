@@ -11,6 +11,7 @@ import { clearSelectedSkills, getExcludedSkills, getSelectedSkills, initExtensio
 import { initOrchestratorUi } from './orchestrator';
 
 type Source = 'studio' | 'developers' | 'custom' | 'mock';
+type CustomCapabilities = { tools: boolean; vision: boolean };
 type Mode = 'chat' | 'plan' | 'agent' | 'review' | 'computer';
 type GitView = 'status' | 'diff' | 'log';
 type PermissionProfile = 'read_only' | 'workspace' | 'extended' | 'trusted';
@@ -28,16 +29,17 @@ type Settings = {
   extra_dirs?: string[];
   instructions?: string;
   custom_base_url?: string;
+  custom_capabilities?: CustomCapabilities;
   max_steps?: number;
   token_limit?: number;
   recent_workspaces?: string[];
 };
 type RunEvent = { kind: string; text: string };
 type PlanStep = { title: string; status: string };
-type Progress = { steps_used?: number; max_steps?: number; steps_remaining?: number; token_limit?: number; tokens?: number; estimated_tokens?: number; tokens_used?: number; tokens_remaining?: number };
+type Progress = { api_requests?: number; steps_used?: number; max_steps?: number; steps_remaining?: number; token_limit?: number; tokens?: number; estimated_tokens?: number; tokens_used?: number; tokens_remaining?: number };
 type RunAccess = { allow_checks?: boolean; allow_commands?: boolean; allow_git_write?: boolean };
 type Run = Progress & RunAccess & { id: string; task: string; mode: Mode; status: string; answer: string; events: RunEvent[]; changed_files?: string[]; stop_reason?: string; studio_key_id?: string | null; plan?: PlanStep[]; structured_plan?: boolean };
-type Boot = { settings: Settings; runs: Run[]; connected: boolean; models?: string[]; vision_models?: string[] };
+type Boot = { settings: Settings; runs: Run[]; connected: boolean; models?: string[]; vision_models?: string[]; tool_models?: string[] };
 type Attachment = { name: string; text: string } | { name: string; image: VisionInput };
 
 const sources: Record<Source, string> = { studio: 'AI Studio', developers: 'Developers', custom: 'Совместимый API', mock: 'Тестовый провайдер' };
@@ -64,6 +66,9 @@ const confirmDialog = byId<HTMLDialogElement>('confirm-dialog');
 const keyField = byId<HTMLInputElement>('api-key');
 const scopeField = byId<HTMLSelectElement>('scope');
 const customBaseField = byId<HTMLInputElement>('custom-base-url');
+const customModelField = byId<HTMLInputElement>('custom-model');
+const customToolsField = byId<HTMLInputElement>('custom-tools');
+const customVisionField = byId<HTMLInputElement>('custom-vision');
 const settingsDialog = byId<HTMLDialogElement>('settings-dialog');
 const onboarding = byId<HTMLDialogElement>('onboarding');
 const feed = byId('feed');
@@ -114,6 +119,7 @@ let providerSource: Source = 'studio';
 let pinned = new Set(readLocal<string[]>('pinned', []));
 let attachments: Attachment[] = [];
 let visionModels = new Set<string>();
+let toolModels = new Set<string>();
 const narrowInspector = window.matchMedia('(max-width: 850px)');
 const mobileNav = window.matchMedia('(max-width: 610px)');
 let mobileNavOpen = false;
@@ -135,7 +141,20 @@ function folderName(path: string) {
   return path.split(/[\\/]/).filter(Boolean).at(-1) ?? path;
 }
 
+function allowsAgentTools() {
+  return settings.source !== 'custom' || settings.custom_capabilities?.tools === true;
+}
+
 function renderStatus() {
+  const capabilities = byId('provider-capabilities');
+  const currentModel = settings.model;
+  capabilities.hidden = !connected || !currentModel;
+  capabilities.textContent = [
+    currentModel, 'Чат',
+    toolModels.has(currentModel) ? 'Инструменты доступны' : 'Функции API недоступны',
+    visionModels.has(currentModel) ? 'Изображения доступны' : 'Изображения недоступны',
+  ].join(' · ');
+
   byId('workspace-name').textContent = settings.workspace ? workspaceName() : 'Выбрать рабочую папку';
   byId('workspace-button').title = settings.workspace || 'Выбрать рабочую папку';
   const connectIndicator = byId('connect-indicator');
@@ -150,6 +169,7 @@ function renderStatus() {
   const agentStatus = byId('agent-status');
   const status = active() ? (cancelling ? 'Остановка агента' : 'Агент работает') : (run ? statusLabels[run.status] ?? run.status : 'Готов к работе');
   if (agentStatus.textContent !== status) agentStatus.textContent = status;
+  byId('inspector-requests').textContent = typeof run?.api_requests === 'number' ? format.format(run.api_requests) : '–';
   byId('inspector-tokens').textContent = typeof run?.tokens === 'number' ? format.format(run.tokens) : '–';
   byId('workspace-hint').textContent = modeField.value === 'chat' ? 'Чат без инструментов' : settings.workspace ? settings.workspace : 'Для работы с файлами выберите папку';
   byId('workspace-hint').title = byId('workspace-hint').textContent ?? '';
@@ -159,7 +179,7 @@ function renderStatus() {
   modelField.disabled = !connected || active();
   updateKeyPicker(connected && settings.source === 'studio' && modeField.value !== 'computer', active());
   modeField.disabled = active();
-  const isAgent = modeField.value === 'agent';
+  const isAgent = modeField.value === 'agent' && allowsAgentTools();
   const readonly = settings.permission_profile === 'read_only';
   byId('composer-permissions').hidden = !isAgent;
   const target = computerTarget();
@@ -443,6 +463,11 @@ function syncProvider(source: Source) {
   customBaseField.disabled = source !== 'custom';
   customBaseField.required = source === 'custom';
   customBaseField.value = settings.custom_base_url || '';
+  byId('custom-model-wrap').hidden = source !== 'custom';
+  const existing = settings.source === 'custom';
+  customModelField.value = existing ? settings.model : '';
+  customToolsField.checked = existing && Boolean(settings.custom_capabilities?.tools);
+  customVisionField.checked = existing && Boolean(settings.custom_capabilities?.vision);
   keyField.value = '';
   scopeField.value = settings.scope || fallback.scope;
   byId('reasoning-wrap').hidden = source !== 'studio';
@@ -489,14 +514,18 @@ async function connect(source: Source) {
   connecting = true;
   const submit = byId<HTMLButtonElement>('connect');
   submit.disabled = true;
-  showNotice('provider-message', 'Проверяю подключение и список моделей…');
+  showNotice('provider-message', 'Проверяю подключение…');
   const scope = source === 'developers' ? scopeField.value : fallback.scope;
   const customBaseUrl = source === 'custom' ? customBaseField.value.trim() : undefined;
+  const customModel = source === 'custom' ? customModelField.value.trim() : undefined;
+  const customCapabilities = source === 'custom' ? { tools: customToolsField.checked, vision: customVisionField.checked } : undefined;
   try {
-    const reply = await invoke<{ models: string[]; recommended: string; vision_models?: string[] }>('connect', { source, key, scope, customBaseUrl });
+    const reply = await invoke<Pick<Boot, 'settings' | 'vision_models' | 'tool_models'> & { models: string[] }>('connect', { source, key, scope, customBaseUrl, customModel, customCapabilities });
     models = reply.models;
     visionModels = new Set(reply.vision_models);
-    settings = { ...settings, source, model: reply.recommended, scope, custom_base_url: customBaseUrl ?? settings.custom_base_url };
+    toolModels = new Set(reply.tool_models);
+    settings = reply.settings;
+    syncProvider(source === 'mock' ? 'studio' : source);
     connected = true;
     keyField.value = '';
     renderModels();
@@ -651,7 +680,7 @@ async function startRun(resumeId?: string, continuation: Continuation = {}) {
   const files = resumeId ? [] : attachments;
   const images = files.flatMap((file) => 'image' in file ? [file.image] : []);
   if (images.length && !visionModels.has(settings.model)) {
-    showNotice('composer-notice', 'Выберите модель AI Studio с пометкой «изображения»', true);
+    showNotice('composer-notice', 'Выберите модель с пометкой «изображения»', true);
     modelField.focus();
     return;
   }
@@ -666,15 +695,15 @@ async function startRun(resumeId?: string, continuation: Continuation = {}) {
   showNotice('resume-message', '');
   const submitResume = resumeForm.querySelector<HTMLButtonElement>('[type=submit]')!;
   const studioKeyId = !resumeId ? chosenStudioKey() : undefined;
-  const externalTools = mode === 'agent' && settings.permission_profile !== 'read_only';
+  const externalTools = mode === 'agent' && allowsAgentTools() && settings.permission_profile !== 'read_only';
   const useComputer = externalTools && Boolean(computerTarget()) && (resumeId ? resumeComputer.checked : allowComputer.checked);
   const useBrowser = externalTools && (resumeId ? resumeBrowser.checked : allowBrowser.checked);
   const useMcp = externalTools && (resumeId ? resumeMcp.checked : allowMcp.checked);
   const selectedOrigin = (resumeId ? resumeOrigin : browserOrigin).value.trim();
   const access = {
-    allowChecks: mode === 'agent' && (resumeId ? resumeChecks.checked : allowChecks.checked),
-    allowCommands: mode === 'agent' && (resumeId ? resumeCommands.checked : allowCommands.checked),
-    allowGitWrite: mode === 'agent' && (resumeId ? resumeGit.checked : allowGitWrite.checked),
+    allowChecks: externalTools && (resumeId ? resumeChecks.checked : allowChecks.checked),
+    allowCommands: externalTools && (resumeId ? resumeCommands.checked : allowCommands.checked),
+    allowGitWrite: externalTools && (resumeId ? resumeGit.checked : allowGitWrite.checked),
   };
   if (resumeId) submitResume.disabled = true;
   starting = true;
@@ -1215,6 +1244,7 @@ async function init() {
     connected = boot.connected;
     models = boot.models ?? [];
     visionModels = new Set(boot.vision_models);
+    toolModels = new Set(boot.tool_models);
     renderModels();
     renderStatus();
   });
@@ -1235,6 +1265,7 @@ async function init() {
     connected = boot.connected;
     models = boot.models ?? [];
     visionModels = new Set(boot.vision_models);
+    toolModels = new Set(boot.tool_models);
     runs = boot.runs;
     activeId = runs.find((run) => run.status === 'running')?.id;
     renderModels();

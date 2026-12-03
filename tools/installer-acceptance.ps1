@@ -5,6 +5,7 @@
   [switch]$Phase4,
   [switch]$Office,
   [string]$UpgradeFrom,
+  [switch]$ProviderUpgrade,
   [string]$Screenshots = (Join-Path (Split-Path $PSScriptRoot) 'docs/screenshots')
 )
 $ErrorActionPreference = 'Stop'
@@ -32,6 +33,7 @@ try {
     if ($Phase4) { $desktopOptions += '--phase4' }
     if ($Office) { $desktopOptions += '--office' }
     if ($UpgradeFrom) { $desktopOptions += @('--upgrade-to', $setup) }
+    if ($ProviderUpgrade) { $desktopOptions += '--provider-upgrade' }
     & node (Join-Path $PSScriptRoot 'desktop-acceptance.mjs') @desktopOptions
     if ($LASTEXITCODE -ne 0) { throw 'Установленное настольное приложение не прошло приёмку' }
   }

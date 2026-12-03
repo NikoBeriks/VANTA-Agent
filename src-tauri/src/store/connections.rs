@@ -32,6 +32,19 @@ impl Binding {
     }
 }
 
+#[derive(Deserialize, Serialize)]
+struct ModelProfile {
+    models: Vec<String>,
+    capabilities: CustomCapabilities,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum StoredModels {
+    Profile(ModelProfile),
+    Legacy(Vec<String>),
+}
+
 fn saved_settings(db: &Connection) -> Result<Option<(Settings, Vec<String>)>, String> {
     let row: Option<(String, String)> = db
         .query_row("SELECT settings, models FROM prefs WHERE id=1", [], |row| {
@@ -162,6 +175,7 @@ impl Store {
         settings.source = old.source;
         settings.scope = old.scope;
         settings.custom_base_url = old.custom_base_url;
+        settings.custom_capabilities = old.custom_capabilities;
         let settings = serde_json::to_string(&settings).map_err(local_error)?;
         tx.execute(
             "INSERT INTO prefs VALUES (1,?1,'[]',NULL) ON CONFLICT(id) DO UPDATE SET settings=excluded.settings",
@@ -201,7 +215,11 @@ impl Store {
                     binding.source,
                     binding.endpoint,
                     binding.scope,
-                    serde_json::to_string(models).map_err(local_error)?,
+                    serde_json::to_string(&ModelProfile {
+                        models: models.to_vec(),
+                        capabilities: settings.custom_capabilities,
+                    })
+                    .map_err(local_error)?,
                     crypt(key.as_bytes(), true)?
                 ],
             )
@@ -239,8 +257,20 @@ impl Store {
                 .map_err(local_error)?,
             None => None,
         };
-        let models: Vec<String> =
-            serde_json::from_str(&raw.ok_or(reconnect)?).map_err(local_error)?;
+        let models = match serde_json::from_str(&raw.ok_or(reconnect)?).map_err(local_error)? {
+            StoredModels::Profile(profile) => {
+                if settings.source == Source::Custom {
+                    settings.custom_capabilities = profile.capabilities;
+                }
+                profile.models
+            }
+            StoredModels::Legacy(models) => {
+                if settings.source == Source::Custom {
+                    settings.custom_capabilities = CustomCapabilities::default();
+                }
+                models
+            }
+        };
         if models.is_empty() {
             return Err(reconnect.into());
         }
@@ -251,6 +281,14 @@ impl Store {
 
     pub fn validate_custom_key(&self, settings: &Settings, key: &str) -> Result<(), String> {
         if settings.source == Source::Custom {
+            if settings.model.contains(key)
+                || settings
+                    .custom_base_url
+                    .as_deref()
+                    .is_some_and(|url| url.contains(key))
+            {
+                return Err("Модель и адрес API должны быть указаны отдельно от ключа".into());
+            }
             if let Some(binding) = Binding::from_settings(settings)? {
                 prevent_custom_key_reuse(&self.connection()?, &binding, key)?;
             }

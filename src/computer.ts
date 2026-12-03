@@ -41,7 +41,7 @@ function updateControls() {
   refresh.disabled = busy;
   if (analyzeButton) {
     analyzeButton.disabled = busy || !previewUrl || !visionAvailable();
-    analyzeButton.title = visionAvailable() ? '' : 'Выберите модель AI Studio с пометкой «изображения»';
+    analyzeButton.title = visionAvailable() ? '' : 'Выберите модель с пометкой «изображения»';
   }
   if (attachSnapshot) attachSnapshot.disabled = busy || !previewUrl;
   if (captureWindowButton) captureWindowButton.disabled = busy || !selected || !monitors.length;
@@ -265,7 +265,7 @@ export function initComputer(onDelegate: (title: string, image?: VisionInput) =>
     screenshot.hidden = false;
     message('Снимок выбранного окна готов (1:1 область)');
   }));
-  analyzeButton = button('Отправить снимок в AI Studio', 'eye');
+  analyzeButton = button('Отправить снимок на анализ', 'eye');
   analyzeButton.id = 'computer-analyze-snapshot';
   analyzeButton.disabled = true;
   attachSnapshot = button('Вложить снимок в задачу', 'file');

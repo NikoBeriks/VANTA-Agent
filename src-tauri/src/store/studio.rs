@@ -347,6 +347,7 @@ impl Store {
             Some(settings.scope.clone()),
             settings.custom_base_url.clone(),
         )
+        .map(|provider| provider.with_custom_capabilities(settings.custom_capabilities))
     }
 
     pub fn studio_key_provider(

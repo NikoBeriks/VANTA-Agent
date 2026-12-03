@@ -1,6 +1,9 @@
 use crate::{
     agent::Mode,
-    provider::{custom_endpoint, Options, Source, DEVELOPERS_BASE},
+    provider::{
+        custom_endpoint, model_capabilities, CustomCapabilities, ModelInfo, Options, Source,
+        DEVELOPERS_BASE,
+    },
     workspace::Change,
 };
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
@@ -46,6 +49,7 @@ pub struct Settings {
     pub extra_dirs: Vec<String>,
     pub instructions: String,
     pub custom_base_url: Option<String>,
+    pub custom_capabilities: CustomCapabilities,
     #[serde(default = "default_max_steps")]
     pub max_steps: u32,
     #[serde(default = "default_token_limit")]
@@ -68,10 +72,30 @@ impl Default for Settings {
             extra_dirs: Vec::new(),
             instructions: String::new(),
             custom_base_url: None,
+            custom_capabilities: CustomCapabilities::default(),
             max_steps: default_max_steps(),
             token_limit: default_token_limit(),
             recent_workspaces: Vec::new(),
         }
+    }
+}
+
+impl Settings {
+    pub fn model_info(&self, id: &str) -> ModelInfo {
+        if self.source == Source::Custom && self.model == id {
+            self.custom_capabilities.model(id)
+        } else {
+            model_capabilities(self.source, id, true)
+        }
+    }
+
+    pub fn provider_identity(&self) -> (Source, String) {
+        let binding = match self.source {
+            Source::Custom => self.custom_base_url.clone().unwrap_or_default(),
+            Source::Developers => self.scope.clone(),
+            Source::Studio | Source::Mock => String::new(),
+        };
+        (self.source, binding)
     }
 }
 
@@ -105,6 +129,10 @@ pub struct Run {
     pub status: String,
     pub answer: String,
     pub tokens: Option<u64>,
+    #[serde(default)]
+    pub api_requests: u64,
+    #[serde(default)]
+    pub provider_identity: Option<(Source, String)>,
     #[serde(default)]
     pub estimated_tokens: u64,
     #[serde(default)]
@@ -161,6 +189,8 @@ impl Run {
             status: "running".into(),
             answer: String::new(),
             tokens: None,
+            api_requests: 0,
+            provider_identity: None,
             estimated_tokens: 0,
             studio_key_id: None,
             selected_skills: Vec::new(),
@@ -258,7 +288,7 @@ impl Run {
     }
 
     pub fn progress(&self) -> serde_json::Value {
-        serde_json::json!({"tokens":self.tokens,
+        serde_json::json!({"tokens":self.tokens, "api_requests":self.api_requests,
             "estimated_tokens":self.estimated_tokens,
             "tokens_used":self.tokens_used(),
             "tokens_remaining":self.token_limit.saturating_sub(self.tokens_used()),

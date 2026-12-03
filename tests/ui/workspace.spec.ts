@@ -132,7 +132,7 @@ test('vision composer previews images and requires an image-capable model', asyn
   await page.locator('#model').selectOption('text-model');
   await page.locator('#task').fill('Describe the color');
   await page.locator('#start').click();
-  await expect(page.locator('#composer-notice')).toContainText('модель AI Studio с пометкой');
+  await expect(page.locator('#composer-notice')).toContainText('модель с пометкой');
   await page.locator('#model').selectOption({ label: 'test-model · изображения' });
   await page.locator('#start').click();
   await expect(page.locator('#feed')).toContainText('Тестовый результат');

@@ -21,7 +21,9 @@ use giga_harness::{
         subagent_runtime::{SubagentProfile, SubagentRuntime},
         workflow_engine::{self, WorkflowDefinition, WorkflowEngine, WorkflowLogEntry, WorkflowRunState},
     },
-    provider::{custom_endpoint, ModelInfo, Provider, Source},
+    provider::{
+        custom_endpoint, validate_model_name, CustomCapabilities, ModelInfo, Provider, Source,
+    },
     store::{self, PermissionProfile, Run, Settings, Store, StudioKeyProfile},
     vision::{ImageInput, Images},
     workspace::{GitFileDiff, Workspace},
@@ -62,12 +64,15 @@ struct Boot {
     connected: bool,
     models: Vec<String>,
     vision_models: Vec<String>,
+    tool_models: Vec<String>,
 }
 #[derive(Serialize)]
 struct Connected {
     models: Vec<String>,
     recommended: String,
+    settings: Settings,
     vision_models: Vec<String>,
+    tool_models: Vec<String>,
 }
 
 struct ConnectionChange(Arc<Mutex<Session>>);
@@ -98,13 +103,15 @@ impl Drop for ConnectionChange {
 #[tauri::command]
 fn bootstrap(state: State<'_, Desktop>) -> Result<Boot, String> {
     let (settings, models, connected) = state.store.settings()?;
-    let vision_models = vision_models(settings.source, &models);
+    let vision_models = vision_models(&settings, &models);
+    let tool_models = tool_models(&settings, &models);
     Ok(Boot {
         settings,
         runs: state.store.recent_views()?,
         connected,
         models,
         vision_models,
+        tool_models,
     })
 }
 
@@ -114,6 +121,8 @@ async fn connect(
     key: String,
     scope: Option<String>,
     custom_base_url: Option<String>,
+    custom_model: Option<String>,
+    custom_capabilities: Option<CustomCapabilities>,
     state: State<'_, Desktop>,
 ) -> Result<Connected, String> {
     let _change = ConnectionChange::begin(&state)?;
@@ -136,6 +145,11 @@ async fn connect(
         let (saved, _, _) = state.store.settings()?;
         (None, models, saved.model)
     } else {
+        if source == Source::Custom {
+            settings.model =
+                validate_model_name(custom_model.as_deref().unwrap_or_default())?.into();
+            settings.custom_capabilities = custom_capabilities.unwrap_or_default();
+        }
         state.store.validate_custom_key(&settings, key)?;
         let (provider, models) = if source == Source::Studio {
             let client = state.store.studio_key_provider(None, Some(key.to_owned()))?;
@@ -146,8 +160,14 @@ async fn connect(
                 key.to_owned(),
                 Some(settings.scope.clone()),
                 settings.custom_base_url.clone(),
-            )?;
-            let models = client.models().await?;
+            )?
+            .with_custom_capabilities(settings.custom_capabilities);
+            let models = if source == Source::Custom {
+                client.validate_custom_model(&settings.model).await?;
+                vec![settings.model.clone()]
+            } else {
+                client.models().await?
+            };
             (Some(client), models)
         };
         let recommended = models.first().ok_or("Провайдер вернул пустой список моделей")?.clone();
@@ -157,30 +177,49 @@ async fn connect(
         (provider, models, recommended)
     };
     state.session.lock().map_err(|e| e.to_string())?.provider = provider;
+    let (settings, _, _) = state.store.settings()?;
     Ok(Connected {
-        vision_models: vision_models(source, &models),
+        vision_models: vision_models(&settings, &models),
+        tool_models: tool_models(&settings, &models),
+        settings,
         models,
         recommended,
     })
 }
 
-fn vision_models(source: Source, models: &[String]) -> Vec<String> {
-    models.iter().filter(|model| {
-        source == Source::Studio && giga_harness::provider::studio_snapshot_model(model)
-    }).cloned().collect()
+fn vision_models(settings: &Settings, models: &[String]) -> Vec<String> {
+    models
+        .iter()
+        .filter(|model| settings.model_info(model).supports_vision)
+        .cloned()
+        .collect()
 }
 
-fn validate_image_model(settings: &Settings, models: &[String], connected: bool) -> Result<(), String> {
-    if connected && settings.source == Source::Studio && models.contains(&settings.model)
-        && giga_harness::provider::studio_snapshot_model(&settings.model)
+fn tool_models(settings: &Settings, models: &[String]) -> Vec<String> {
+    models
+        .iter()
+        .filter(|model| settings.model_info(model).supports_tools)
+        .cloned()
+        .collect()
+}
+
+fn validate_image_model(
+    settings: &Settings,
+    models: &[String],
+    connected: bool,
+) -> Result<(), String> {
+    if connected
+        && models.contains(&settings.model)
+        && settings.model_info(&settings.model).supports_vision
     {
         return Ok(());
     }
-    Err("Выберите доступную модель AI Studio с поддержкой изображений".into())
+    Err("Выберите подключённую модель с поддержкой изображений".into())
 }
 
 fn confirm_image_transfer(
     window: &tauri::WebviewWindow,
+    provider: &str,
     model: &str,
     count: usize,
     task: bool,
@@ -191,13 +230,20 @@ fn confirm_image_transfer(
 
     let scope = if task { "в запросах этой задачи" } else { "в запросе анализа снимка" };
     let prompt = format!(
-        "Отправить изображения ({count}) в AI Studio — {model} {scope}?\n\nПроверьте предпросмотр. Все видимые на изображениях данные будут переданы внешнему API."
+        "Отправить изображения ({count}) в {provider} — {model} {scope}?\n\nПроверьте предпросмотр. Все видимые на изображениях данные будут переданы внешнему API."
     );
     let text: Vec<_> = prompt.encode_utf16().chain([0]).collect();
     let title: Vec<_> = "Giga Harness · Передача изображений".encode_utf16().chain([0]).collect();
     let owner = window.hwnd().map_err(|_| "Окно подтверждения недоступно")?;
     // The UTF-16 buffers and owner HWND remain valid for the modal call.
-    let result = unsafe { MessageBoxW(owner.0, text.as_ptr(), title.as_ptr(), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) };
+    let result = unsafe {
+        MessageBoxW(
+            owner.0,
+            text.as_ptr(),
+            title.as_ptr(),
+            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+        )
+    };
     if result == IDYES {
         Ok(())
     } else {
@@ -274,7 +320,7 @@ fn studio_key_remove(
 
 #[tauri::command]
 async fn model_catalog(state: State<'_, Desktop>) -> Result<Vec<ModelInfo>, String> {
-    let (settings, _, connected) = state.store.settings()?;
+    let (settings, models, connected) = state.store.settings()?;
     if !connected {
         return Err("Подключите провайдер и модель в настройках".into());
     }
@@ -284,6 +330,12 @@ async fn model_catalog(state: State<'_, Desktop>) -> Result<Vec<ModelInfo>, Stri
             .studio_key_provider(None, None)?
             .model_catalog()
             .await;
+    }
+    if settings.source == Source::Custom {
+        return Ok(models
+            .iter()
+            .map(|model| settings.model_info(model))
+            .collect());
     }
     let provider = {
         let session = state.session.lock().map_err(|e| e.to_string())?;
@@ -310,6 +362,7 @@ fn save_settings(mut settings: Settings, state: State<'_, Desktop>) -> Result<()
     settings.source = old.source;
     settings.scope = old.scope;
     settings.custom_base_url = old.custom_base_url;
+    settings.custom_capabilities = old.custom_capabilities;
     if settings.max_steps == 0 {
         settings.max_steps = store::default_max_steps();
     }
@@ -388,14 +441,21 @@ fn start_task(
         (Images::default(), None)
     } else {
         if resume_id.is_some() || matches!(mode, Mode::Worker | Mode::Computer) {
-            return Err("Изображения можно передать только при запуске новой задачи в Desktop".into());
+            return Err(
+                "Изображения можно передать только при запуске новой задачи в Desktop".into(),
+            );
         }
         let _consent = ConnectionChange::begin(&state)?;
         let (settings, models, connected) = store.settings()?;
         validate_image_model(&settings, &models, connected)?;
         let images = Images::prepare(input)?;
-        confirm_image_transfer(&window, &settings.model, images.len(), true)?;
-        (images, Some(settings.model))
+        let provider = settings
+            .custom_base_url
+            .as_deref()
+            .filter(|_| settings.source == Source::Custom)
+            .unwrap_or("AI Studio");
+        confirm_image_transfer(&window, provider, &settings.model, images.len(), true)?;
+        (images, Some((settings.provider_identity(), settings.model)))
     };
     let mut session = state.session.lock().map_err(|e| e.to_string())?;
     if session.connecting
@@ -406,9 +466,9 @@ fn start_task(
         return Err("Дождитесь завершения текущей операции".into());
     }
     let (settings, models, connected) = store.settings()?;
-    if let Some(model) = consented_model {
+    if let Some((provider, model)) = consented_model {
         validate_image_model(&settings, &models, connected)?;
-        if settings.model != model {
+        if settings.model != model || settings.provider_identity() != provider {
             return Err("Модель изменилась. Подтвердите отправку для новой модели".into());
         }
     }
@@ -425,6 +485,13 @@ fn start_task(
     let allow_computer = allow_computer.unwrap_or(false);
     let allow_browser = allow_browser.unwrap_or(false);
     let allow_mcp = allow_mcp.unwrap_or(false);
+    if settings.source == Source::Custom
+        && !settings.custom_capabilities.tools
+        && (allow_computer || allow_browser || allow_mcp || allow_checks
+            || allow_commands.unwrap_or(false) || allow_git_write.unwrap_or(false))
+    {
+        return Err("Инструменты выключены в профиле совместимого API".into());
+    }
     if (allow_computer || allow_browser || allow_mcp)
         && (mode != Mode::Agent || settings.permission_profile == PermissionProfile::ReadOnly)
     {
@@ -448,6 +515,10 @@ fn start_task(
         if previous.mode != mode
             || previous.workspace != settings.workspace
             || !previous.resumable()
+            || previous
+                .provider_identity
+                .as_ref()
+                .is_some_and(|identity| identity != &settings.provider_identity())
         {
             return Err("Эту задачу нельзя продолжить с текущими настройками".into());
         }
@@ -990,9 +1061,16 @@ async fn computer_analyze_snapshot(
     let (confirm, decision) = oneshot::channel();
     let owner = window.clone();
     let model = settings.model.clone();
-    window.run_on_main_thread(move || {
-        let _ = confirm.send(confirm_image_transfer(&owner, &model, 1, false));
-    }).map_err(|_| "Окно подтверждения недоступно")?;
+    let provider = if settings.source == Source::Custom {
+        settings.custom_base_url.clone().unwrap_or_default()
+    } else {
+        "AI Studio".into()
+    };
+    window
+        .run_on_main_thread(move || {
+            let _ = confirm.send(confirm_image_transfer(&owner, &provider, &model, 1, false));
+        })
+        .map_err(|_| "Окно подтверждения недоступно")?;
     decision.await.map_err(|_| "Окно подтверждения закрыто")??;
     let keys = state.store.redaction_keys()?;
     let question = agent::scrub_with_keys(question, &keys, 2048);
@@ -1412,10 +1490,7 @@ async fn orch_start_session(
 }
 
 #[tauri::command]
-async fn orch_pause_session(
-    session_id: String,
-    state: State<'_, Desktop>,
-) -> Result<(), String> {
+async fn orch_pause_session(session_id: String, state: State<'_, Desktop>) -> Result<(), String> {
     let orch = {
         let guard = state.session.lock().map_err(|_| "Session lock poisoned")?;
         guard.orch_instance.clone()
