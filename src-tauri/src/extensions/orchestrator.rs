@@ -478,7 +478,7 @@ impl GigaOrchestrator {
 
             let mut run = Run::new(task.to_string(), settings.mode_or_agent(), settings.workspace.clone());
             run.max_steps = settings.max_steps;
-            run.token_limit = config.total_token_budget.min(settings.token_limit.max(config.total_token_budget));
+            run.token_limit = config.total_token_budget.min(settings.token_limit);
             run.allow_checks = exec.allow_checks;
             run.allow_commands = exec.allow_commands;
             run.allow_git_write = exec.allow_git_write;
@@ -494,7 +494,7 @@ impl GigaOrchestrator {
             )
             .await;
 
-            let tokens = finished.tokens.unwrap_or(finished.estimated_tokens);
+            let tokens = finished.tokens_used();
 
             let session = OrchestratorSession {
                 session_id: session_id.clone(),
@@ -662,7 +662,6 @@ impl GigaOrchestrator {
                 let e_clone = execution.clone();
                 let p_clone = provider.clone();
                 let c_clone = cancel.child_token();
-                let isolate_writes = effective_parallel;
 
                 join_set.spawn(async move {
                     if let Err(e) = mgr.can_request(&node.id) {
@@ -702,8 +701,7 @@ impl GigaOrchestrator {
                         .unwrap();
                     let effective_profile =
                         min_profile(profile.permission_profile, s_clone.permission_profile);
-                    let needs_isolation = isolate_writes
-                        && profile.mode == Mode::Agent
+                    let needs_isolation = matches!(profile.mode, Mode::Agent | Mode::Worker)
                         && effective_profile != PermissionProfile::ReadOnly;
 
                     let iso = if needs_isolation {
@@ -743,7 +741,7 @@ impl GigaOrchestrator {
                                 hooks: Some(Arc::new(hooks.clone())),
                                 plugin_runtime: Some(Arc::new(plugins)),
                             },
-                            c_clone,
+                            c_clone.clone(),
                         )
                         .await;
 
@@ -762,7 +760,7 @@ impl GigaOrchestrator {
 
                     // Merge isolated workspace changes safely with lock & baseline hash check
                     if let (Some(mut iso_ws), Ok(ref sub_res)) = (iso, &res) {
-                        if sub_res.status == SubagentStatus::Completed
+                        if !c_clone.is_cancelled() && sub_res.status == SubagentStatus::Completed
                             && !sub_res.changed_files.is_empty()
                         {
                             if let Err(conflict) = iso_ws.merge_changes_back(

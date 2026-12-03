@@ -409,7 +409,7 @@ async fn scenario_h_hooks_block_forbidden_tool_in_agent_execution() {
     std::fs::create_dir_all(&ws).unwrap();
     std::fs::write(ws.join("answer.txt"), "bad\n").unwrap();
 
-    let store = Store::open(temp.path().join("giga.db")).unwrap();
+    let store = Store::open(temp.path().join("state.sqlite3")).unwrap();
     let hooks = Arc::new(HooksEngine::new(store.clone()).unwrap());
     hooks
         .save_rule(&HookRule {
@@ -433,8 +433,7 @@ async fn scenario_h_hooks_block_forbidden_tool_in_agent_execution() {
         .unwrap();
 
     let settings = mock_settings(&ws);
-    let mut exec = Execution::current_process(false).unwrap();
-    exec.hooks = Some(hooks.clone());
+    let exec = Execution::current_process(false).unwrap().with_local_extensions(&store).unwrap();
     let provider = Provider::new(Source::Mock, String::new(), None).unwrap();
     let run = Run::new("GIGA_FIXTURE_TEST".into(), giga_harness::agent::Mode::Agent, settings.workspace.clone());
     let finished = giga_harness::agent::execute(
@@ -452,6 +451,20 @@ async fn scenario_h_hooks_block_forbidden_tool_in_agent_execution() {
     assert!(finished.events.iter().any(|e| e.kind == "result" && e.text.contains("Заблокировано политикой")));
     let logs = hooks.list_logs(Some(&finished.id), 20).unwrap();
     assert!(logs.iter().any(|l| l.blocked));
+
+    let task_path = temp.path().join("task.json");
+    std::fs::write(&task_path, r#"{"task":"GIGA_FIXTURE_TEST"}"#).unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_giga-worker"))
+        .args(["run", task_path.to_str().unwrap(), "--mock", "--workspace", ws.to_str().unwrap()])
+        .env("GIGA_HARNESS_PROFILE", temp.path())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(std::fs::read_to_string(ws.join("answer.txt")).unwrap(), "bad\n");
+    let worker: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let id = worker["id"].as_str().unwrap();
+    assert!(hooks.list_logs(Some(id), 20).unwrap().iter().any(|log| log.blocked));
+
 }
 
 #[tokio::test]

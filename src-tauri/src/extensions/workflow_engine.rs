@@ -923,11 +923,8 @@ impl WorkflowEngine {
     ) -> Result<WorkflowRunState, String> {
         validate_workflow_dag(def)?;
         if let Some((_existing_def, mut existing_state)) = self.load_run(instance_id)? {
-            // Reset any 'running' steps from a crash back to 'pending' for checkpoint recovery
-            for cp in existing_state.checkpoints.values_mut() {
-                if cp.status == StepStatus::Running {
-                    cp.status = StepStatus::Pending;
-                }
+            if existing_state.checkpoints.values().any(|cp| cp.status == StepStatus::Running) {
+                return Err("У незавершённых шагов нет контрольной точки. Сверьте изменения в рабочей папке перед новым запуском.".into());
             }
             existing_state.status = WorkflowStatus::Running;
             existing_state.updated_at = now_epoch();
@@ -1132,13 +1129,16 @@ impl WorkflowEngine {
                     let mut attempts = 0u32;
                     let max_attempts = step.max_retries.saturating_add(1);
                     let mut last_err = None;
-                    while attempts < max_attempts {
+                    let mut tokens_used = 0u64;
+                    while attempts < max_attempts && !child_cancel.is_cancelled() {
                         attempts += 1;
                         match exec(input.clone(), child_cancel.clone()).await {
                             Ok(out) if out.ok => {
-                                return (step, attempts, Ok(out), started.elapsed().as_millis() as u64);
+                                tokens_used = tokens_used.saturating_add(out.tokens_used);
+                                return (step, attempts, tokens_used, Ok(out), started.elapsed().as_millis() as u64);
                             }
                             Ok(out) => {
+                                tokens_used = tokens_used.saturating_add(out.tokens_used);
                                 last_err = Some(out.summary);
                             }
                             Err(e) => {
@@ -1149,6 +1149,7 @@ impl WorkflowEngine {
                     (
                         step,
                         attempts,
+                        tokens_used,
                         Err(last_err.unwrap_or_else(|| "Неизвестная ошибка шага".into())),
                         started.elapsed().as_millis() as u64,
                     )
@@ -1157,16 +1158,16 @@ impl WorkflowEngine {
 
             let mut fatal_failure = false;
             while let Some(joined) = join_set.join_next().await {
-                let (step, attempts, res, elapsed_ms) = joined.map_err(|e| e.to_string())?;
+                let (step, attempts, tokens_used, res, elapsed_ms) = joined.map_err(|e| e.to_string())?;
                 let cp = state.checkpoints.get_mut(&step.id).unwrap();
                 cp.attempts += attempts;
+                cp.tokens_used = cp.tokens_used.saturating_add(tokens_used);
+                state.tokens_used = state.tokens_used.saturating_add(tokens_used);
                 cp.updated_at = now_epoch();
                 match res {
                     Ok(out) => {
                         cp.status = StepStatus::Completed;
-                        cp.tokens_used += out.tokens_used;
                         cp.output = Some(out.summary.clone());
-                        state.tokens_used += out.tokens_used;
                         self.log(
                             instance_id,
                             Some(&step.id),
@@ -1174,6 +1175,7 @@ impl WorkflowEngine {
                             &format!("Шаг завершён за {elapsed_ms} мс ({} токенов)", out.tokens_used),
                         );
                     }
+                    Err(_) if cancel.is_cancelled() => cp.status = StepStatus::Pending,
                     Err(err) => {
                         cp.status = StepStatus::Failed;
                         cp.error = Some(err.clone());
@@ -1189,10 +1191,11 @@ impl WorkflowEngine {
                         }
                     }
                 }
+                state.updated_at = now_epoch();
+                self.save_run(def, &state)?;
             }
 
-            state.updated_at = now_epoch();
-            if fatal_failure {
+            if fatal_failure && !cancel.is_cancelled() {
                 state.status = WorkflowStatus::Failed;
                 self.save_run(def, &state)?;
                 return Ok(state);
@@ -1244,17 +1247,19 @@ impl WorkflowEngine {
         let mut wf_settings = settings.clone();
         wf_settings.permission_profile = min_profile(def.permission_profile, settings.permission_profile);
         let parallel = def.max_parallel > 1;
+        let previous = self.load_run(instance_id)?.map(|(_, state)| state);
+        let spent = previous.as_ref().map_or(0, |state| state.tokens_used);
         let budget_mgr = Arc::new(ApiBudgetManager::new(ApiBudgetConfig {
-            total_token_budget: def.max_tokens.min(settings.token_limit.max(def.max_tokens)),
+            total_token_budget: def.max_tokens.min(settings.token_limit).saturating_sub(spent),
             max_concurrency: if parallel { def.max_parallel.clamp(1, 4) } else { 1 },
             rpm_limit: 20,
             ..ApiBudgetConfig::default()
         }));
         for step in &def.steps {
-            let _ = budget_mgr.allocate_subagent_budget(
-                &step.id,
-                step.token_budget.unwrap_or(def.max_tokens),
-            );
+            let spent = previous.as_ref().and_then(|state| state.checkpoints.get(&step.id))
+                .map_or(0, |checkpoint| checkpoint.tokens_used);
+            let limit = step.token_budget.unwrap_or(def.max_tokens).saturating_sub(spent);
+            let _ = budget_mgr.allocate_subagent_budget(&step.id, limit);
         }
 
         let base_execution = execution.clone();
@@ -1280,8 +1285,7 @@ impl WorkflowEngine {
                 }
                 let effective_profile =
                     min_profile(profile.permission_profile, s_clone.permission_profile);
-                let isolate = parallel
-                    && profile.mode == Mode::Agent
+                let isolate = matches!(profile.mode, Mode::Agent | Mode::Worker)
                     && effective_profile != PermissionProfile::ReadOnly;
                 let iso = if isolate {
                     Some(IsolatedWorkspace::create_temp_copy(Path::new(&s_clone.workspace))?)
@@ -1321,12 +1325,12 @@ impl WorkflowEngine {
                             hooks: Some(hooks),
                             plugin_runtime: Some(plugins),
                         },
-                        step_cancel,
+                        step_cancel.clone(),
                     )
                     .await?;
 
                 if let Some(mut iso_ws) = iso {
-                    if res.status == SubagentStatus::Completed && !res.changed_files.is_empty() {
+                    if !step_cancel.is_cancelled() && res.status == SubagentStatus::Completed && !res.changed_files.is_empty() {
                         let merge_res = iso_ws.merge_changes_back(
                             Path::new(&s_clone.workspace),
                             &res.changed_files,
@@ -1443,7 +1447,12 @@ mod tests {
             let b_calls_inner = b_calls_clone.clone();
             Box::pin(async move {
                 if input.step.id == "b" && b_calls_inner.fetch_add(1, Ordering::SeqCst) == 0 {
-                    return Err("Transient error in B".into());
+                    return Ok(StepExecutionOutput {
+                        ok: false,
+                        summary: "Transient error in B".into(),
+                        tokens_used: 40,
+                        artifacts: Value::Null,
+                    });
                 }
                 Ok(StepExecutionOutput {
                     ok: true,
@@ -1460,8 +1469,18 @@ mod tests {
             .unwrap();
 
         assert_eq!(state.status, WorkflowStatus::Completed);
-        assert_eq!(state.tokens_used, 1500);
+        assert_eq!(state.tokens_used, 1540);
+        assert_eq!(state.checkpoints["b"].tokens_used, 540);
         assert_eq!(state.checkpoints["b"].attempts, 2);
         assert_eq!(state.checkpoints["c"].status, StepStatus::Completed);
+
+        let mut interrupted = state;
+        interrupted.checkpoints.get_mut("c").unwrap().status = StepStatus::Running;
+        engine.save_run(&def, &interrupted).unwrap();
+        assert!(engine.start_or_resume("inst-1", &def, "Test DAG").is_err());
+        let (_, persisted) = engine.load_run("inst-1").unwrap().unwrap();
+        assert_eq!(persisted.checkpoints["a"].status, StepStatus::Completed);
+        assert_eq!(persisted.checkpoints["c"].status, StepStatus::Running);
+
     }
 }

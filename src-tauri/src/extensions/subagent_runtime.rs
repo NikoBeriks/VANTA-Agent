@@ -452,12 +452,26 @@ impl SubagentRuntime {
         sub_exec.allow_checks = allow_checks;
         sub_exec.allow_commands = allow_commands;
         sub_exec.allow_git_write = allow_git_write;
+        // An isolated copy only confines Workspace tools. External executables and
+        // inherited desktop connections can still affect the caller's project.
+        if req.workspace != parent_settings.workspace {
+            sub_exec.allow_checks = false;
+            sub_exec.allow_commands = false;
+            sub_exec.allow_git_write = false;
+        }
+        sub_exec.confirm = None;
+        sub_exec.computer = None;
+        sub_exec.browser = None;
+        sub_exec.mcp = None;
         sub_exec.extra_steps = None;
         sub_exec.extra_tokens = None;
         sub_exec.continuation_note = None;
         sub_exec.custom_system_prompt = Some(role_prompt);
-        sub_exec.allowed_tools = (!profile.allowed_tools.is_empty())
-            .then(|| profile.allowed_tools.iter().cloned().collect());
+        if !profile.allowed_tools.is_empty() {
+            sub_exec.allowed_tools = Some(profile.allowed_tools.iter()
+                .filter(|tool| parent_execution.allowed_tools.as_ref().is_none_or(|allowed| allowed.contains(*tool)))
+                .cloned().collect());
+        }
         sub_exec.bound_skills = profile.bound_skills.clone();
         if services.api_budget.is_some() {
             sub_exec.api_budget = services.api_budget;
@@ -488,7 +502,7 @@ impl SubagentRuntime {
         )
         .await;
 
-        let tokens_used = finished.tokens.unwrap_or(finished.estimated_tokens);
+        let tokens_used = finished.tokens_used();
         let status = if cancel.is_cancelled() || finished.status == "cancelled" {
             SubagentStatus::Cancelled
         } else if finished.stop_reason.as_deref() == Some("token_budget")

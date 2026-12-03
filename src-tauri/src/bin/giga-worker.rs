@@ -141,7 +141,9 @@ impl Worker {
             }
         };
         let mut execution =
-            match agent::Execution::current_process(self.allow_checks && run.allow_checks) {
+            match agent::Execution::current_process(self.allow_checks && run.allow_checks)
+                .and_then(|execution| execution.with_local_extensions(&self.store))
+            {
                 Ok(execution) => execution,
                 Err(error) => {
                     run.status = "error".into();

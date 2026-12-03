@@ -813,6 +813,14 @@ impl PluginRuntime {
     }
 
     pub fn registered_tools(&self, task_profile: PermissionProfile) -> Result<Vec<RegisteredPluginTool>, String> {
+        self.tools_for_execution(task_profile, true)
+    }
+
+    pub(crate) fn tools_for_execution(
+        &self,
+        task_profile: PermissionProfile,
+        allow_process: bool,
+    ) -> Result<Vec<RegisteredPluginTool>, String> {
         let mut out = Vec::new();
         for rec in self.list()? {
             if matches!(
@@ -821,20 +829,26 @@ impl PluginRuntime {
             ) {
                 continue;
             }
-            if task_profile == PermissionProfile::ReadOnly
-                && (rec.manifest.permissions.allow_fs_write || rec.manifest.permissions.allow_network)
+            let process = matches!(rec.manifest.entry_point, Some(PluginEntryPoint::StdioProcess { .. }));
+            let permissions = &rec.manifest.permissions;
+            let effective_profile = min_profile(permissions.profile, task_profile);
+            if (process && (!allow_process || !rec.operator_approved || task_profile == PermissionProfile::ReadOnly))
+                || (effective_profile == PermissionProfile::ReadOnly
+                    && (permissions.allow_fs_write || permissions.allow_network))
             {
                 continue;
             }
-            let effective_profile = min_profile(rec.manifest.permissions.profile, task_profile);
             for tool in &rec.manifest.tools {
+                if !permissions.allowed_tools.is_empty() && !permissions.allowed_tools.contains(&tool.name) {
+                    continue;
+                }
                 out.push(RegisteredPluginTool {
                     full_name: format!("plugin.{}.{}", rec.manifest.id, tool.name),
                     plugin_id: rec.manifest.id.clone(),
                     tool_name: tool.name.clone(),
                     description: tool.description.clone(),
                     parameters_schema: tool.parameters_schema.clone(),
-                    requires_approval: tool.requires_approval,
+                    requires_approval: process || tool.requires_approval,
                     effective_profile,
                 });
             }
@@ -850,8 +864,26 @@ impl PluginRuntime {
         task_profile: PermissionProfile,
         workspace: Option<PathBuf>,
     ) -> Result<PluginToolOutput, String> {
-        // Lazy activation on first call
+        self.invoke_agent_tool(plugin_id, tool_name, args, task_profile, workspace, true, None).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn invoke_agent_tool(
+        &self,
+        plugin_id: &str,
+        tool_name: &str,
+        args: Value,
+        task_profile: PermissionProfile,
+        workspace: Option<PathBuf>,
+        allow_process: bool,
+        cancel: Option<&tokio_util::sync::CancellationToken>,
+    ) -> Result<PluginToolOutput, String> {
         let rec = self.activate(plugin_id)?;
+        if matches!(rec.manifest.entry_point, Some(PluginEntryPoint::StdioProcess { .. }))
+            && (!allow_process || task_profile == PermissionProfile::ReadOnly)
+        {
+            return Err("Внешние процессы плагинов недоступны для этой задачи".into());
+        }
         let effective_profile = min_profile(rec.manifest.permissions.profile, task_profile);
         if effective_profile == PermissionProfile::ReadOnly
             && (rec.manifest.permissions.allow_fs_write || rec.manifest.permissions.allow_network)
@@ -881,9 +913,16 @@ impl PluginRuntime {
         }
 
         let started = Instant::now();
-        let result = self
-            .execute_tool_inner(&rec, &tool, args, workspace)
-            .await;
+        let invocation = self.execute_tool_inner(&rec, &tool, args, workspace);
+        let result = if let Some(cancel) = cancel {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => None,
+                result = invocation => Some(result),
+            }
+        } else {
+            Some(invocation.await)
+        };
         let duration_ms = started.elapsed().as_millis() as u64;
 
         {
@@ -894,7 +933,7 @@ impl PluginRuntime {
             }
         }
 
-        match result {
+        match result.ok_or("Вызов плагина отменён")? {
             Ok(output) => {
                 let _ = self.store.connection().map(|db| {
                     db.execute(

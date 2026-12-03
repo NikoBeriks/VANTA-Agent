@@ -1,5 +1,9 @@
 # Giga Harness · состояние проекта
 
+## 0.5.1 · Phase 5
+
+Ветка `audit/v0.6.0-rc1` продолжает `3f441c406a4c8ca33d31a13278a6cca3517d3871`, потомка `82f741c`. Коммит `52b401d` использован для сверки интеграции Extensions. Подтверждения и границы приёмки описаны в [отчёте Phase 5](docs/PHASE5_ACCEPTANCE.md).
+
 ## 0.4.0 RC · интеграция
 
 - В `integration/phase-4` интегрирован код Hydrogen из `4f61951`, `5952570` и `ce0b1cb` с адаптацией к 0.3.0. Отдельный worktree Phase 5 ведёт Antigravity.

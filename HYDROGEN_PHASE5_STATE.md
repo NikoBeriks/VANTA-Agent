@@ -1,5 +1,8 @@
 # HYDROGEN_PHASE5_STATE — Advanced Agent Infrastructure (0.5.0)
 
+Актуальная интеграция 0.5.1 описана в [отчёте Phase 5](docs/PHASE5_ACCEPTANCE.md). Ниже сохранена история разработки Hydrogen на исходной ветке.
+
+
 - **Ветка**: `feature/hydrogen-agent-infrastructure`
 - **Изолированный worktree**: `Giga-Harness-hydrogen-phase5`
 - **Базовый коммит**: `ce0b1cb` (коммиты Codex `4f61951`, `5952570`, `ce0b1cb` не изменялись; ветки `main` и `integration/phase-4` не затрагивались)

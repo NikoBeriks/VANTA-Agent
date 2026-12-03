@@ -491,13 +491,11 @@ fn start_task(
     };
     let mut execution = agent::Execution::current_process(
         allow_checks && settings.permission_profile != PermissionProfile::ReadOnly,
-    )?;
+    )?.with_local_extensions(&store)?;
     execution.extra_steps = extra_steps;
     execution.extra_tokens = extra_tokens;
     execution.continuation_note = continuation_note;
     execution.images = images;
-    execution.hooks = HooksEngine::new(store.clone()).ok().map(Arc::new);
-    execution.plugin_runtime = PluginRuntime::new(store.clone()).ok().map(Arc::new);
     if allow_computer {
         execution.computer = Some(
             session

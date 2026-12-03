@@ -78,6 +78,12 @@ pub struct Execution {
 }
 
 impl Execution {
+    pub fn with_local_extensions(mut self, store: &Store) -> Result<Self, String> {
+        self.hooks = Some(Arc::new(HooksEngine::new(store.clone())?));
+        self.plugin_runtime = Some(Arc::new(PluginRuntime::new(store.clone())?));
+        Ok(self)
+    }
+
     pub fn current_process(allow_checks: bool) -> Result<Self, String> {
         Ok(Self {
             allow_checks,
@@ -867,10 +873,16 @@ async fn drive(
             ));
         }
     }
+    let plugin_profile = if readonly {
+        PermissionProfile::ReadOnly
+    } else {
+        settings.permission_profile
+    };
+    let process_plugins = !readonly && run.mode == Mode::Agent && execution.confirm.is_some();
     let has_plugins = execution
         .plugin_runtime
         .as_ref()
-        .and_then(|rt| rt.registered_tools(settings.permission_profile).ok())
+        .and_then(|rt| rt.tools_for_execution(plugin_profile, process_plugins).ok())
         .is_some_and(|tools| !tools.is_empty());
     let enabled = |name: &str| {
         if !tool_allowed_by_profile(name, execution.allowed_tools.as_ref()) {
@@ -973,7 +985,7 @@ async fn drive(
     let mut allowed_for_run = HashSet::<String>::new();
     let mut malformed = 0;
     let mut warned_steps = false;
-    let worker_budget = (run.mode == Mode::Worker && execution.api_budget.is_none()).then(|| {
+    let local_budget = execution.api_budget.is_none().then(|| {
         (
             Arc::new(ApiBudgetManager::new(ApiBudgetConfig {
                 total_token_budget: run.token_limit.saturating_sub(run.tokens_used()),
@@ -982,7 +994,7 @@ async fn drive(
             run.id.clone(),
         )
     });
-    let shared_budget = execution.api_budget.as_ref().or(worker_budget.as_ref());
+    let shared_budget = execution.api_budget.as_ref().or(local_budget.as_ref());
     let mut warned_tokens = false;
     loop {
         if cancel.is_cancelled() {
@@ -1078,6 +1090,7 @@ async fn drive(
         });
         let tools = if chat { &[][..] } else { &native_tools };
         let outcome = tokio::select! {
+            biased;
             _ = cancel.cancelled() => Err("Задача остановлена".into()),
             _ = tokio::time::sleep_until(deadline) => Err(paused(run, "time_limit", "Время выполнения истекло. Вы можете продолжить задачу.")),
             result = provider.complete_with_mode(
@@ -1089,7 +1102,7 @@ async fn drive(
                 .estimated_tokens
                 .saturating_add(prompt_tokens.saturating_mul(budget.sent()));
             if budget.rejected() && !cancel.is_cancelled() && run.stop_reason.is_none() {
-                let reason = if worker_budget.is_some() {
+                let reason = if local_budget.is_some() {
                     "token_limit"
                 } else {
                     "token_budget"
@@ -1674,15 +1687,14 @@ async fn run_plugin_tool(
         .get("action")
         .and_then(Value::as_str)
         .unwrap_or("list");
-    let tools = runtime.registered_tools(settings.permission_profile)?;
+    let profile = if readonly { PermissionProfile::ReadOnly } else { settings.permission_profile };
+    let process_plugins = !readonly && mode == Mode::Agent && execution.confirm.is_some();
+    let tools = runtime.tools_for_execution(profile, process_plugins)?;
     if action == "list" {
         return serde_json::to_string(&tools).map_err(|e| e.to_string());
     }
     if action != "call" {
         return Err("Для plugin доступны действия list и call".into());
-    }
-    if mode != Mode::Agent && mode != Mode::Worker && readonly {
-        return Err("Вызов инструментов плагинов недоступен в режиме только чтения".into());
     }
     let plugin_id = call
         .args
@@ -1712,7 +1724,7 @@ async fn run_plugin_tool(
             ConfirmRequest {
                 tool: "plugin".into(),
                 summary: format!("Выполнить инструмент плагина {plugin_id}.{name}"),
-                risk: Some("Плагин выполнит изолированное действие в песочнице".into()),
+                risk: Some("Внешний процесс может использовать права вашей учётной записи".into()),
                 details: json!({
                     "plugin_id": plugin_id,
                     "name": name,
@@ -1724,7 +1736,7 @@ async fn run_plugin_tool(
     }
     let ws = (!settings.workspace.trim().is_empty()).then(|| PathBuf::from(&settings.workspace));
     let out = runtime
-        .invoke_tool(plugin_id, name, args, settings.permission_profile, ws)
+        .invoke_agent_tool(plugin_id, name, args, profile, ws, process_plugins && reg.requires_approval, Some(cancel))
         .await?;
     serde_json::to_string(&out).map_err(|e| e.to_string())
 }

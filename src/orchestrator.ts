@@ -204,7 +204,7 @@ function renderSummary(cur?: OrchestratorSession) {
   }
   const done = cur.nodes.filter((n) => n.status === 'completed').length;
   const total = cur.nodes.length;
-  summary.textContent = `Статус: ${cur.status} · Прогресс: ${done}/${total} · Токены: ${cur.budget.total_tokens_used}/${cur.budget.total_token_budget} · Запросов: ${cur.budget.total_requests}`;
+  summary.textContent = `Статус: ${cur.status} · Прогресс: ${done}/${total} · Расход бюджета (данные и оценки): ${cur.budget.total_tokens_used}/${cur.budget.total_token_budget} · Запросов: ${cur.budget.total_requests}`;
 }
 
 function renderBody(cur?: OrchestratorSession) {
@@ -334,7 +334,7 @@ function renderBody(cur?: OrchestratorSession) {
           box('div', 'orch-card', [
             box('div', 'orch-card-head', [
               make('strong', '', `${wr.workflow_id}: ${wr.task.slice(0, 40)}`),
-              make('span', 'orch-badge', `${wr.status} · ${wr.tokens_used}/${wr.max_tokens} tok`),
+              make('span', 'orch-badge', `${wr.status} · расход ${wr.tokens_used}/${wr.max_tokens}`),
             ]),
             acts,
           ])
@@ -373,7 +373,7 @@ function renderBody(cur?: OrchestratorSession) {
           make('span', 'orch-badge', `${node.profile_id} · ${node.status}`),
         ]),
         box('div', 'orch-meta', [
-          make('span', '', `Токены: ${node.tokens_used}/${node.token_budget}`),
+          make('span', '', `Расход: ${node.tokens_used}/${node.token_budget}`),
           make('span', '', `Повторы: ${node.retries}`),
           make('span', '', node.depends_on.length ? `Зависит от: ${node.depends_on.join(', ')}` : 'Корневой узел'),
         ]),
