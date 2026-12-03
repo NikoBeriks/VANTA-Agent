@@ -4,7 +4,7 @@ import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promi
 import { createServer } from 'node:net';
 import { createServer as createHttpServer } from 'node:http';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import assert from 'node:assert/strict';
 import { promisify } from 'node:util';
 
@@ -14,6 +14,9 @@ const phase4 = process.argv.includes('--phase4');
 const phase3 = phase4 || process.argv.includes('--phase3');
 const measureFrost = process.argv.includes('--measure-frost');
 const office = process.argv.includes('--office');
+const upgradeOption = process.argv.indexOf('--upgrade-to');
+const upgradeTo = upgradeOption < 0 ? undefined : resolve(process.argv[upgradeOption + 1]);
+const upgradeMemory = 'Acceptance memory retained across install upgrade';
 const temporary = await mkdtemp(join(tmpdir(), 'giga-desktop-'));
 const profile = join(temporary, 'profile');
 const workspace = join(temporary, 'workspace');
@@ -363,7 +366,16 @@ try {
   const accent = await page.locator('html').evaluate((node) => getComputedStyle(node).getPropertyValue('--accent').trim());
   assert.equal(accent, '#c4a8f4');
   const phase4Result = phase4 ? await verifyFrost(page) : undefined;
+  const previousTaskId = await page.locator('[data-run-id]').filter({
+    hasText: 'GIGA_FIXTURE_TEST исправь тест в выбранной папке',
+  }).first().getAttribute('data-run-id');
+  if (upgradeTo) {
+    await page.evaluate((content) => window.__TAURI_INTERNALS__.invoke('save_memory', { content }), upgradeMemory);
+  }
   await close(first);
+  if (upgradeTo) {
+    await runFile(upgradeTo, ['/S', '/D=' + dirname(exe)], { windowsHide: true, timeout: 180_000 });
+  }
 
   const second = await start();
   await second.page.waitForFunction(() => document.querySelector('#model').value === 'giga-harness-mock');
@@ -373,10 +385,21 @@ try {
     assert.equal(await second.page.locator('#snow-intensity').inputValue(), '61');
   }
   await second.page.getByText('GIGA_FIXTURE_TEST исправь тест', {exact:false}).first().waitFor();
+  let upgrade;
+  if (upgradeTo) {
+    const persistedTaskId = await second.page.locator('[data-run-id]').filter({
+      hasText: 'GIGA_FIXTURE_TEST исправь тест в выбранной папке',
+    }).first().getAttribute('data-run-id');
+    assert(previousTaskId);
+    assert.equal(persistedTaskId, previousTaskId);
+    assert.equal(await second.page.evaluate(() => window.__TAURI_INTERNALS__.invoke('get_memory')), upgradeMemory);
+    assert.equal(await readFile(join(workspace, 'answer.txt'), 'utf8'), 'good\n');
+    upgrade = { history_id: previousTaskId, preferences: 'retained', project_memory: 'retained', project_file: 'retained' };
+  }
   const officeResult = office ? await verifyOffice(second.page) : undefined;
   await closeByWindowButton(second);
   assert.deepEqual(errors, []);
-  console.log(JSON.stringify({ status:'passed', startup_ms:first.startupMs, restart_ms:second.startupMs, window_controls:'passed', screenshots, phase3:phase3Result, phase4:phase4Result, office:officeResult }));
+  console.log(JSON.stringify({ status:'passed', startup_ms:first.startupMs, restart_ms:second.startupMs, window_controls:'passed', screenshots, phase3:phase3Result, phase4:phase4Result, office:officeResult, upgrade }));
 } finally {
   for (const process of active) if (process.exitCode === null) process.kill();
   await rm(temporary, { recursive:true, force:true, maxRetries:8, retryDelay:400 });
