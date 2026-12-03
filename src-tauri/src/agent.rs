@@ -75,6 +75,7 @@ pub struct Execution {
     pub api_budget: Option<(Arc<ApiBudgetManager>, String)>,
     pub hooks: Option<Arc<HooksEngine>>,
     pub plugin_runtime: Option<Arc<PluginRuntime>>,
+    pub office_enabled: bool,
 }
 
 impl Execution {
@@ -104,6 +105,7 @@ impl Execution {
             api_budget: None,
             hooks: None,
             plugin_runtime: None,
+            office_enabled: cfg!(windows),
         })
     }
 }
@@ -193,6 +195,10 @@ fn text_protocol(enabled: impl Fn(&str) -> bool) -> String {
             "browser",
             r#"{"tool":"browser","steps":[{"type":"navigate","path":"/"},{"type":"snapshot"}]}"#,
         ),
+        ("office", r#"{"tool":"office","action":"create|edit","path":"report.docx","content":{"format":"docx","paragraphs":["Текст"],"table":[["A","B"]]}}"#),
+        ("office", r#"{"tool":"office","action":"create|edit","path":"budget.xlsx","content":{"format":"xlsx","cells":[{"address":"A1","value":2},{"address":"B1","formula":"=SUM(A1:A5)"}]}}"#),
+        ("office", r#"{"tool":"office","action":"create|edit","path":"slides.pptx","content":{"format":"pptx","slides":[{"title":"Тема","body":"Описание"}]}}"#),
+        ("office", r#"{"tool":"office","action":"export_pdf","path":"report.docx","output":"report.pdf"}"#),
         ("mcp", r#"{"tool":"mcp","action":"list","server":"alias"}"#),
         (
             "plugin",
@@ -377,6 +383,7 @@ fn decode(text: &str) -> Result<Action, &'static str> {
         "browser" => &["steps"],
         "mcp" => &["action", "server", "name", "arguments"],
         "plugin" => &["action", "plugin_id", "name", "arguments"],
+        "office" => &["action", "path", "content", "output"],
         "skill" => &["action", "name"],
         "plan" => &["title", "status", "action"],
         "memory" => &["action", "text"],
@@ -889,7 +896,7 @@ async fn drive(
             return false;
         }
         match name {
-            "write" | "replace" | "move" | "mkdir" | "trash" => writable,
+            "write" | "replace" | "move" | "mkdir" | "trash" | "office" => writable && (name != "office" || execution.office_enabled),
             "check" => allow_checks,
             "terminal" => allow_commands,
             "git_branch" | "git_commit" | "git_restore" => allow_git_write,
@@ -1179,6 +1186,11 @@ async fn drive(
                     .or_else(|| call.args.get("to"))
                     .and_then(Value::as_str)
                     .map(str::to_owned);
+                let office_output = if call.tool == "office" {
+                    call.args.get("output").and_then(Value::as_str).map(str::to_owned)
+                } else {
+                    None
+                };
                 let effective_tool_key = if call.tool == "git"
                     && matches!(
                         call.args.get("action").and_then(Value::as_str),
@@ -1208,6 +1220,7 @@ async fn drive(
                                 run_id: run.id.clone(),
                                 tool_name: Some(call.tool.clone()),
                                 file_path: file_arg.clone(),
+                                output_path: office_output.clone(),
                                 mode: Some(run.mode),
                                 payload: signature.clone(),
                                 permission_profile: settings.permission_profile,
@@ -1327,6 +1340,9 @@ async fn drive(
                         run_computer_tool(&call, execution, run.mode, readonly, cancel).await
                     }
                     "mcp" => run_mcp_tool(&call, execution, run.mode, readonly, cancel, keys).await,
+                    "office" if !execution.office_enabled => {
+                        Err("Office недоступен для этой задачи".into())
+                    }
                     "plugin" => {
                         run_plugin_tool(
                             &call,
@@ -1364,14 +1380,14 @@ async fn drive(
                     _ => {
                         let workspace = workspace.as_mut().unwrap();
                         let result = workspace
-                            .execute(&call, writable, &mut |changes| {
+                            .execute_cancellable(&call, writable, &mut |changes| {
                                 run.pending_changes = changes.to_vec();
                                 if let Err(error) = store.save_run(run) {
                                     run.pending_changes.clear();
                                     return Err(error);
                                 }
                                 Ok(())
-                            })
+                            }, cancel)
                             .await;
                         if result.is_err() && !run.pending_changes.is_empty() {
                             workspace.recover_pending(&run.pending_changes)?;
@@ -1400,7 +1416,7 @@ async fn drive(
                                 .await;
                             if matches!(
                                 call.tool.as_str(),
-                                "write" | "replace" | "move" | "trash" | "mkdir"
+                                "write" | "replace" | "move" | "trash" | "mkdir" | "office"
                             ) {
                                 let _ = hooks
                                     .dispatch(
@@ -1408,7 +1424,7 @@ async fn drive(
                                         &HookDispatchInput {
                                             run_id: run.id.clone(),
                                             tool_name: Some(call.tool.clone()),
-                                            file_path: file_arg.clone(),
+                                            file_path: office_output.clone().or_else(|| file_arg.clone()),
                                             mode: Some(run.mode),
                                             payload: clip(out_text, 500).to_owned(),
                                             permission_profile: settings.permission_profile,

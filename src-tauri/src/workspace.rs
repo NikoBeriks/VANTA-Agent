@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 
 #[path = "workspace/git.rs"]
 mod git_impl;
+#[path = "workspace/office.rs"]
+mod office;
 #[path = "workspace/paths.rs"]
 pub(crate) mod paths;
 
@@ -62,13 +64,14 @@ impl Call {
 #[serde(rename_all = "snake_case")]
 enum Entry {
     File(String),
+    Office(String),
     Directory,
 }
 
 impl Entry {
     fn bytes(&self) -> usize {
         match self {
-            Self::File(text) => text.len(),
+            Self::File(text) | Self::Office(text) => text.len(),
             Self::Directory => 0,
         }
     }
@@ -114,6 +117,16 @@ impl Workspace {
         write: bool,
         checkpoint: &mut Checkpoint<'_>,
     ) -> Result<String, String> {
+        self.execute_cancellable(call, write, checkpoint, &Default::default()).await
+    }
+
+    pub(crate) async fn execute_cancellable(
+        &mut self,
+        call: &Call,
+        write: bool,
+        checkpoint: &mut Checkpoint<'_>,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<String, String> {
         match call.tool.as_str() {
             "list" => self.scan(call, Scan::List),
             "find" => self.scan(call, Scan::Find),
@@ -121,10 +134,11 @@ impl Workspace {
             "read" => self.read(call),
             "skill" => self.skill(call),
             "git" => git_impl::inspect(&self.inner, call.text("action")?).await,
-            "write" | "replace" | "move" | "trash" | "mkdir" if !write => {
+            "write" | "replace" | "move" | "trash" | "mkdir" | "office" if !write => {
                 Err("Этот режим разрешает только чтение рабочей папки.".into())
             }
             "write" => self.write(call, false, checkpoint),
+            "office" => self.office(call, checkpoint, cancel).await,
             "replace" => self.write(call, true, checkpoint),
             "move" => self.move_file(call, checkpoint),
             "trash" => self.trash(call, checkpoint),
@@ -336,6 +350,9 @@ impl Workspace {
         checkpoint: &mut Checkpoint<'_>,
     ) -> Result<String, String> {
         let path = self.inner.resolve(call.text("path")?, false)?;
+        if office::binary_extension(&path.path).is_some() {
+            return Err("Для DOCX, XLSX, PPTX и PDF используйте инструмент Office.".into());
+        }
         let before = snapshot(&path.path)?;
         let next = if replace {
             let Some(Entry::File(existing)) = &before else {
@@ -519,8 +536,10 @@ impl Workspace {
         for change in changes {
             let path = RelativePath::parse(&change.path, false)?;
             for entry in [&change.before, &change.after].into_iter().flatten() {
-                if let Entry::File(text) = entry {
-                    paths::validate_text(text)?;
+                match entry {
+                    Entry::File(text) => paths::validate_text(text)?,
+                    Entry::Office(data) => { office::decode_artifact(Path::new(path.name()), data)?; }
+                    Entry::Directory => {}
                 }
             }
             if change.before == Some(Entry::Directory)
@@ -604,6 +623,9 @@ fn snapshot(path: &Path) -> Result<Option<Entry>, String> {
     match paths::kind(path)? {
         None => Ok(None),
         Some(paths::Kind::Directory) => Ok(Some(Entry::Directory)),
+        Some(paths::Kind::File) if office::binary_extension(path).is_some() => {
+            office::snapshot_file(path).map(|data| Some(Entry::Office(data)))
+        }
         Some(paths::Kind::File) => Ok(Some(Entry::File(read_text(path)?))),
     }
 }
@@ -613,7 +635,13 @@ fn apply(path: &Path, expected: &Option<Entry>, desired: &Option<Entry>) -> Resu
         return Err("Путь изменён другой операцией. Обновите содержимое и повторите.".into());
     }
     let outcome = match desired {
-        Some(Entry::File(text)) => return write_atomic(path, text, expected.is_some()),
+        Some(Entry::File(text)) => {
+            paths::validate_text(text)?;
+            return write_atomic(path, text.as_bytes(), expected.is_some());
+        }
+        Some(Entry::Office(data)) => {
+            return write_atomic(path, &office::decode_artifact(path, data)?, expected.is_some());
+        }
         Some(Entry::Directory) => fs::create_dir(path),
         None if *expected == Some(Entry::Directory) => fs::remove_dir(path),
         None if expected.is_some() => fs::remove_file(path),
@@ -622,8 +650,7 @@ fn apply(path: &Path, expected: &Option<Entry>, desired: &Option<Entry>) -> Resu
     outcome.map_err(safe_io)
 }
 
-fn write_atomic(path: &Path, text: &str, replace: bool) -> Result<(), String> {
-    paths::validate_text(text)?;
+fn write_atomic(path: &Path, bytes: &[u8], replace: bool) -> Result<(), String> {
     let parent = path
         .parent()
         .ok_or("У файла отсутствует родительская папка.")?;
@@ -638,7 +665,7 @@ fn write_atomic(path: &Path, text: &str, replace: bool) -> Result<(), String> {
             .set_permissions(permissions)
             .map_err(safe_io)?;
     }
-    temporary.write_all(text.as_bytes()).map_err(safe_io)?;
+    temporary.write_all(bytes).map_err(safe_io)?;
     temporary.as_file().sync_data().map_err(safe_io)?;
     let result = if replace {
         temporary.persist(path)

@@ -137,6 +137,12 @@ const SPECS: &[Spec] = &[
         optional: &["name", "arguments"],
     },
     Spec {
+        name: "office",
+        description: "Создать или изменить редактируемый DOCX, XLSX, PPTX либо сохранить отдельную копию PDF. Пути относительные. Для create/edit передайте content с format и данными. DOCX: paragraphs (строки), table (строки ячеек). XLSX: cells — [{address,value}] или [{address,formula}]. PPTX: slides — [{title,body}]. Edit добавляет блоки DOCX и слайды PPTX, меняет указанные ячейки XLSX. Для export_pdf укажите path исходного Office-файла и output для PDF.",
+        required: &["action", "path"],
+        optional: &["content", "output"],
+    },
+    Spec {
         name: "plugin",
         description: "Посмотреть или вызвать инструмент установленного плагина.",
         required: &["action"],
@@ -168,6 +174,16 @@ fn schema(tool: &str, field: &str) -> Value {
                 }
             }
         }),
+        ("office", "action") => json!({"type":"string","enum":["create","edit","export_pdf"]}),
+        ("office", "content") => json!({"type":"object","properties":{
+            "format":{"type":"string","enum":["docx","xlsx","pptx"]},
+            "paragraphs":{"type":"array","items":{"type":"string"}},
+            "table":{"type":"array","items":{"type":"array","items":{"type":"string"}}},
+            "cells":{"type":"array","items":{"type":"object","properties":{
+                "address":{"type":"string"},"value":{"type":["string","number","boolean"]},"formula":{"type":"string"}
+            },"required":["address"],"additionalProperties":false}},
+            "slides":{"type":"array","items":{"type":"object","properties":{"title":{"type":"string"},"body":{"type":"string"}},"required":["title","body"],"additionalProperties":false}}
+        },"required":["format"],"additionalProperties":false}),
         (_, "arguments") => json!({"type":"object"}),
         ("git", "action") => json!({"type":"string","enum":["status","diff","log","branches"]}),
         ("plan", "status") => {

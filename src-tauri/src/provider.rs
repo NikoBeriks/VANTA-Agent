@@ -1065,6 +1065,28 @@ fn apply_completion(
     Ok(reason.is_some_and(|reason| !reason.is_empty()))
 }
 
+fn office_fixture(format: &str, step: usize) -> String {
+    let (format, create, edit) = match format {
+        "DOCX" => ("docx",
+            json!({"format":"docx","paragraphs":["Office acceptance document"],"table":[["Item","Quantity"],["Notebook","12"]]}),
+            json!({"format":"docx","paragraphs":["Revision confirmed"]})),
+        "XLSX" => ("xlsx",
+            json!({"format":"xlsx","cells":[{"address":"A1","value":"Budget total"},{"address":"A2","value":2},{"address":"A3","value":3},{"address":"B1","formula":"=SUM(A2:A3)"}]}),
+            json!({"format":"xlsx","cells":[{"address":"A3","value":7}]})),
+        "PPTX" => ("pptx",
+            json!({"format":"pptx","slides":[{"title":"Office acceptance","body":"First slide"},{"title":"Findings","body":"Second slide"}]}),
+            json!({"format":"pptx","slides":[{"title":"Revision confirmed","body":"Third slide"}]})),
+        _ => return json!({"final":"Неизвестный тестовый формат Office"}).to_string(),
+    };
+    let path = format!("{format}.{format}");
+    match step {
+        0 => json!({"tool":"office","action":"create","path":path,"content":create}),
+        1 => json!({"tool":"office","action":"edit","path":path,"content":edit}),
+        2 => json!({"tool":"office","action":"export_pdf","path":path,"output":format!("{format}.pdf")}),
+        _ => json!({"final":"Контрольный сценарий Office завершён. Откройте файлы и результаты инструментов."}),
+    }.to_string()
+}
+
 async fn mock_complete(
     model: &str,
     messages: &[Value],
@@ -1088,7 +1110,9 @@ async fn mock_complete(
         });
     let first_task = requests.next().unwrap_or_default();
     let task = first_task.trim_start();
-    let text = if task.starts_with("GIGA_FIXTURE_TEST") {
+    let text = if let Some(format) = task.split_whitespace().next().and_then(|task| task.strip_prefix("GIGA_OFFICE_FIXTURE_")) {
+        office_fixture(format, requests.count())
+    } else if task.starts_with("GIGA_FIXTURE_TEST") {
         match requests.count() {
             0 => r#"{"tool":"read","path":"answer.txt"}"#.into(),
             1 => r#"{"tool":"replace","path":"answer.txt","old":"bad","new":"good"}"#.into(),

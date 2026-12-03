@@ -459,6 +459,7 @@ impl SubagentRuntime {
             sub_exec.allow_commands = false;
             sub_exec.allow_git_write = false;
         }
+        sub_exec.office_enabled = false;
         sub_exec.confirm = None;
         sub_exec.computer = None;
         sub_exec.browser = None;

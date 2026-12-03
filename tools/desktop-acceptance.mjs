@@ -1,6 +1,6 @@
 import { chromium } from '@playwright/test';
 import { execFile, spawn } from 'node:child_process';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { createServer as createHttpServer } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -13,6 +13,7 @@ const screenshots = resolve(process.argv[3] ?? 'docs/screenshots');
 const phase4 = process.argv.includes('--phase4');
 const phase3 = phase4 || process.argv.includes('--phase3');
 const measureFrost = process.argv.includes('--measure-frost');
+const office = process.argv.includes('--office');
 const temporary = await mkdtemp(join(tmpdir(), 'giga-desktop-'));
 const profile = join(temporary, 'profile');
 const workspace = join(temporary, 'workspace');
@@ -309,6 +310,30 @@ async function verifyFrost(page) {
   return { minimized_pauses_snow: true, restore_resumes_snow: true, intensity: 61, ...(measureFrost ? { metrics } : {}) };
 }
 
+async function verifyOffice(page) {
+  const artifacts = join(screenshots, 'office');
+  await mkdir(artifacts, { recursive: true });
+  for (const format of ['docx', 'xlsx', 'pptx']) {
+    const prompt = 'GIGA_OFFICE_FIXTURE_' + format.toUpperCase();
+    await page.getByRole('textbox', { name: 'Задание' }).fill(prompt);
+    await button(page, 'Запустить задачу').click();
+    await page.waitForFunction((text) => document.querySelector('blockquote.prompt')?.textContent === text, prompt);
+    await page.waitForFunction(
+      () => document.querySelector('#response-body')?.textContent?.startsWith('Контрольный сценарий Office завершён.'),
+      undefined, { timeout: 195_000 },
+    );
+    const trace = page.locator('.trace');
+    assert.equal(await trace.getByText('Office сохранил ' + format + '.' + format, { exact: true }).count(), 2);
+    assert.equal(await trace.getByText('Office сохранил ' + format + '.pdf', { exact: true }).count(), 1);
+    for (const extension of [format, 'pdf']) {
+      const file = format + '.' + extension;
+      await copyFile(join(workspace, file), join(artifacts, file));
+    }
+  }
+  await page.screenshot({path:join(screenshots, 'windows-office.png')});
+  return { formats: ['docx', 'xlsx', 'pptx'], artifacts };
+}
+
 try {
   const first = await start();
   const { page } = first;
@@ -348,9 +373,10 @@ try {
     assert.equal(await second.page.locator('#snow-intensity').inputValue(), '61');
   }
   await second.page.getByText('GIGA_FIXTURE_TEST исправь тест', {exact:false}).first().waitFor();
+  const officeResult = office ? await verifyOffice(second.page) : undefined;
   await closeByWindowButton(second);
   assert.deepEqual(errors, []);
-  console.log(JSON.stringify({ status:'passed', startup_ms:first.startupMs, restart_ms:second.startupMs, window_controls:'passed', screenshots, phase3:phase3Result, phase4:phase4Result }));
+  console.log(JSON.stringify({ status:'passed', startup_ms:first.startupMs, restart_ms:second.startupMs, window_controls:'passed', screenshots, phase3:phase3Result, phase4:phase4Result, office:officeResult }));
 } finally {
   for (const process of active) if (process.exitCode === null) process.kill();
   await rm(temporary, { recursive:true, force:true, maxRetries:8, retryDelay:400 });

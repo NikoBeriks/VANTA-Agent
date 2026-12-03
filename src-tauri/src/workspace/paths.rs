@@ -286,6 +286,10 @@ pub(super) fn read_text(path: &Path) -> Result<String, String> {
 }
 
 pub(super) fn open_text_file(path: &Path) -> Result<File, String> {
+    open_regular_file(path, MAX_FILE)
+}
+
+pub(super) fn open_regular_file(path: &Path, max_bytes: usize) -> Result<File, String> {
     if kind(path)? != Some(Kind::File) {
         return Err("Файл не найден или не является обычным файлом.".into());
     }
@@ -306,8 +310,8 @@ pub(super) fn open_text_file(path: &Path) -> Result<File, String> {
     if is_reparse(&metadata) || !metadata.is_file() || link_count(&file)? != 1 {
         return Err("Ссылки на другие файлы недоступны.".into());
     }
-    if metadata.len() > MAX_FILE as u64 {
-        return Err("Файл превышает лимит 128 КиБ.".into());
+    if metadata.len() > max_bytes as u64 {
+        return Err(format!("Файл превышает лимит {} КиБ.", max_bytes / 1024));
     }
     Ok(file)
 }

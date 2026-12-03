@@ -139,6 +139,7 @@ pub struct HookDispatchInput {
     pub event: Option<HookEvent>,
     pub tool_name: Option<String>,
     pub file_path: Option<String>,
+    pub output_path: Option<String>,
     pub mode: Option<Mode>,
     pub agent_role: Option<String>,
     pub payload: String,
@@ -611,7 +612,9 @@ impl HooksEngine {
         }
         if let Some(pat) = &rule.filters.path_pattern {
             let path = input.file_path.as_deref().unwrap_or("");
-            if !pattern_matches(pat, path) {
+            if !pattern_matches(pat, path)
+                && !input.output_path.as_deref().is_some_and(|output| pattern_matches(pat, output))
+            {
                 return false;
             }
         }
@@ -636,9 +639,9 @@ impl HooksEngine {
             }
             HookCondition::PathMatches { suffix } => input
                 .file_path
-                .as_deref()
-                .map(|p| p.ends_with(suffix))
-                .unwrap_or(false),
+                .iter()
+                .chain(input.output_path.iter())
+                .any(|path| path.ends_with(suffix)),
             HookCondition::ToolEquals { name } => input.tool_name.as_deref() == Some(name.as_str()),
             HookCondition::ExitCodeNonZero => input.exit_code.map(|c| c != 0).unwrap_or(false),
         }
