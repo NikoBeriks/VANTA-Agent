@@ -658,7 +658,7 @@ try {
     upgrade = { history_id: previousTaskId, preferences: 'retained', project_memory: 'retained', project_file: 'retained', providers: checkProviderUpgrade ? ['AI Studio', 'Developers'] : undefined };
   }
   const gallery = themeGallery ? await captureThemeGallery(second.page) : undefined;
-  const providerCatalog = checkCatalog ? await verifyProviderCatalog(second.page) : undefined;
+  const providerCatalog = checkCatalog ? await verifyProviderCatalog(second.page, screenshots) : undefined;
   const performance = nativeMeasure ? await measureRedesign(second) : undefined;
   const officeResult = office ? await verifyOffice(second.page) : undefined;
   await closeByWindowButton(second);

@@ -46,6 +46,7 @@ function showRoute() {
   const usable = route?.kind === 'compatible' || route?.kind === 'native' || route?.kind === 'local' || route?.kind === 'custom';
   const addressVisible = route?.kind === 'local' || route?.kind === 'custom';
   byId('catalog-setup').hidden = !usable;
+  byId('provider-form').hidden = Boolean(route && route.kind !== 'giga_chat');
   byId('catalog-endpoint-wrap').hidden = !addressVisible;
   endpoint.disabled = !addressVisible;
   endpoint.required = addressVisible;

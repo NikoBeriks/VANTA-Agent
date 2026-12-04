@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import { createServer as createHttpServer } from 'node:http';
+import { join } from 'node:path';
 import { expect } from '@playwright/test';
 
 const button = (page, name) => page.getByRole('button', { name, exact: true });
 
-export async function verifyProviderCatalog(page) {
+export async function verifyProviderCatalog(page, screenshots) {
   async function localCatalog(model, secret) {
     const calls = [];
     let status = 200;
@@ -45,6 +46,7 @@ export async function verifyProviderCatalog(page) {
     assert(await page.locator('#catalog-setup').isHidden());
     await expect(page.locator('#catalog-guide')).toContainText('регион AWS');
     await service.selectOption('ollama');
+    await expect(page.locator('#provider-form')).toBeHidden();
     await expect(page.locator('#catalog-endpoint')).toHaveValue('http://127.0.0.1:11434/v1');
     const address = page.locator('#catalog-endpoint');
     await address.fill(first.endpoint);
@@ -90,7 +92,13 @@ export async function verifyProviderCatalog(page) {
     assert(first.calls.every(({method,authorization}) => method === 'GET' && authorization === 'Bearer fixture-secret-alpha'));
     await page.reload();
     await expect(page.locator('#model')).toHaveValue('fixture-beta');
-    assert.equal(await page.locator('#model option[value="fixture-alpha"]').count(), 1);
+    await expect(page.locator('#model option[value="fixture-alpha"]')).toHaveCount(1);
+    await button(page, 'Развернуть').click();
+    await button(page, 'Восстановить размер').waitFor();
+    await button(page, 'Настройки').click();
+    await page.locator('#catalog-service').selectOption('ollama');
+    await page.screenshot({path:join(screenshots,'provider-catalog.png'), animations:'disabled'});
+    await button(page, 'Закрыть настройки').click();
     return { status:'passed', presets:44, local_profiles:2, request_paths:'GET /v1/models, POST /v1/chat/completions', isolated_keys:true };
   } finally {
     first.stop();
