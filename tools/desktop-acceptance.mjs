@@ -297,7 +297,7 @@ async function sampleExistingWindow() {
   const pid = active.find(instance => instance.exitCode === null).pid;
   const { stdout } = await runFile('powershell.exe', [
     '-NoProfile', '-NonInteractive', '-File', resolve('tools/idle-measure.ps1'),
-    '-ExistingProcessId', String(pid), '-Seconds', '12', '-WarmupSeconds', '4',
+    '-ExistingProcessId', String(pid), '-Seconds', '12', '-WarmupSeconds', '4', '-GpuCounters',
   ], { windowsHide: true });
   return JSON.parse(stdout);
 }
@@ -450,23 +450,25 @@ async function captureThemeGallery(page) {
   const stop = button(page, 'Остановить задачу');
   await expect(stop).toBeEnabled();
   await expect(page.locator('#empty')).toBeHidden();
-  await page.getByText('Действия и проверки', { exact: true }).click();
   await page.screenshot({path:join(screenshots, 'vanta-black-running.png'), animations:'disabled'});
   await button(page, 'Восстановить размер').click();
+  await button(page, 'Развернуть').waitFor();
   const { hwnd, pid } = JSON.parse(await readFile(join(profile, 'desktop.owner.json'), 'utf8'));
   assert(active.some((instance) => instance.pid === pid));
   const sizeScript = [
     'Add-Type -Name GigaBounds -Namespace Giga -MemberDefinition @\'',
     '[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool SetWindowPos(System.IntPtr h, System.IntPtr z, int x, int y, int w, int height, uint flags);',
     '[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern uint GetDpiForWindow(System.IntPtr h);',
+    '[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern System.IntPtr SetThreadDpiAwarenessContext(System.IntPtr context);',
     '\'@',
     '$h = [IntPtr]' + hwnd,
     '$dpi = [Giga.GigaBounds]::GetDpiForWindow($h)',
+    '[Giga.GigaBounds]::SetThreadDpiAwarenessContext([IntPtr](-4)) | Out-Null',
     'if (-not [Giga.GigaBounds]::SetWindowPos($h, [IntPtr]::Zero, 48, 48, [int](820*$dpi/96), [int](600*$dpi/96), 20)) { exit 1 }',
     '$dpi',
   ].join('\n');
   const { stdout } = await runFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', sizeScript], { windowsHide: true });
-  await page.waitForFunction(() => innerWidth <= 840 && innerHeight <= 620);
+  await page.waitForFunction(() => innerWidth <= 840 && innerHeight <= 620, undefined, {timeout: 5000});
   await expect(task).toBeInViewport();
   await expect(stop).toBeInViewport();
   await page.screenshot({path:join(screenshots, 'vanta-black-compact.png'), animations:'disabled'});
@@ -552,7 +554,7 @@ async function measureRedesign(instance) {
   async function measure() {
     const { stdout } = await runFile('powershell.exe', [
       '-NoProfile', '-NonInteractive', '-File', resolve('tools/idle-measure.ps1'),
-      '-ExistingProcessId', String(process.pid), '-Seconds', '12', '-WarmupSeconds', '4',
+      '-ExistingProcessId', String(process.pid), '-Seconds', '12', '-WarmupSeconds', '4', '-GpuCounters',
     ], { windowsHide: true, timeout: 45_000 });
     return JSON.parse(stdout);
   }
