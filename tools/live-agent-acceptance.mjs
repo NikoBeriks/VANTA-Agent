@@ -392,6 +392,9 @@ try {
       '-ConsentPid', String(app.pid), '-ConsentTitle', 'Giga Harness · Передача изображений',
       '-Decision', decision,
     ], { windowsHide: true, timeout: 17_000 });
+    const taskSettings = page.getByRole('button', { name: 'Параметры задачи', exact: true });
+    const openTaskSettings = async () => { if (await taskSettings.count()) await taskSettings.click(); };
+    const closeTaskSettings = async () => { if (await taskSettings.count()) await page.getByRole('button', { name: 'Закрыть настройки' }).click(); };
     const submit = async () => {
       try {
         await Promise.all([consent('Yes'), page.locator('#start').click()]);
@@ -419,7 +422,9 @@ try {
         ctx.fillRect(0, 0, canvas.width, canvas.height);
         return canvas.toDataURL('image/png');
       });
+      await openTaskSettings();
       await page.locator('#mode').selectOption('chat');
+      await closeTaskSettings();
       await page.locator('#attachments').setInputFiles({
         name: 'vision-fixture.png', mimeType: 'image/png',
         buffer: Buffer.from(image.split(',')[1], 'base64'),
@@ -462,6 +467,7 @@ try {
         await waitFor(async () => (await invoke(page, 'computer_windows'))
           .find((window) => window.title === title && window.pid === fixtureProcess.pid),
         15_000, 'The full-screen Vision fixture did not open');
+        await openTaskSettings();
         await page.locator('#mode').selectOption('computer');
         await page.locator('#computer-refresh').click();
         await page.locator('#computer-windows button').filter({ hasText: title }).click();
@@ -532,6 +538,7 @@ try {
         item.isolated_monitor_capture = true;
 
         await page.locator('#computer-attach-snapshot').click();
+        await closeTaskSettings();
         await page.locator('#attachment-list summary').filter({ hasText: 'Снимок монитора' }).waitFor();
         const task = 'На приложенном снимке три цветных прямоугольника без текста. Нажми в центре зелёного прямоугольника в выбранном тестовом окне. Используй изображение и физические координаты компьютерного инструмента: action=input, input.type=click. Не вызывай inspect или invoke. После успешного нажатия заверши задачу.';
         await page.locator('#task').fill(task);

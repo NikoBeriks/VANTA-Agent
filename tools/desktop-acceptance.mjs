@@ -14,6 +14,7 @@ const phase4 = process.argv.includes('--phase4');
 const phase3 = phase4 || process.argv.includes('--phase3');
 const measureFrost = process.argv.includes('--measure-frost');
 const office = process.argv.includes('--office');
+const themeGallery = process.argv.includes('--theme-gallery');
 const upgradeOption = process.argv.indexOf('--upgrade-to');
 const upgradeTo = upgradeOption < 0 ? undefined : resolve(process.argv[upgradeOption + 1]);
 const checkProviderUpgrade = process.argv.includes('--provider-upgrade');
@@ -23,7 +24,7 @@ const upgradeStudioId = 'c0dedead-2222-4222-8222-555555555555';
 const upgradeMemory = 'Acceptance memory retained across install upgrade';
 const temporary = await mkdtemp(join(tmpdir(), 'giga-desktop-'));
 const profile = join(temporary, 'profile');
-const workspace = join(temporary, 'workspace');
+const workspace = join(temporary, themeGallery ? 'Vanta Demo' : 'workspace');
 await mkdir(screenshots, { recursive: true });
 await mkdir(workspace);
 await writeFile(join(workspace, 'answer.txt'), 'bad\n');
@@ -89,6 +90,13 @@ async function close(instance) {
   await pause(1000);
 }
 const button = (page, name) => page.getByRole('button', { name, exact: true });
+
+async function openTaskSettings(page) {
+  const settings = button(page, 'Параметры задачи');
+  if (!(await settings.count())) return;
+  await settings.click();
+  return () => button(page, 'Закрыть настройки').click();
+}
 
 async function nativeWindow() {
   const { hwnd, pid } = JSON.parse(await readFile(join(profile, 'desktop.owner.json'), 'utf8'));
@@ -218,6 +226,7 @@ async function verifyCalculator(page) {
 }
 
 async function verifyPhase3(page) {
+  const closeTaskSettings = await openTaskSettings(page);
   await page.getByRole('combobox', { name: 'Режим работы' }).selectOption('computer');
   await page.getByText('Снимок монитора и указатель', { exact: true }).click();
   await page.locator('#computer-monitor option').first().waitFor({ state: 'attached' });
@@ -226,6 +235,7 @@ async function verifyPhase3(page) {
   const monitors = await page.locator('#computer-monitor option').count();
   await button(page, 'Закрыть управление Windows').click();
   await page.getByRole('combobox', { name: 'Режим работы' }).selectOption('agent');
+  await closeTaskSettings?.();
   assert.equal(await page.locator('#computer-image').getAttribute('src'), null);
 
   const server = createHttpServer((request, response) => {
@@ -316,7 +326,7 @@ async function verifyFrost(page) {
     await button(page, 'Оформление').click();
   };
   await measurePair('normal');
-  await button(page, 'Frost Edition').click();
+  await page.locator('button[data-preset="frost"]').click();
   await page.waitForFunction(() => document.querySelector('#frost-snow')?.width > 0);
   const intensity = page.locator('#snow-intensity');
   await intensity.evaluate((control) => {
@@ -385,10 +395,105 @@ async function verifyOffice(page) {
   return { formats: ['docx', 'xlsx', 'pptx'], artifacts };
 }
 
+async function captureThemeGallery(page) {
+  // Seed the gallery through native IPC so every frame has the same real project,
+  // history and draft. Use the same offline demo provider as the smoke test.
+  const title = 'Проверить структуру проекта';
+  const id = await invoke(page, 'start_task', { task: title, mode: 'agent', allowChecks: false });
+  await finishedRun(page, id);
+  await page.reload();
+  await button(page, title).waitFor();
+  await button(page, 'Развернуть').click();
+  await button(page, 'Восстановить размер').waitFor();
+  const task = page.locator('#task');
+  await task.fill('Составь план проверок перед выпуском и отметь риски в текущих изменениях.');
+  await task.evaluate((element) => { element.setSelectionRange(0, 0); element.blur(); });
+  const settings = button(page, 'Настройки');
+  const appearance = button(page, 'Оформление');
+  const closeSettings = button(page, 'Закрыть настройки');
+  const root = page.locator('html');
+  assert.equal((await nativeWindow()).maximized, true);
+  const dimensions = [];
+
+  for (const [label, preset] of [['Core', 'core'], ['Frost', 'frost'], ['Amber', 'amber'], ['Ceramic', 'ceramic']]) {
+    await settings.click();
+    await appearance.click();
+    await button(page, label).click();
+    assert.equal(await root.getAttribute('data-theme'), preset);
+    await closeSettings.click();
+    dimensions.push(await page.evaluate(() => [innerWidth, innerHeight, devicePixelRatio]));
+    await page.screenshot({path:join(screenshots, 'vanta-' + preset + '.png'), animations:'disabled'});
+  }
+  assert(dimensions.every((size) => JSON.stringify(size) === JSON.stringify(dimensions[0])));
+  await settings.click();
+  await appearance.click();
+  const input = page.locator('#theme-import');
+  const themeFile = (theme) => ({
+    name:'theme.json', mimeType:'application/json', buffer:Buffer.from(JSON.stringify({version:1, theme})),
+  });
+  await input.setInputFiles(themeFile({preset:'core', script:'fixture'}));
+  await page.locator('#theme-message').getByText(/Неизвестное поле темы/).waitFor();
+  assert.equal(await root.getAttribute('data-theme'), 'ceramic');
+  await input.setInputFiles(themeFile({preset:'frost', accent:'#72baff'}));
+  await page.locator('#theme-message').getByText('Тема импортирована').waitFor();
+  assert.equal(await root.evaluate((element) => element.style.getPropertyValue('--accent')), '#72baff');
+  await button(page, 'Сбросить').click();
+  await page.locator('#theme-message').getByText('Настройки темы сброшены').waitFor();
+  assert.equal(await root.getAttribute('data-theme'), 'core');
+
+  const clip = await page.evaluate(async () => {
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = 32;
+    const context = canvas.getContext('2d');
+    const stream = canvas.captureStream(12);
+    const recorder = new MediaRecorder(stream, { mimeType:'video/webm' });
+    const chunks = [];
+    recorder.ondataavailable = ({ data }) => chunks.push(data);
+    const stopped = new Promise((resolve) => { recorder.onstop = resolve; });
+    recorder.start();
+    let frame = 0;
+    const timer = setInterval(() => {
+      context.fillStyle = frame++ % 2 ? '#0da' : '#057';
+      context.fillRect(0, 0, canvas.width, canvas.height);
+    }, 75);
+    await new Promise((resolve) => setTimeout(resolve, 750));
+    recorder.stop();
+    await stopped;
+    clearInterval(timer);
+    stream.getTracks().forEach((track) => track.stop());
+    return Array.from(new Uint8Array(await new Blob(chunks).arrayBuffer()));
+  });
+  await page.locator('#wallpaper-input').setInputFiles({
+    name:'wallpaper.webm', mimeType:'video/webm', buffer:Buffer.from(clip),
+  });
+  await page.locator('#theme-message').getByText('Фон сохранён на устройстве').waitFor();
+  await closeSettings.click();
+  const playing = () => {
+    const video = document.getElementById('wallpaper-video');
+    return video.muted && !video.paused && video.readyState >= 2 && video.currentTime > 0;
+  };
+  await page.waitForFunction(playing);
+  await button(page, 'Свернуть').click();
+  assert.equal((await nativeWindow()).minimized, true);
+  await page.waitForFunction(() => document.getElementById('wallpaper-video').paused);
+  await restoreFromDuplicate();
+  await page.waitForFunction(playing);
+  await page.reload();
+  await page.waitForFunction(playing);
+  await settings.click();
+  await appearance.click();
+  await page.locator('#motions').fill('0');
+  await page.waitForFunction(() => document.getElementById('wallpaper-video').paused);
+  await button(page, 'Сбросить').click();
+  await page.locator('#theme-message').getByText('Настройки темы сброшены').waitFor();
+  assert.equal(await page.locator('#wallpaper-video').getAttribute('src'), null);
+  await closeSettings.click();
+}
+
 try {
   const first = await start();
   const { page } = first;
-  await page.getByRole('dialog', { name: 'Настройка Giga Harness' }).waitFor();
+  await page.getByRole('dialog', { name: /^Настройка (VANTA AGENT|Giga Harness)$/ }).waitFor();
   await page.screenshot({path:join(screenshots, 'windows-onboarding.png')});
   await button(page, 'Перейти в приложение').click();
   await verifyWindowControls(page);
@@ -400,7 +505,9 @@ try {
 
   const task = page.getByRole('textbox', { name: 'Задание' });
   await task.fill('GIGA_FIXTURE_TEST исправь тест в выбранной папке');
+  const closeTaskSettings = await openTaskSettings(page);
   await page.locator('#allow-checks').check();
+  await closeTaskSettings?.();
   await button(page, 'Запустить задачу').click();
   await page.getByText('Тестовый сценарий обработан.', { exact: false }).first().waitFor({ timeout: 30_000 });
   assert.equal(await readFile(join(workspace, 'answer.txt'), 'utf8'), 'good\n');
@@ -409,10 +516,12 @@ try {
 
   await button(page, 'Настройки').click();
   await button(page, 'Оформление').click();
-  await button(page, 'Violet').click();
+  const v08 = Boolean(await page.locator('button[data-preset="amber"]').count());
+  const expectedAccent = v08 ? '#ffba6b' : '#c4a8f4';
+  await button(page, v08 ? 'Amber' : 'Violet').click();
   await page.screenshot({path:join(screenshots, 'windows-theme.png')});
   const accent = await page.locator('html').evaluate((node) => getComputedStyle(node).getPropertyValue('--accent').trim());
-  assert.equal(accent, '#c4a8f4');
+  assert.equal(accent, expectedAccent);
   const phase4Result = phase4 ? await verifyFrost(page) : undefined;
   const previousTaskId = await page.locator('[data-run-id]').filter({
     hasText: 'GIGA_FIXTURE_TEST исправь тест в выбранной папке',
@@ -430,7 +539,7 @@ try {
   const second = await start();
   if (checkProviderUpgrade) await verifyUpgradedProviders(second.page);
   await second.page.waitForFunction(() => document.querySelector('#model').value === 'giga-harness-mock');
-  assert.equal(await second.page.locator('html').evaluate((node) => getComputedStyle(node).getPropertyValue('--accent').trim()), phase4 ? '#8cd3ff' : '#c4a8f4');
+  assert.equal(await second.page.locator('html').evaluate((node) => getComputedStyle(node).getPropertyValue('--accent').trim()), phase4 ? '#8cd3ff' : expectedAccent);
   if (phase4) {
     assert.equal(await second.page.locator('html').getAttribute('data-theme'), 'frost');
     assert.equal(await second.page.locator('#snow-intensity').inputValue(), '61');
@@ -447,10 +556,11 @@ try {
     assert.equal(await readFile(join(workspace, 'answer.txt'), 'utf8'), 'good\n');
     upgrade = { history_id: previousTaskId, preferences: 'retained', project_memory: 'retained', project_file: 'retained', providers: checkProviderUpgrade ? ['AI Studio', 'Developers'] : undefined };
   }
+  if (themeGallery) await captureThemeGallery(second.page);
   const officeResult = office ? await verifyOffice(second.page) : undefined;
   await closeByWindowButton(second);
   assert.deepEqual(errors, []);
-  console.log(JSON.stringify({ status:'passed', startup_ms:first.startupMs, restart_ms:second.startupMs, window_controls:'passed', screenshots, phase3:phase3Result, phase4:phase4Result, office:officeResult, upgrade }));
+  console.log(JSON.stringify({ status:'passed', startup_ms:first.startupMs, restart_ms:second.startupMs, window_controls:'passed', screenshots, theme_gallery:themeGallery, phase3:phase3Result, phase4:phase4Result, office:officeResult, upgrade }));
 } finally {
   for (const process of active) if (process.exitCode === null) process.kill();
   await rm(temporary, { recursive:true, force:true, maxRetries:8, retryDelay:400 });

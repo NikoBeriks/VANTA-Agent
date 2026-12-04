@@ -244,6 +244,8 @@ async function verifyAgent(run, client, app) {
     assert(!JSON.stringify(failed).includes(client.key));
     assert.equal(failed.api_requests, count);
     assert.equal(records.length - initial, count);
+    assert(records.slice(initial).every(({ path }) => path === client.path + '/chat/completions'),
+      'Provider failure must not switch connections');
     assert(failed.estimated_tokens > 0);
   }
   const initial = records.length;
