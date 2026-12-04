@@ -29,6 +29,7 @@ const paths: Record<string, string> = {
   corner: 'M17 7v7H7m5-5-5 5 5 5',
   clip: 'm9 14 6-6a2 2 0 0 1 3 3l-8 8a4 4 0 0 1-6-6l9-9',
   bolt: 'm13 3-8 11h6l-1 7 9-11h-7z',
+  send: 'M21 3 3 10l7 3 3 8 8-18ZM10 13l6-6',
   up: 'M12 19V5m-6 6 6-6 6 6',
   stop: 'M7 7h10v10H7z',
   terminal: 'M3 5h18v14H3z M7 9l3 3-3 3m6 0h4',

@@ -123,7 +123,7 @@ let visionModels = new Set<string>();
 let toolModels = new Set<string>();
 const mobileNav = window.matchMedia('(max-width: 610px)');
 let mobileNavOpen = false;
-const layout = { nav: 230, inspector: 310, log: 172, navOpen: true, inspectorOpen: false, logOpen: false, ...readLocal('layout', {}) };
+const layout = { nav: 286, inspector: 310, log: 172, navOpen: true, inspectorOpen: false, logOpen: false, ...readLocal('layout', {}) };
 
 function selected() {
   return runs.find((run) => run.id === selectedId);
@@ -150,19 +150,21 @@ function renderStatus() {
   const currentModel = settings.model;
   capabilities.hidden = !connected || !currentModel;
   capabilities.textContent = [
-    currentModel, 'Чат',
+    'Чат',
     toolModels.has(currentModel) ? 'Инструменты доступны' : 'Функции API недоступны',
     visionModels.has(currentModel) ? 'Изображения доступны' : 'Изображения недоступны',
   ].join(' · ');
 
   byId('workspace-name').textContent = settings.workspace ? workspaceName() : 'Выбрать рабочую папку';
+  byId('side-project-name').textContent = settings.workspace ? workspaceName() : 'Рабочие папки';
   byId('workspace-button').title = settings.workspace || 'Выбрать рабочую папку';
   const connectIndicator = byId('connect-indicator');
   connectIndicator.dataset.connected = String(connected);
-  connectIndicator.lastElementChild!.textContent = connected ? sources[settings.source] : 'Нет подключения';
+  const connectionName = connected ? sources[settings.source] : 'Нет подключения';
+  connectIndicator.lastElementChild!.textContent = connectionName;
+  connectIndicator.setAttribute('aria-label', connectionName);
+  connectIndicator.title = connectionName;
   byId('source-name').textContent = connected ? sources[settings.source] : 'Не подключён';
-  byId('status-provider').textContent = connected ? [sources[settings.source], settings.model].filter(Boolean).join(' / ') : 'Провайдер не подключён';
-  byId('inspector-model').textContent = settings.model || '–';
   byId('agent-dot').dataset.active = String(active());
   const run = selected();
   renderProgress(run);
@@ -272,7 +274,10 @@ function eventRow(event: RunEvent, tool?: string) {
   const dangerous = event.kind === 'error';
   const expandable = ['output', 'result'].includes(event.kind) || event.text.length > 220;
   const item = make('div', 'trace-event' + (dangerous ? ' trace-error' : '') + (event.kind === 'tool' ? ' trace-tool' : ''));
-  item.append(make('span', 'trace-node'));
+  const glyph = { tool: 'command', plan: 'map', output: 'terminal', result: 'check', error: 'close', cancelled: 'stop', paused: 'history' };
+  const badge = make('span', 'trace-node');
+  badge.append(icon(glyph[event.kind as keyof typeof glyph] ?? 'file'));
+  item.append(badge);
   const label = eventLabels[event.kind] ?? event.kind;
   if (!expandable) {
     item.append(make('span', 'event-kind', label), make('p', 'event-text', event.text));
@@ -313,7 +318,8 @@ function renderFeed() {
   const run = selected();
   byId('empty').hidden = Boolean(run);
   conversation.hidden = !run;
-  byId('run-title').textContent = run ? 'Задача' : 'Новая задача';
+  byId('run-header').hidden = !run;
+  if (!run) byId<HTMLDetailsElement>('run-progress-details').open = false;
   const pin = byId('pin-run');
   const isPinned = Boolean(run && pinned.has(run.id));
   pin.hidden = !run;
@@ -334,7 +340,9 @@ function renderFeed() {
   details.open = Boolean(traceWasOpen);
   const trace = make('div', 'trace');
   trace.append(...renderEvents(run.events, traceKinds, 100));
-  details.append(make('summary', '', 'Действия и проверки'), trace);
+  const timeline = make('div', 'run-plan');
+  timeline.replaceChildren(...renderPlan(run));
+  details.append(make('summary', '', 'Действия и проверки'), timeline, trace);
   const response = make('section', 'response');
   const label = make('h2', '', 'Ответ агента');
   const body = make('div', 'response-body', run.answer || (run.status === 'running' ? 'В работе…' : ''));
@@ -359,6 +367,20 @@ function scheduleDetails() {
     renderInspector();
     renderLog();
   }, 100);
+}
+
+function renderPlan(run: Run) {
+  if (!run.plan?.length) return [];
+  const steps = make('ol', 'plan-steps');
+  for (const step of run.plan) {
+    const item = make('li', 'plan-step');
+    item.dataset.status = step.status;
+    const badge = make('span', 'plan-icon');
+    badge.append(icon(step.status === 'done' ? 'check' : step.status === 'failed' ? 'close' : 'map'));
+    item.append(badge, make('strong', '', step.title), make('span', 'plan-status', planStatuses[step.status] ?? step.status));
+    steps.append(item);
+  }
+  return [steps];
 }
 
 function renderInspector() {
@@ -398,14 +420,7 @@ function renderInspector() {
   }
   const plan = activeInspector === 'plan';
   if (plan && run?.plan?.length) {
-    const steps = make('ol', 'plan-steps');
-    for (const step of run.plan) {
-      const item = make('li', 'plan-step');
-      item.dataset.status = step.status;
-      item.append(make('strong', '', step.title), make('span', '', planStatuses[step.status] ?? step.status));
-      steps.append(item);
-    }
-    panel.append(steps);
+    panel.append(...renderPlan(run));
     return;
   }
   const showTextPlan = !run?.structured_plan && !events.some((event) => event.kind === 'plan_snapshot');
@@ -795,7 +810,10 @@ function consumeEvent(id: string, event: RunEvent) {
         run.structured_plan = true;
         run.plan = items.filter((step) => typeof step?.title === 'string' && typeof step?.status === 'string');
       }
-      if (id === selectedId) scheduleDetails();
+      if (id === selectedId) {
+        conversation.querySelector('.run-plan')?.replaceChildren(...renderPlan(run));
+        scheduleDetails();
+      }
     } catch { /* Older sessions retain textual plan events. */ }
     return;
   }
@@ -905,6 +923,7 @@ function applyLayout() {
   shell.style.setProperty('--log-height', layout.log + 'px');
   const navOpen = mobileNav.matches ? mobileNavOpen : layout.navOpen;
   shell.dataset.nav = navOpen ? 'open' : 'closed';
+  shell.querySelector<HTMLElement>('.sidebar')!.inert = !navOpen;
   byId('toggle-nav').setAttribute('aria-expanded', String(navOpen));
   shell.dataset.inspector = layout.inspectorOpen ? 'open' : 'closed';
   shell.dataset.log = layout.logOpen ? 'open' : 'closed';
@@ -1024,7 +1043,12 @@ const actionHandlers: Record<string, (control: HTMLElement) => void> = {
   },
   'open-run': (control) => setSelected(control.dataset.runId),
   'more-history': () => { historyLimit += 50; renderHistory(); },
+  'history-search': () => {
+    if (shell.dataset.nav === 'closed') actionHandlers['toggle-nav'](byId('toggle-nav'));
+    byId('history-filter').focus();
+  },
   suggest: (control) => {
+    settingsDialog.close();
     taskField.value = control.dataset.prompt ?? '';
     modeField.value = control.dataset.mode ?? 'plan';
     renderStatus();

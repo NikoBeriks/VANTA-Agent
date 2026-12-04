@@ -130,14 +130,12 @@ test('vision composer previews images and requires an image-capable model', asyn
   await expect(page.getByRole('img', { name: 'fixture.png' })).toBeVisible();
   await page.getByRole('button', { name: 'Параметры задачи' }).click();
   await page.locator('#mode').selectOption('chat');
-  await page.locator('#model').selectOption('text-model');
   await page.getByRole('button', { name: 'Закрыть настройки' }).click();
+  await page.locator('#model').selectOption('text-model');
   await page.locator('#task').fill('Describe the color');
   await page.locator('#start').click();
   await expect(page.locator('#composer-notice')).toContainText('модель с пометкой');
-  await page.getByRole('button', { name: 'Параметры задачи' }).click();
   await page.locator('#model').selectOption({ label: 'test-model · изображения' });
-  await page.getByRole('button', { name: 'Закрыть настройки' }).click();
   await page.locator('#start').click();
   await expect(page.locator('#feed')).toContainText('Тестовый результат');
   await expect(page.locator('#attachment-list')).toBeHidden();
@@ -159,7 +157,7 @@ test('budget pause exposes progress, tool output and resumes the same run', asyn
   await expect(page.locator('#tokens-label')).toContainText('Токены (с оценкой)');
   await expect(page.locator('#run-warning')).toHaveText('Достигнут лимит шагов');
   await page.getByRole('button', { name: 'Инспектор' }).click();
-  await expect(page.locator('.plan-step')).toHaveText('Проверить сборкуГотово');
+  await expect(page.locator('#inspector-content .plan-step')).toHaveText('Проверить сборкуГотово');
   await page.getByText('Действия и проверки', { exact: true }).click();
   await page.getByRole('button', { name: 'Открыть полностью · Проверка результата' }).first().click();
   await expect(page.getByRole('dialog', { name: 'Результат' })).toContainText('Код завершения 0');
@@ -336,10 +334,11 @@ test('desktop layout keeps primary controls visible when panels resize', async (
   await page.setViewportSize({ width: 900, height: 665 });
   await page.goto('/');
   const divider = page.getByRole('separator', { name: 'Ширина навигации' });
+  const width = Number(await divider.getAttribute('aria-valuenow'));
   await divider.press('ArrowLeft');
-  await expect(divider).toHaveAttribute('aria-valuenow', '218');
+  await expect(divider).toHaveAttribute('aria-valuenow', String(width - 12));
   await page.reload();
-  await expect(divider).toHaveAttribute('aria-valuenow', '218');
+  await expect(divider).toHaveAttribute('aria-valuenow', String(width - 12));
   await page.getByRole('button', { name: 'Инспектор' }).click();
   await expect(page.getByRole('textbox', { name: 'Задание' })).toBeVisible();
 });
@@ -369,7 +368,7 @@ test('advanced task controls and activity open on demand', async ({ page }) => {
   await expect(page.getByRole('button', { name: 'Открыть полностью · Проверка результата' })).toBeVisible();
 });
 
-test('theme import rejects unknown content and reset restores Core', async ({ page }) => {
+test('theme import rejects unknown content and reset restores VANTA Black', async ({ page }) => {
   await page.goto('/');
   await page.getByRole('button', { name: 'Настройки', exact: true }).click();
   await page.getByRole('button', { name: 'Оформление' }).click();
@@ -384,14 +383,15 @@ test('theme import rejects unknown content and reset restores Core', async ({ pa
   await input.setInputFiles(file({ preset: 'ceramic', accent: '#aa4411', font: 'serif' }));
   await expect(root).toHaveAttribute('data-theme', 'ceramic');
   await expect(root).toHaveCSS('--accent', '#aa4411');
+  await page.getByRole('button', { name: 'Применить тему' }).click();
   await page.reload();
   await expect(root).toHaveCSS('--accent', '#aa4411');
   await page.getByRole('button', { name: 'Настройки', exact: true }).click();
   await page.getByRole('button', { name: 'Оформление' }).click();
   await page.getByRole('button', { name: 'Сбросить', exact: true }).click();
-  await expect(root).toHaveAttribute('data-theme', 'core');
+  await expect(root).toHaveAttribute('data-theme', 'black');
   await page.reload();
-  await expect(root).toHaveAttribute('data-theme', 'core');
+  await expect(root).toHaveAttribute('data-theme', 'black');
 });
 
 test('local video wallpaper stays silent and stops for minimization or reduced motion', async ({ page }) => {
@@ -436,11 +436,11 @@ test('local video wallpaper stays silent and stops for minimization or reduced m
   await expect(video).toHaveJSProperty('paused', false);
 });
 
-test('all four themes preserve primary control positions and their actions', async ({ page }) => {
+test('all six themes preserve primary control positions and their actions', async ({ page }) => {
   await page.goto('/');
-  const controls = ['#toggle-nav', '#workspace-button', '#toggle-inspector', '#task', '#start'];
+  const controls = ['#toggle-nav', '#workspace-button', '#toggle-inspector', '#model', '#task', '#start'];
   let original: ({ x: number; y: number } | null)[] | undefined;
-  for (const [label, preset] of [['Core', 'core'], ['Frost', 'frost'], ['Amber', 'amber'], ['Ceramic', 'ceramic']]) {
+  for (const [label, preset] of [['VANTA Black', 'black'], ['Core', 'core'], ['Frost', 'frost'], ['Amber', 'amber'], ['Ceramic', 'ceramic'], ['Новогодняя', 'festive']]) {
     await page.getByRole('button', { name: 'Настройки', exact: true }).click();
     await page.getByRole('button', { name: 'Оформление' }).click();
     await page.getByRole('button', { name: label, exact: true }).click();
