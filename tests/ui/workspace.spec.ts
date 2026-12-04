@@ -216,7 +216,7 @@ test('native window minimization stops Frost rendering while the page is visible
   await page.goto('/');
   await page.getByRole('button', { name: 'Настройки', exact: true }).click();
   await page.getByRole('button', { name: 'Оформление', exact: true }).click();
-  await page.getByRole('button', { name: 'Frost Edition' }).click();
+  await page.getByRole('button', { name: 'Frost' }).click();
   await page.keyboard.press('Escape');
   await expect(page.locator('#frost-snow')).toBeVisible();
   await page.getByRole('button', { name: 'Свернуть', exact: true }).click();
@@ -284,11 +284,11 @@ test('theme preview survives reload', async ({ page }) => {
   await page.goto('/');
   await page.getByRole('button', { name: 'Настройки' }).click();
   await page.getByRole('button', { name: 'Оформление' }).click();
-  await page.getByRole('button', { name: 'Violet' }).click();
-  await page.screenshot({ path: test.info().outputPath('settings-violet.png') });
-  await expect(page.locator('html')).toHaveCSS('--accent', '#c4a8f4');
+  await page.getByRole('button', { name: 'Amber' }).click();
+  await page.screenshot({ path: test.info().outputPath('settings-amber.png') });
+  await expect(page.locator('html')).toHaveCSS('--accent', '#ffba6b');
   await page.reload();
-  await expect(page.locator('html')).toHaveCSS('--accent', '#c4a8f4');
+  await expect(page.locator('html')).toHaveCSS('--accent', '#ffba6b');
 });
 
 
@@ -367,4 +367,101 @@ test('advanced task controls and activity open on demand', async ({ page }) => {
   await expect(page.getByRole('button', { name: 'Открыть полностью · Проверка результата' })).toBeHidden();
   await page.getByText('Действия и проверки', { exact: true }).click();
   await expect(page.getByRole('button', { name: 'Открыть полностью · Проверка результата' })).toBeVisible();
+});
+
+test('theme import rejects unknown content and reset restores Core', async ({ page }) => {
+  await page.goto('/');
+  await page.getByRole('button', { name: 'Настройки', exact: true }).click();
+  await page.getByRole('button', { name: 'Оформление' }).click();
+  const root = page.locator('html');
+  const input = page.locator('#theme-import');
+  await page.getByRole('button', { name: 'Amber', exact: true }).click();
+  await expect(root).toHaveAttribute('data-theme', 'amber');
+  const file = (theme: object) => ({ name: 'theme.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify({version: 1, theme})) });
+  await input.setInputFiles(file({ preset: 'ceramic', accent: '#aa4411', script: 'return 1' }));
+  await expect(page.locator('#theme-message')).toContainText('поле');
+  await expect(root).toHaveAttribute('data-theme', 'amber');
+  await input.setInputFiles(file({ preset: 'ceramic', accent: '#aa4411', font: 'serif' }));
+  await expect(root).toHaveAttribute('data-theme', 'ceramic');
+  await expect(root).toHaveCSS('--accent', '#aa4411');
+  await page.reload();
+  await expect(root).toHaveCSS('--accent', '#aa4411');
+  await page.getByRole('button', { name: 'Настройки', exact: true }).click();
+  await page.getByRole('button', { name: 'Оформление' }).click();
+  await page.getByRole('button', { name: 'Сбросить', exact: true }).click();
+  await expect(root).toHaveAttribute('data-theme', 'core');
+  await page.reload();
+  await expect(root).toHaveAttribute('data-theme', 'core');
+});
+
+test('local video wallpaper stays silent and stops for minimization or reduced motion', async ({ page }) => {
+  await page.goto('/');
+  const bytes = await page.evaluate(async () => {
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = 32;
+    const context = canvas.getContext('2d')!;
+    const stream = canvas.captureStream(12);
+    const recorder = new MediaRecorder(stream, { mimeType: 'video/webm' });
+    const chunks: Blob[] = [];
+    recorder.ondataavailable = ({ data }) => chunks.push(data);
+    const stopped = new Promise<void>((resolve) => { recorder.onstop = () => resolve(); });
+    recorder.start();
+    let frame = 0;
+    const timer = window.setInterval(() => {
+      context.fillStyle = frame++ % 2 ? '#0da' : '#057';
+      context.fillRect(0, 0, canvas.width, canvas.height);
+    }, 75);
+    await new Promise((resolve) => window.setTimeout(resolve, 750));
+    recorder.stop();
+    await stopped;
+    window.clearInterval(timer);
+    stream.getTracks().forEach((track) => track.stop());
+    return Array.from(new Uint8Array(await new Blob(chunks).arrayBuffer()));
+  });
+  const video = page.locator('#wallpaper-video');
+  await page.getByRole('button', { name: 'Настройки', exact: true }).click();
+  await page.getByRole('button', { name: 'Оформление' }).click();
+  await page.locator('#wallpaper-input').setInputFiles({ name: 'wallpaper.webm', mimeType: 'video/webm', buffer: Buffer.from(bytes) });
+  await expect(page.locator('#theme-message')).toHaveText('Фон сохранён на устройстве');
+  await page.getByRole('button', { name: 'Закрыть настройки' }).click();
+  await expect(video).toHaveJSProperty('muted', true);
+  await expect(video).toHaveJSProperty('paused', false);
+  await page.getByRole('button', { name: 'Свернуть', exact: true }).click();
+  await expect(video).toHaveJSProperty('paused', true);
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await page.reload();
+  await expect(video).toHaveAttribute('src', /^blob:/);
+  await expect(video).toHaveJSProperty('paused', true);
+  await page.emulateMedia({ reducedMotion: 'no-preference' });
+  await expect(video).toHaveJSProperty('paused', false);
+});
+
+test('all four themes preserve primary control positions and their actions', async ({ page }) => {
+  await page.goto('/');
+  const controls = ['#toggle-nav', '#workspace-button', '#toggle-inspector', '#task', '#start'];
+  let original: ({ x: number; y: number } | null)[] | undefined;
+  for (const [label, preset] of [['Core', 'core'], ['Frost', 'frost'], ['Amber', 'amber'], ['Ceramic', 'ceramic']]) {
+    await page.getByRole('button', { name: 'Настройки', exact: true }).click();
+    await page.getByRole('button', { name: 'Оформление' }).click();
+    await page.getByRole('button', { name: label, exact: true }).click();
+    await page.getByRole('button', { name: 'Закрыть настройки' }).click();
+    await expect(page.locator('html')).toHaveAttribute('data-theme', preset);
+    const positions = await Promise.all(controls.map(async (selector) => {
+      const bounds = await page.locator(selector).boundingBox();
+      return bounds && { x: bounds.x, y: bounds.y };
+    }));
+    if (!original) original = positions;
+    for (const [index, position] of positions.entries()) {
+      expect(position).not.toBeNull();
+      // Allow rounding within a control slot when Chromium switches font metrics.
+      expect(Math.abs(position!.x - original[index]!.x), controls[index] + ' x').toBeLessThanOrEqual(2);
+      expect(Math.abs(position!.y - original[index]!.y), controls[index] + ' y').toBeLessThanOrEqual(2);
+    }
+    await page.locator('#workspace-button').click();
+    await expect(page.getByRole('dialog', { name: 'Рабочие папки' })).toBeVisible();
+    await page.keyboard.press('Escape');
+    await page.locator('#toggle-inspector').click();
+    await expect(page.getByRole('button', { name: 'План', exact: true })).toBeVisible();
+    await page.locator('#toggle-inspector').click();
+  }
 });

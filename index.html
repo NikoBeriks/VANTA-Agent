@@ -8,7 +8,7 @@
   <link rel="icon" href="/mark.svg" type="image/svg+xml">
 </head>
 <body>
-  <div id="wallpaper" aria-hidden="true"></div>
+  <div id="wallpaper" aria-hidden="true"><video id="wallpaper-video" muted loop playsinline hidden></video></div>
   <div class="shell" id="app">
     <header class="topbar">
       <div class="identity" data-tauri-drag-region>
@@ -18,7 +18,6 @@
             <path class="brand-logo-glyph" d="M75 34H49L31 52v26l18 17h26l22-22V56H67v13h16l-14 14H54L44 73V57l10-10h21z"/>
             <path class="brand-logo-glyph" d="M84 33h13v13H84z"/>
           </svg>
-          <svg class="frost-hat" viewBox="0 0 32 24" aria-hidden="true"><path d="M5 18c2-8 9-14 18-13 2 .2 4 1.5 5 3-3 1-5 3-6 6l-17 4z" fill="#c93642"/><path d="M3 17.5c0-1.4 1.2-2.5 2.6-2.5h17.8c1.4 0 2.6 1.1 2.6 2.5S24.8 20 23.4 20H5.6C4.2 20 3 18.9 3 17.5z" fill="#eef6ff"/><circle cx="27.5" cy="9.5" r="2.8" fill="#eef6ff"/></svg>
         </span>
         <span class="brand-name">VANTA AGENT</span>
       </div>
@@ -80,7 +79,6 @@
                 <path class="brand-logo-glyph" d="M75 34H49L31 52v26l18 17h26l22-22V56H67v13h16l-14 14H54L44 73V57l10-10h21z"/>
                 <path class="brand-logo-glyph" d="M84 33h13v13H84z"/>
               </svg>
-              <svg class="frost-hat frost-hat-lg" viewBox="0 0 32 24" aria-hidden="true"><path d="M5 18c2-8 9-14 18-13 2 .2 4 1.5 5 3-3 1-5 3-6 6l-17 4z" fill="#c93642"/><path d="M3 17.5c0-1.4 1.2-2.5 2.6-2.5h17.8c1.4 0 2.6 1.1 2.6 2.5S24.8 20 23.4 20H5.6C4.2 20 3 18.9 3 17.5z" fill="#eef6ff"/><circle cx="27.5" cy="9.5" r="2.8" fill="#eef6ff"/></svg>
             </span>
           </div>
           <h2>Поставьте задачу агенту</h2>
@@ -349,16 +347,17 @@
           <p id="contrast-warning" class="notice error" role="status" hidden></p>
           <div class="theme-grid">
             <label class="field">Размер текста<input type="range" min="12" max="20" id="font-size" data-theme-value="size"></label>
-            <label class="field">Шрифт<select id="font" data-theme-value="font"><option value="system">Segoe UI</option><option value="humanist">Verdana</option><option value="mono">Cascadia Mono</option></select></label>
+            <label class="field">Шрифт<select id="font" data-theme-value="font"><option value="system">Segoe UI</option><option value="humanist">Trebuchet MS</option><option value="mono">Cascadia Mono</option><option value="serif">Georgia</option></select></label>
+            <label class="field">Материал панелей<select id="panel-material" data-theme-value="material"><option value="matte">Матовый</option><option value="glass">Стекло</option><option value="brushed">Металл</option><option value="porcelain">Керамика</option></select></label>
             <label class="field">Плотность<select id="density" data-theme-value="density"><option value="regular">Обычная</option><option value="compact">Компактная</option></select></label>
             <label class="field">Прозрачность панелей<input type="range" min="45" max="100" id="panel-opacity" data-theme-value="opacity"></label>
             <label class="field">Свечение акцента<input type="range" min="0" max="30" id="accent-glow" data-theme-value="glow"></label>
-            <label class="field">Интенсивность движения<input type="range" min="0" max="160" id="motions" data-theme-value="motion"></label>
+            <label class="field">Движение (0 — выключено)<input type="range" min="0" max="160" id="motions" data-theme-value="motion"></label>
             <label class="field">Интенсивность снегопада<input type="range" min="0" max="100" id="snow-intensity" data-theme-value="snowIntensity"></label>
-            <label class="checks-toggle"><input type="checkbox" id="festive-effects" data-theme-value="festiveEffects">Праздничные эффекты</label>
+            <label class="checks-toggle"><input type="checkbox" id="festive-effects" data-theme-value="festiveEffects">Снег в теме Frost</label>
           </div>
           <h4>Локальный фон</h4>
-          <div class="form-actions"><button type="button" class="button" data-action="wallpaper">Выбрать изображение</button><button type="button" class="button subtle" data-action="wallpaper-clear">Убрать фон</button><input id="wallpaper-input" type="file" accept="image/jpeg,image/png,image/webp" hidden></div>
+          <div class="form-actions"><button type="button" class="button" data-action="wallpaper">Выбрать изображение или видео</button><button type="button" class="button subtle" data-action="wallpaper-clear">Убрать фон</button><input id="wallpaper-input" type="file" accept="image/jpeg,image/png,image/webp,video/mp4,video/webm" hidden></div>
           <div class="theme-grid background-settings">
             <label class="field">Заполнение<select id="background-fit" data-theme-value="fit"><option value="cover">Заполнить</option><option value="contain">Вместить</option></select></label>
             <label class="field">Положение<select id="background-position" data-theme-value="position"><option value="center">По центру</option><option value="top">Вверху</option><option value="bottom">Внизу</option><option value="left">Слева</option><option value="right">Справа</option></select></label>
@@ -416,7 +415,7 @@
   <dialog id="onboarding" aria-labelledby="onboarding-heading">
     <div class="onboarding-content">
       <img src="/mark.svg" width="56" height="56" alt="">
-      <h2 id="onboarding-heading">Настройка Giga Harness</h2>
+      <h2 id="onboarding-heading">Настройка VANTA AGENT</h2>
       <p>Для начала подключите провайдера и укажите папку проекта. Оформление можно настроить в любой момент.</p>
       <button type="button" data-action="onboard-provider"><span data-icon="link"></span><span>Подключить GigaChat</span><span data-icon="corner"></span></button>
       <button type="button" data-action="onboard-workspace"><span data-icon="folder"></span><span>Выбрать рабочую папку</span><span data-icon="corner"></span></button>

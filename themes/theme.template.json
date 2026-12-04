@@ -1,0 +1,27 @@
+{
+  "version": 1,
+  "theme": {
+    "preset": "core",
+    "accent": "#a4ebc9",
+    "bg": "#11181b",
+    "panel": "#1b262a",
+    "text": "#eaf2ef",
+    "secondary": "#a8bdb9",
+    "font": "system",
+    "size": 14,
+    "density": "regular",
+    "material": "brushed",
+    "opacity": 100,
+    "glow": 3,
+    "motion": 90,
+    "fit": "cover",
+    "position": "center",
+    "scale": 100,
+    "blur": 0,
+    "darken": 25,
+    "saturation": 100,
+    "visibility": 100,
+    "festiveEffects": false,
+    "snowIntensity": 0
+  }
+}

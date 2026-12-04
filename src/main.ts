@@ -1,4 +1,5 @@
 import './style.css';
+import './themes.css';
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { byId, fillIcons, icon, make, readLocal, writeLocal } from './dom';
@@ -1260,7 +1261,7 @@ async function init() {
   renderModels();
   setSelected(undefined);
   if (!isTauri()) {
-    showNotice('composer-notice', 'Для запуска задач откройте приложение Giga Harness', true);
+    showNotice('composer-notice', 'Для запуска задач откройте приложение VANTA AGENT', true);
     return;
   }
   try {

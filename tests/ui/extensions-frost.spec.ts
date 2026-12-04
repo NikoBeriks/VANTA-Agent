@@ -1,7 +1,7 @@
 import { expect, test } from '@playwright/test';
 
-test.describe('Giga Extensions, MCP Manager & Frost Edition', () => {
-  test('renders Extensions, MCP Manager, Skill Router, and Frost Edition controls', async ({ page }) => {
+test.describe('Giga Extensions, MCP Manager & Frost', () => {
+  test('renders Extensions, MCP Manager, Skill Router, and Frost controls', async ({ page }) => {
     await page.goto('/');
 
     await page.getByRole('button', { name: 'Параметры задачи' }).click();
@@ -27,7 +27,7 @@ test.describe('Giga Extensions, MCP Manager & Frost Edition', () => {
     await expect(page.locator('#mcp-alias')).toBeVisible();
     await expect(page.locator('#mcp-auth')).toBeVisible();
 
-    // Switch to Theme -> Frost Edition
+    // Switch to Theme -> Frost
     await page.locator('button[data-settings="theme"]').click();
     await expect(page.locator('#theme-settings')).toBeVisible();
 
@@ -39,31 +39,29 @@ test.describe('Giga Extensions, MCP Manager & Frost Edition', () => {
     await expect(page.locator('html')).toHaveAttribute('data-festive', 'true');
     await expect(page.locator('#contrast-warning')).toBeHidden();
     await expect(page.locator('#frost-snow')).toBeVisible();
-    await expect(page.locator('.topbar .frost-hat')).toBeVisible();
 
     // Disable festive effects
     await page.locator('#festive-effects').uncheck();
     await expect(page.locator('html')).toHaveAttribute('data-festive', 'false');
     await expect(page.locator('#frost-snow')).toBeHidden();
-    await expect(page.locator('.topbar .frost-hat')).toBeHidden();
   });
 
   test('UI-THEME-LOGO updates top-left logo accent dynamically without restart across themes and custom colors', async ({ page }) => {
     await page.goto('/');
     const glyphColor = () => page.locator('.topbar .brand-logo-glyph').first().evaluate((el) => getComputedStyle(el).fill);
 
-    // Default Obsidian accent (#a4ebc9 -> rgb(164, 235, 201))
+    // Default Core accent (#a4ebc9 -> rgb(164, 235, 201))
     await expect.poll(glyphColor).toBe('rgb(164, 235, 201)');
 
-    // Switch to Frost Edition (#8cd3ff -> rgb(140, 211, 255)) with no restart
+    // Switch to Frost (#8cd3ff -> rgb(140, 211, 255)) with no restart
     await page.locator('[data-action="settings"]').click();
     await page.locator('button[data-settings="theme"]').click();
     await page.locator('button[data-preset="frost"]').click();
     await expect.poll(glyphColor).toBe('rgb(140, 211, 255)');
 
-    // Switch away to Crimson (#f4a8ae -> rgb(244, 168, 174))
-    await page.locator('button[data-preset="crimson"]').click();
-    await expect.poll(glyphColor).toBe('rgb(244, 168, 174)');
+    // Switch away to Amber (#ffba6b -> rgb(255, 186, 107))
+    await page.locator('button[data-preset="amber"]').click();
+    await expect.poll(glyphColor).toBe('rgb(255, 186, 107)');
 
     // Light background + custom accent preserves readable contrast
     await page.locator('input[type="text"][data-color="bg"]').fill('#f4f6f8');
