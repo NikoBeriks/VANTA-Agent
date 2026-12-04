@@ -143,7 +143,7 @@
     <header class="dialog-header"><h2 id="settings-heading">Настройки</h2><button type="button" class="icon-button" data-action="close-settings" data-icon="close" title="Закрыть" aria-label="Закрыть настройки"></button></header>
     <div class="dialog-layout">
       <nav class="settings-nav" aria-label="Разделы настроек">
-        <button type="button" data-settings="provider" aria-pressed="true"><span data-icon="link"></span>Подключение</button>
+        <button type="button" data-settings="provider" aria-pressed="true"><span data-icon="link"></span>Подключения</button>
         <button type="button" data-settings="keys" aria-pressed="false"><span data-icon="key"></span>Ключи AI Studio</button>
         <button type="button" data-settings="task" aria-pressed="false"><span data-icon="command"></span>Задача</button>
         <button type="button" data-settings="limits" aria-pressed="false"><span data-icon="bolt"></span>Лимиты задач</button>
@@ -153,14 +153,40 @@
       </nav>
       <div class="settings-content">
         <section id="provider-settings">
-          <h3>Подключение провайдера</h3>
+          <h3>Подключения</h3>
+          <div id="provider-catalog" hidden>
+            <form id="catalog-form">
+              <label class="field">Сервис
+                <select id="catalog-service"><option value="">Выберите сервис</option></select>
+              </label>
+              <p id="catalog-guide" class="secondary" role="status"></p>
+              <div id="catalog-setup" hidden>
+                <label class="field" id="catalog-endpoint-wrap">Адрес API<input id="catalog-endpoint" type="url" autocomplete="off" spellcheck="false"></label>
+                <label class="checks-toggle" id="catalog-auth-wrap"><input id="catalog-auth" type="checkbox">Сервер требует ключ</label>
+                <label class="field" id="catalog-key-wrap">Ключ сервиса<input id="catalog-key" type="password" autocomplete="off" spellcheck="false"></label>
+                <details class="advanced">
+                  <summary>Модель и возможности</summary>
+                  <label class="field">ID модели вручную<input id="catalog-manual-model" maxlength="256" type="text" autocomplete="off" spellcheck="false"></label>
+                  <label class="checks-toggle"><input id="catalog-tools" type="checkbox">Модель поддерживает инструменты</label>
+                  <label class="checks-toggle"><input id="catalog-vision" type="checkbox">Модель принимает изображения</label>
+                </details>
+                <div class="form-actions"><button type="submit" class="button primary" id="catalog-connect">Подключить сервис</button><button type="button" class="button" id="catalog-refresh">Обновить модели</button></div>
+              </div>
+            </form>
+            <div class="catalog-models" id="catalog-models" hidden>
+              <label class="field">Поиск по сохранённым моделям<input type="search" id="catalog-model-search" autocomplete="off" placeholder="ID модели или название подключения"></label>
+              <label class="field">Найденные модели<select id="catalog-model-results"></select></label>
+              <p class="secondary">Доступность запуска зависит от тарифа, региона и баланса.</p>
+            </div>
+            <p class="notice" role="status" id="catalog-message" hidden></p>
+          </div>
           <p id="provider-capabilities" class="secondary" hidden></p>
           <form id="provider-form">
             <fieldset class="provider-options">
               <legend>Источник ключа</legend>
               <label><input type="radio" name="source" value="studio"><span><strong>AI Studio</strong><small>Ключ из GigaChat AI Studio</small></span></label>
               <label><input type="radio" name="source" value="developers"><span><strong>Developers</strong><small>Ключ авторизации GigaChat API</small></span></label>
-              <label><input type="radio" name="source" value="custom"><span><strong>Совместимый API</strong><small>Свой HTTPS-адрес</small></span></label>
+              <label id="legacy-custom-choice"><input type="radio" name="source" value="custom"><span><strong>Совместимый API</strong><small>Свой HTTPS-адрес</small></span></label>
             </fieldset>
             <label id="key-wrap" class="field">API-ключ<input id="api-key" name="api-key" type="password" placeholder="Оставьте пустым для сохранённого профиля" autocomplete="off" spellcheck="false"></label>
             <label id="scope-wrap" class="field" hidden>Тип доступа

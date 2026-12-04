@@ -1,3 +1,4 @@
+import { verifyProviderCatalog } from './provider-catalog-acceptance.mjs';
 import { chromium, expect } from '@playwright/test';
 import { execFile, spawn } from 'node:child_process';
 import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
@@ -15,6 +16,7 @@ const phase3 = phase4 || process.argv.includes('--phase3');
 const measureFrost = process.argv.includes('--measure-frost');
 const office = process.argv.includes('--office');
 const themeGallery = process.argv.includes('--theme-gallery');
+const checkCatalog = process.argv.includes('--provider-catalog');
 const nativeMeasure = process.argv.includes('--measure-redesign');
 const upgradeOption = process.argv.indexOf('--upgrade-to');
 const upgradeTo = upgradeOption < 0 ? undefined : resolve(process.argv[upgradeOption + 1]);
@@ -656,11 +658,12 @@ try {
     upgrade = { history_id: previousTaskId, preferences: 'retained', project_memory: 'retained', project_file: 'retained', providers: checkProviderUpgrade ? ['AI Studio', 'Developers'] : undefined };
   }
   const gallery = themeGallery ? await captureThemeGallery(second.page) : undefined;
+  const providerCatalog = checkCatalog ? await verifyProviderCatalog(second.page) : undefined;
   const performance = nativeMeasure ? await measureRedesign(second) : undefined;
   const officeResult = office ? await verifyOffice(second.page) : undefined;
   await closeByWindowButton(second);
   assert.deepEqual(errors, []);
-  console.log(JSON.stringify({ status:'passed', startup_ms:first.startupMs, restart_ms:second.startupMs, window_controls:'passed', screenshots, theme_gallery:gallery, performance, phase3:phase3Result, phase4:phase4Result, office:officeResult, upgrade }));
+  console.log(JSON.stringify({ status:'passed', startup_ms:first.startupMs, restart_ms:second.startupMs, window_controls:'passed', screenshots, theme_gallery:gallery, performance, provider_catalog:providerCatalog, phase3:phase3Result, phase4:phase4Result, office:officeResult, upgrade }));
 } finally {
   for (const process of active) if (process.exitCode === null) process.kill();
   await rm(temporary, { recursive:true, force:true, maxRetries:8, retryDelay:400 });

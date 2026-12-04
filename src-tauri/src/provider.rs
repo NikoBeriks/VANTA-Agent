@@ -1,3 +1,5 @@
+mod anthropic;
+pub mod catalog;
 use crate::{
     agent::estimate_tokens,
     extensions::api_budget::{ApiBudgetManager, BudgetLease},
@@ -238,6 +240,7 @@ pub struct Provider {
     token: Arc<Mutex<Option<Token>>>,
     studio: Option<StudioAccess>,
     custom: CustomCapabilities,
+    anthropic: bool,
 }
 
 struct Token {
@@ -260,15 +263,21 @@ impl Provider {
             Source::Studio => (STUDIO_BASE.to_string(), Some("Bearer")),
             Source::Developers => (DEVELOPERS_BASE.to_string(), Some("Basic")),
             Source::Mock => (String::new(), None),
-            Source::Custom => (custom_endpoint(custom_base.as_deref())?, Some("Bearer")),
+            Source::Custom => {
+                let base = custom_endpoint(custom_base.as_deref())?;
+                let scheme = if base == anthropic::BASE { "" } else { "Bearer" };
+                (base, Some(scheme))
+            }
         };
+        let local = source == Source::Custom && local_endpoint(&base);
         let client = Client::builder()
-            .https_only(true)
+            .https_only(!local)
             .retry(reqwest::retry::never())
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(12))
             .read_timeout(Duration::from_secs(60))
             .timeout(Duration::from_secs(180));
+        let client = if local { client.no_proxy() } else { client };
         #[cfg(all(debug_assertions, feature = "local-api-fixture"))]
         let (client, base, oauth) = local_fixture::configure(client, source, &key, base)?;
         #[cfg(not(all(debug_assertions, feature = "local-api-fixture")))]
@@ -277,6 +286,7 @@ impl Provider {
             .build()
             .map_err(|_| "Не удалось создать защищённый HTTP-клиент".to_string())?;
         let authorization = scheme
+            .filter(|_| !local || !key.trim().is_empty())
             .map(|scheme| {
                 let key = key.trim();
                 if key.is_empty() {
@@ -298,6 +308,7 @@ impl Provider {
             None
         };
 
+        let anthropic = source == Source::Custom && base == anthropic::BASE;
         Ok(Self {
             source,
             client,
@@ -308,6 +319,7 @@ impl Provider {
             token: Arc::new(Mutex::new(None)),
             studio: None,
             custom: CustomCapabilities::default(),
+            anthropic,
         })
     }
 
@@ -363,6 +375,9 @@ impl Provider {
     pub async fn model_catalog(&self) -> Result<Vec<ModelInfo>, String> {
         if self.source == Source::Mock {
             return Ok(vec![model_capabilities(Source::Mock, MOCK_MODEL, true)]);
+        }
+        if self.anthropic {
+            return self.anthropic_catalog().await;
         }
 
         let deadline = Instant::now() + MAX_QUEUE_WAIT;
@@ -420,6 +435,36 @@ impl Provider {
             .collect())
     }
 
+    async fn anthropic_catalog(&self) -> Result<Vec<ModelInfo>, String> {
+        let deadline = Instant::now() + MAX_QUEUE_WAIT;
+        let mut endpoint = "models".to_owned();
+        let mut seen = HashSet::new();
+        let mut catalog = Vec::new();
+        for _ in 0..32 {
+            let (response, _, _) = self.request(Method::GET, &endpoint, None, false, deadline, None).await?;
+            let payload = read_json(response).await?;
+            let models = payload["data"].as_array().ok_or("Claude вернул неизвестный формат каталога")?;
+            for model in models {
+                if let Some(id) = model["id"].as_str().and_then(|id| validate_model_name(id).ok()) {
+                    if seen.insert(id.to_owned()) {
+                        catalog.push(model_capabilities(Source::Custom, id, true));
+                    }
+                }
+            }
+            if payload["has_more"].as_bool() != Some(true) {
+                if catalog.is_empty() { return Err("Claude вернул пустой каталог моделей".into()); }
+                return Ok(catalog);
+            }
+            let cursor = payload["last_id"].as_str().ok_or("В каталоге Claude отсутствует курсор")?;
+            let mut query = reqwest::Url::parse("https://api.anthropic.com/v1/models").map_err(|_| "Адрес каталога Claude некорректен")?;
+            query.query_pairs_mut().append_pair("after_id", cursor);
+            let next = format!("models?{}", query.query().unwrap_or_default());
+            if endpoint == next { return Err("Claude повторил курсор каталога".into()); }
+            endpoint = next;
+        }
+        Err("Каталог Claude превысил допустимое число страниц".into())
+    }
+
     pub async fn complete(
         &self,
         model: &str,
@@ -473,7 +518,13 @@ impl Provider {
             }
             return result;
         }
-        if !tools.is_empty() {
+        let completion_endpoint = if self.anthropic {
+            body = anthropic::body(model, messages, tools, options)?;
+            "messages"
+        } else {
+            "chat/completions"
+        };
+        if !self.anthropic && !tools.is_empty() {
             body["tools"] = json!(tools);
             body["tool_choice"] = json!("auto");
             if matches!(self.source, Source::Studio | Source::Custom) {
@@ -486,7 +537,7 @@ impl Provider {
         let (response, attempt, model_lease) = self
             .request(
                 Method::POST,
-                "chat/completions",
+                completion_endpoint,
                 Some(&body),
                 options.streaming,
                 deadline,
@@ -499,7 +550,9 @@ impl Provider {
             .and_then(|value| value.to_str().ok())
             .is_some_and(|value| value.starts_with("text/event-stream"));
         let reply = if event_stream {
-            read_stream(response, emit).await?
+            read_stream(response, emit, self.anthropic).await?
+        } else if self.anthropic {
+            anthropic::reply(&read_json(response).await?, emit)?
         } else {
             let value = read_json(response).await?;
             let mut reply = Reply::default();
@@ -540,7 +593,6 @@ impl Provider {
             let mut request = self
                 .client
                 .request(method.clone(), &endpoint)
-                .header(AUTHORIZATION, authorization.clone())
                 .header(
                     ACCEPT,
                     if streaming {
@@ -549,6 +601,12 @@ impl Provider {
                         "application/json"
                     },
                 );
+            if self.anthropic {
+                request = request.header("x-api-key", authorization.clone())
+                    .header("anthropic-version", anthropic::VERSION);
+            } else if !authorization.is_empty() {
+                request = request.header(AUTHORIZATION, authorization.clone());
+            }
             if let Some(body) = body {
                 request = request.json(body);
             }
@@ -669,6 +727,9 @@ impl Provider {
         &self,
         budget: Option<&CompletionBudget<'_>>,
     ) -> Result<HeaderValue, String> {
+        if self.source == Source::Custom && self.authorization.is_none() && local_endpoint(&self.base) {
+            return Ok(HeaderValue::from_static(""));
+        }
         let authorization = self
             .authorization
             .as_ref()
@@ -842,23 +903,34 @@ fn model_priority(source: Source, name: &str) -> u8 {
     }
 }
 
+fn loopback_host(host: Option<&str>) -> bool {
+    matches!(host, Some("127.0.0.1" | "[::1]" | "localhost"))
+}
+
+pub(crate) fn local_endpoint(endpoint: &str) -> bool {
+    reqwest::Url::parse(endpoint).is_ok_and(|url| loopback_host(url.host_str()))
+}
+
 pub fn custom_endpoint(raw: Option<&str>) -> Result<String, String> {
     let raw = raw.unwrap_or_default().trim();
-    let error = "Укажите корректный HTTPS-адрес API без логина, пароля, параметров и фрагмента";
-    if raw.len() > 256 || raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
+    let error = "Укажите адрес HTTPS или локальный HTTP без логина, пароля, параметров и фрагмента";
+    let (scheme, address) = raw.split_once("://").ok_or(error)?;
+    if raw.len() > 256 || raw.chars().any(|c| c.is_whitespace() || c.is_control() || c == '\\') {
         return Err(error.into());
     }
-    let url = reqwest::Url::parse(raw).map_err(|_| error)?;
-    if !raw.starts_with("https://")
-        || url.scheme() != "https"
-        || url.host_str().is_none()
+    let mut url = reqwest::Url::parse(raw).map_err(|_| error)?;
+    if url.host_str().is_none()
+        || (scheme != "https" && !(scheme == "http" && loopback_host(url.host_str())))
         || !url.username().is_empty()
         || url.password().is_some()
         || url.query().is_some()
         || url.fragment().is_some()
-        || raw[8..].split('/').next().is_some_and(|authority| authority.contains('@'))
+        || address.split('/').next().is_some_and(|authority| authority.contains('@'))
     {
         return Err(error.into());
+    }
+    if scheme == "http" && url.host_str() == Some("localhost") {
+        url.set_host(Some("127.0.0.1")).map_err(|_| error)?;
     }
     Ok(url.as_str().trim_end_matches('/').to_owned())
 }
@@ -868,7 +940,8 @@ fn secret_header(scheme: &str, value: &str) -> Result<HeaderValue, String> {
     {
         return Err("Ключ имеет некорректный формат".into());
     }
-    let mut header = HeaderValue::from_str(&format!("{scheme} {value}"))
+    let value = if scheme.is_empty() { value.to_owned() } else { format!("{scheme} {value}") };
+    let mut header = HeaderValue::from_str(&value)
         .map_err(|_| "Ключ имеет некорректный формат".to_string())?;
     header.set_sensitive(true);
     Ok(header)
@@ -1009,7 +1082,7 @@ fn network_error(error: &reqwest::Error) -> String {
     if error.is_timeout() {
         "Время ожидания ответа модели истекло".into()
     } else if error.is_connect() {
-        "Не удалось подключиться к GigaChat. Проверьте сеть и системные сертификаты".into()
+        "Не удалось подключиться к API. Проверьте сеть и системные сертификаты".into()
     } else {
         "Соединение с моделью прервано".into()
     }
@@ -1033,8 +1106,9 @@ async fn read_json(mut response: Response) -> Result<Value, String> {
 async fn read_stream(
     mut response: Response,
     emit: &mut (dyn FnMut(String) + Send),
+    anthropic: bool,
 ) -> Result<Reply, String> {
-    let mut parser = SseParser::default();
+    let mut parser = SseParser { anthropic: anthropic.then(anthropic::StreamState::default), ..SseParser::default() };
     let mut transferred = 0;
     while let Some(chunk) = response
         .chunk()
@@ -1062,6 +1136,7 @@ struct SseParser {
     event: Vec<u8>,
     reply: Reply,
     finished: bool,
+    anthropic: Option<anthropic::StreamState>,
 }
 
 impl SseParser {
@@ -1104,13 +1179,17 @@ impl SseParser {
         if self.event.is_empty() {
             return Ok(false);
         }
-        if self.event.eq(b"[DONE]") {
+        if self.anthropic.is_none() && self.event.eq(b"[DONE]") {
             self.finished = true;
             return Ok(true);
         }
         let value = serde_json::from_slice(&self.event)
             .map_err(|_| "Поток API модели содержит некорректное событие".to_string())?;
         self.event.clear();
+        if let Some(anthropic) = &mut self.anthropic {
+            self.finished |= anthropic.event(&value, &mut self.reply, emit)?;
+            return Ok(self.finished);
+        }
         self.finished |= apply_completion(&value, true, &mut self.reply, emit)?;
         Ok(false)
     }

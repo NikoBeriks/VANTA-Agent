@@ -379,7 +379,7 @@ impl Store {
 
     pub fn redaction_keys(&self) -> Result<Vec<String>, String> {
         let db = self.connection()?;
-        let mut query = db.prepare("SELECT secret FROM studio_keys UNION ALL SELECT secret FROM provider_connections UNION ALL SELECT secret FROM prefs WHERE secret IS NOT NULL")
+        let mut query = db.prepare("SELECT secret FROM studio_keys UNION ALL SELECT secret FROM provider_connections WHERE length(secret)>0 UNION ALL SELECT secret FROM prefs WHERE secret IS NOT NULL")
             .map_err(local_error)?;
         let secrets = query
             .query_map([], |r| r.get::<_, Vec<u8>>(0))

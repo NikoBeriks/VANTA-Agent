@@ -765,3 +765,109 @@ fn compatible_stream_requests_final_usage() {
     .unwrap();
     assert_eq!(body["stream_options"]["include_usage"], true);
 }
+
+#[tokio::test]
+async fn unauthenticated_local_model_catalog_uses_no_authorization_and_no_generation() {
+    let (base, requests) = http_fixture(vec![(
+        "200 OK",
+        "Content-Type: application/json\r\n",
+        r#"{"data":[{"id":"local-model"}]}"#,
+    )]);
+    let provider = Provider::new_with_base(
+        Source::Custom,
+        String::new(),
+        None,
+        Some(format!("{base}/v1")),
+    )
+    .unwrap();
+    assert_eq!(provider.models().await.unwrap(), ["local-model"]);
+    let request = received(&requests);
+    assert!(request.starts_with("GET /v1/models HTTP/1.1"));
+    assert!(!request.to_ascii_lowercase().contains("\nauthorization:"));
+    assert!(requests.recv_timeout(Duration::from_millis(100)).is_err());
+    assert!(custom_endpoint(Some("http://192.0.2.1:8000/v1")).is_err());
+}
+
+
+#[tokio::test]
+async fn registered_catalog_routes_use_documented_paths_and_separate_bearer_keys() {
+    for entry in catalog::PRESETS {
+        let catalog::Route::Compatible { base } = entry.route else {
+            continue;
+        };
+        let path = reqwest::Url::parse(base).unwrap().path().to_owned();
+        let key = format!("mock-key-{}", entry.id);
+        let response = r#"{"data":[{"id":"fixture-model"},{"id":"fixture-model"},{"id":"embedding-example"}]}"#;
+        let (mock_base, requests) = http_fixture(vec![(
+            "200 OK", "Content-Type: application/json\r\n", response,
+        )]);
+        let mut provider = Provider::new_with_base(Source::Custom, key.clone(), None, Some(base.into())).unwrap();
+        // Substitute only the transport origin. The selected preset supplies the path and credentials.
+        provider.base = format!("{mock_base}{path}");
+        provider.client = Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).build().unwrap();
+        assert_eq!(provider.models().await.unwrap(), ["fixture-model"]);
+        let request = received(&requests);
+        assert!(request.starts_with(&format!("GET {path}/models HTTP/1.1")));
+        assert!(request.contains(&format!("authorization: Bearer {key}\r\n")));
+        assert!(requests.recv_timeout(Duration::from_millis(100)).is_err());
+    }
+}
+
+#[tokio::test]
+async fn claude_catalog_and_messages_use_native_headers_and_paginated_ids() {
+    let events = concat!(
+        "event: message_start\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":8,\"output_tokens\":1}}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Привет\"}}\n\n",
+        "event: message_delta\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":3}}\n\n",
+        "event: message_stop\n",
+        "data: {\"type\":\"message_stop\"}\n\n",
+    );
+    let (base, requests) = http_fixture(vec![
+        ("200 OK", "Content-Type: application/json\r\n", r#"{"data":[{"id":"fixture-a"}],"has_more":true,"last_id":"fixture/a"}"#),
+        ("200 OK", "Content-Type: application/json\r\n", r#"{"data":[{"id":"fixture-b"}],"has_more":false}"#),
+        ("200 OK", "Content-Type: text/event-stream\r\n", events),
+    ]);
+    let mut provider = Provider::new_with_base(Source::Custom, "fixture-claude-key".into(), None, Some(anthropic::BASE.into())).unwrap();
+    provider.base = format!("{base}/v1");
+    provider.client = Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).build().unwrap();
+    assert_eq!(provider.models().await.unwrap(), ["fixture-a", "fixture-b"]);
+    let messages = [json!({"role":"system","content":"Use Markdown"}), json!({"role":"user","content":"Hello"})];
+    let reply = provider.complete("fixture-a", &messages, &Options::default(), &mut |_| {}).await.unwrap();
+    assert_eq!(reply.text, "Привет");
+    assert_eq!(reply.tokens, Some(11));
+    for path in ["GET /v1/models ", "GET /v1/models?after_id=fixture%2Fa ", "POST /v1/messages "] {
+        let request = received(&requests);
+        assert!(request.starts_with(path), "{request}");
+        assert!(request.contains("x-api-key: fixture-claude-key\r\n"));
+        assert!(request.contains("anthropic-version: 2023-06-01\r\n"));
+        assert!(!request.contains("\nauthorization:"));
+        if path.starts_with("POST") {
+            let payload: Value = serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+            assert_eq!(payload["system"], "Use Markdown");
+            assert_eq!(payload["messages"][0]["content"][0]["text"], "Hello");
+            assert_eq!(payload["max_tokens"], 4096);
+        }
+    }
+}
+
+#[test]
+fn claude_stream_reassembles_fragmented_tool_json_and_requires_message_stop() {
+    let mut parser = SseParser { anthropic: Some(anthropic::StreamState::default()), ..SseParser::default() };
+    let stream = concat!(
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tool_1\",\"name\":\"read_file\",\"input\":{}}}\n\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\"}}\n\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"\\\"note.txt\\\"}\"}}\n\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"}}\n\n",
+    );
+    for part in stream.as_bytes().chunks(13) {
+        assert!(!parser.push(part, &mut |_| {}).unwrap());
+    }
+    assert!(!parser.finished);
+    assert!(parser.push(b"data: {\"type\":\"message_stop\"}\n\n", &mut |_| {}).unwrap());
+    let call = parser.reply.native_call.unwrap();
+    assert_eq!(call.name, "read_file");
+    assert_eq!(call.arguments, r#"{"path":"note.txt"}"#);
+}
