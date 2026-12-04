@@ -15,6 +15,7 @@ const phase3 = phase4 || process.argv.includes('--phase3');
 const measureFrost = process.argv.includes('--measure-frost');
 const office = process.argv.includes('--office');
 const themeGallery = process.argv.includes('--theme-gallery');
+const mainScreens = process.argv.includes('--main-screens');
 const nativeMeasure = process.argv.includes('--measure-redesign');
 const upgradeOption = process.argv.indexOf('--upgrade-to');
 const upgradeTo = upgradeOption < 0 ? undefined : resolve(process.argv[upgradeOption + 1]);
@@ -543,6 +544,38 @@ async function captureThemeGallery(page) {
   return { dimensions, native_dpi: Number(stdout.trim()) };
 }
 
+async function captureWorkspaceScreens(page) {
+  await button(page, 'Развернуть').click();
+  await button(page, 'Восстановить размер').waitFor();
+  assert.equal((await nativeWindow()).maximized, true);
+  const capture = (name) => page.screenshot({path:join(screenshots, 'vanta-' + name + '.png'), animations:'disabled'});
+  await button(page, 'Настройки').click();
+  await button(page, 'Оформление').click();
+  await button(page, 'VANTA Black').click();
+  await button(page, 'Закрыть настройки').click();
+  await page.locator('#workspace-button').click();
+  await page.locator('#projects-dialog').waitFor();
+  await capture('projects');
+  await page.keyboard.press('Escape');
+  await page.locator('#history [data-action="open-run"]').filter({hasText:'GIGA_FIXTURE_TEST'}).first().click();
+  await page.getByText('Действия и проверки', {exact:true}).click();
+  await expect(page.locator('.run-details .trace-tool').first()).toBeVisible();
+  await capture('activity');
+  await button(page, 'Инспектор').click();
+  await button(page, 'Инструменты').click();
+  await capture('inspector');
+  await button(page, 'Инспектор').click();
+  await button(page, 'Настройки').click();
+  const close = button(page, 'Закрыть настройки');
+  await capture('connections');
+  for (const [section, file] of [['limits','limits'], ['extensions','extensions'], ['mcp','mcp'], ['theme','appearance']]) {
+    await page.locator('button[data-settings="' + section + '"]').click();
+    await page.locator('#' + section + '-settings').waitFor();
+    await capture(file);
+  }
+  await close.click();
+}
+
 async function measureRedesign(instance) {
   const { page, process } = instance;
   const settings = button(page, 'Настройки');
@@ -655,6 +688,7 @@ try {
     assert.equal(await readFile(join(workspace, 'answer.txt'), 'utf8'), 'good\n');
     upgrade = { history_id: previousTaskId, preferences: 'retained', project_memory: 'retained', project_file: 'retained', providers: checkProviderUpgrade ? ['AI Studio', 'Developers'] : undefined };
   }
+  if (mainScreens) await captureWorkspaceScreens(second.page);
   const gallery = themeGallery ? await captureThemeGallery(second.page) : undefined;
   const performance = nativeMeasure ? await measureRedesign(second) : undefined;
   const officeResult = office ? await verifyOffice(second.page) : undefined;
