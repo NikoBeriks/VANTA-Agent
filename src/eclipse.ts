@@ -85,7 +85,7 @@ export function initEclipse() {
   const corona = byId<HTMLCanvasElement>('eclipse-corona');
   const shadow = byId<HTMLCanvasElement>('eclipse-shadow');
   const rim = byId<HTMLCanvasElement>('eclipse-rim');
-  const paintDust = initDust(byId<HTMLCanvasElement>('eclipse-dust'));
+  let paintDust: ReturnType<typeof initDust> | undefined;
   let settings: Settings;
   let width = 0;
   let height = 0;
@@ -169,7 +169,9 @@ export function initEclipse() {
     time += delta;
     const breathe = .92 + Math.sin(settings.pulse && settings.animated ? (time + 1) * .012 : .012) * .08;
     const strength = settings.horizon * breathe;
-    paintDust({ width, height: height * .72, dpr, time, x, y, opacity: settings.particles * strength });
+    const opacity = settings.particles * strength;
+    if (opacity && !paintDust) paintDust = initDust(byId<HTMLCanvasElement>('eclipse-dust'));
+    paintDust?.({ width, height: height * .72, dpr, time, x, y, opacity });
   }
 
   function tick(now: number) {

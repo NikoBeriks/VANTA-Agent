@@ -51,3 +51,20 @@ test('Obsidian respects reduced motion and saves effect overrides independently'
   await expect(page.locator('#eclipse')).toHaveAttribute('data-render', 'running');
   await expect(page.locator('.wordmark-gradient')).toHaveCSS('animation-name', 'none');
 });
+
+test('starting in Off delays particle renderer creation until effects are enabled', async ({ page }) => {
+  await page.goto('/');
+  const appearance = async () => {
+    await page.getByRole('button', { name: 'Настройки', exact: true }).click();
+    await page.getByRole('button', { name: 'Оформление', exact: true }).click();
+    return page.getByLabel('Качество эффектов');
+  };
+  await (await appearance()).selectOption('off');
+  await page.reload();
+  const dust = page.locator('#eclipse-dust');
+  await expect(page.locator('#eclipse')).toBeHidden();
+  await expect(dust).not.toHaveAttribute('data-backend', /.+/);
+  await (await appearance()).selectOption('ultra');
+  await page.getByRole('button', { name: 'Закрыть настройки' }).click();
+  await expect(dust).toHaveAttribute('data-backend', /^(webgl2|canvas2d)$/);
+});

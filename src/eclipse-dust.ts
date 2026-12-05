@@ -76,6 +76,9 @@ function gpuDust(canvas: HTMLCanvasElement, gl: WebGL2RenderingContext, particle
   gl.vertexAttribPointer(1, 2, gl.FLOAT, false, 24, 16);
   gl.enable(gl.BLEND);
   gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+  let previousX = 0;
+  let previousY = 0;
+  let previousOpacity = 0;
   const locations = Object.fromEntries(['bounds', 'viewport', 'mouse', 'elapsed', 'ratio', 'opacity'].map((name) => [name, gl.getUniformLocation(program, name)]));
   return ({ width, height, dpr, time, x, y, opacity }: Frame, resized: boolean) => {
     if (resized) {
@@ -86,9 +89,16 @@ function gpuDust(canvas: HTMLCanvasElement, gl: WebGL2RenderingContext, particle
     }
     gl.clear(gl.COLOR_BUFFER_BIT);
     if (!opacity) return;
-    gl.uniform2f(locations.mouse, x, y);
+    if (resized || x !== previousX || y !== previousY) {
+      gl.uniform2f(locations.mouse, x, y);
+      previousX = x;
+      previousY = y;
+    }
     gl.uniform1f(locations.elapsed, time);
-    gl.uniform1f(locations.opacity, opacity);
+    if (resized || opacity !== previousOpacity) {
+      gl.uniform1f(locations.opacity, opacity);
+      previousOpacity = opacity;
+    }
     gl.drawArrays(gl.POINTS, 0, particles.length);
   };
 }
