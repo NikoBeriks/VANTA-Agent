@@ -96,7 +96,8 @@ export async function verifyProviderCatalog(page, screenshots) {
     await page.reload();
     await expect(page.locator('#model')).toHaveValue('fixture-beta');
     await expect(page.locator('#model option[value="fixture-alpha"]')).toHaveCount(1);
-    await button(page, 'Развернуть').click();
+    await expect(button(page, 'Развернуть').or(button(page, 'Восстановить размер'))).toBeVisible();
+    if (await button(page, 'Развернуть').isVisible()) await button(page, 'Развернуть').click();
     await button(page, 'Восстановить размер').waitFor();
     await button(page, 'Настройки').click();
     await page.locator('#catalog-service').selectOption('ollama');

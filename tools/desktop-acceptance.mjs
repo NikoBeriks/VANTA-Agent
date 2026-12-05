@@ -749,9 +749,9 @@ try {
   }
   if (mainScreens) await captureWorkspaceScreens(second.page);
   const gallery = themeGallery ? await captureThemeGallery(second.page) : undefined;
+  const officeResult = office ? await verifyOffice(second.page) : undefined;
   const providerCatalog = checkCatalog ? await verifyProviderCatalog(second.page, screenshots) : undefined;
   const performance = nativeMeasure ? await measureRedesign(second) : undefined;
-  const officeResult = office ? await verifyOffice(second.page) : undefined;
   if (projectless) second = await verifyProjectless(second);
   await closeByWindowButton(second);
   assert.deepEqual(errors, []);
