@@ -22,6 +22,7 @@ const checkCatalog = process.argv.includes('--provider-catalog');
 const projectless = process.argv.includes('--projectless');
 const checkModes = process.argv.includes('--agent-modes');
 const nativeMeasure = process.argv.includes('--measure-redesign');
+const workloadMeasure = process.argv.includes('--measure-workload');
 const sampleSeconds = Number(process.argv.find((arg) => arg.startsWith('--measure-seconds='))?.split('=')[1] ?? 12);
 assert(Number.isInteger(sampleSeconds) && sampleSeconds >= 10 && sampleSeconds <= 300, 'Invalid measurement duration');
 const upgradeOption = process.argv.indexOf('--upgrade-to');
@@ -800,6 +801,58 @@ async function measureRedesign(instance) {
   return { idle, horizon, minimized };
 }
 
+async function measureWorkload({ page, process }) {
+  const warmupSeconds = 4;
+  let chatParent;
+  const tasks = {
+    chat: async (iteration) => {
+      const id = await invoke(page, 'start_task', {
+        task: `Вопрос ${iteration + 1} в синтетическом диалоге`,
+        mode: 'chat', chatParent, allowChecks: false,
+      });
+      const run = await finishedRun(page, id);
+      assert.equal(run.status, 'done');
+      assert.equal(run.chat_parent, chatParent ?? null);
+      chatParent = id;
+    },
+    agent: async () => {
+      const file = join(workspace, 'answer.txt');
+      await writeFile(file, 'bad\n');
+      const id = await invoke(page, 'start_task', { task: 'GIGA_FIXTURE_TEST проверь файл', mode: 'agent', allowChecks: true });
+      assert.equal((await finishedRun(page, id)).status, 'done');
+      assert.equal(await readFile(file, 'utf8'), 'good\n');
+    },
+    team: async () => {
+      const team = await invoke(page, 'orch_start_session', {
+        task: 'Review the local test fixture', mode: 'developer_reviewer', allowParallel: false,
+      });
+      assert.equal(team.status, 'completed');
+      assert.equal(team.nodes.length, 3);
+    },
+  };
+  const results = {};
+  for (const [label, task] of Object.entries(tasks)) {
+    let sampling = true;
+    const sample = runFile('powershell.exe', [
+      '-NoProfile', '-NonInteractive', '-File', resolve('tools/idle-measure.ps1'),
+      '-ExistingProcessId', String(process.pid), '-Seconds', String(sampleSeconds),
+      '-WarmupSeconds', String(warmupSeconds), '-GpuCounters',
+    ], { windowsHide: true, timeout: (sampleSeconds + 40) * 1000 })
+      .then(({ stdout }) => JSON.parse(stdout))
+      .finally(() => { sampling = false; });
+    void sample.catch(() => {});
+    await pause(warmupSeconds * 1000);
+    let completed = 0;
+    while (sampling) {
+      await task(completed);
+      completed++;
+    }
+    assert(completed > 0);
+    results[label] = { completed, metrics: await sample };
+  }
+  return results;
+}
+
 try {
   const first = await start();
   const { page } = first;
@@ -873,10 +926,11 @@ try {
   const projectlessOfficeResult = projectlessOffice ? await verifyProjectlessOffice(second.page) : undefined;
   const providerCatalog = checkCatalog ? await verifyProviderCatalog(second.page, screenshots) : undefined;
   const performance = nativeMeasure ? await measureRedesign(second) : undefined;
+  const workload = workloadMeasure ? await measureWorkload(second) : undefined;
   if (projectless) second = await verifyProjectless(second);
   await closeByWindowButton(second);
   assert.deepEqual(errors, []);
-  console.log(JSON.stringify({ status:'passed', startup_ms:first.startupMs, restart_ms:second.startupMs, window_controls:'passed', screenshots, theme_gallery:gallery, performance, provider_catalog:providerCatalog, phase3:phase3Result, phase4:phase4Result, office:officeResult, projectless_office:projectlessOfficeResult, upgrade, projectless, agent_modes:agentModes }));
+  console.log(JSON.stringify({ status:'passed', startup_ms:first.startupMs, restart_ms:second.startupMs, window_controls:'passed', screenshots, theme_gallery:gallery, performance, workload, provider_catalog:providerCatalog, phase3:phase3Result, phase4:phase4Result, office:officeResult, projectless_office:projectlessOfficeResult, upgrade, projectless, agent_modes:agentModes }));
 } finally {
   for (const process of active) if (process.exitCode === null) process.kill();
   await rm(temporary, { recursive:true, force:true, maxRetries:8, retryDelay:400 });
