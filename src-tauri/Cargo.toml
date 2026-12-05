@@ -38,7 +38,7 @@ subtle = "2"
 png = "0.18"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-rusqlite = { version = "0.37", features = ["bundled"] }
+rusqlite = { version = "0.41", default-features = false, features = ["bundled", "cache", "fallible_uint"] }
 uuid = { version = "1", features = ["v4"] }
 ignore = "0.4"
 tempfile = "3"

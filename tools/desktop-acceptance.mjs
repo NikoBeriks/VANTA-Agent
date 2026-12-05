@@ -96,6 +96,11 @@ async function close(instance) {
 }
 const button = (page, name) => page.getByRole('button', { name, exact: true });
 
+async function ensureMaximized(page) {
+  if (!(await nativeWindow()).maximized) await button(page, 'Развернуть').click();
+  await button(page, 'Восстановить размер').waitFor();
+}
+
 async function openTaskSettings(page) {
   const settings = button(page, 'Параметры задачи');
   if (!(await settings.count())) return;
@@ -462,8 +467,7 @@ async function captureThemeGallery(page) {
   await finishedRun(page, id);
   await page.reload();
   await button(page, title).waitFor();
-  await button(page, 'Развернуть').click();
-  await button(page, 'Восстановить размер').waitFor();
+  await ensureMaximized(page);
   const task = page.locator('#task');
   await task.fill('Составь план проверок перед выпуском и отметь риски в текущих изменениях.');
   await task.evaluate((element) => { element.setSelectionRange(0, 0); element.blur(); });
@@ -602,8 +606,7 @@ async function captureThemeGallery(page) {
 }
 
 async function captureWorkspaceScreens(page) {
-  await button(page, 'Развернуть').click();
-  await button(page, 'Восстановить размер').waitFor();
+  await ensureMaximized(page);
   assert.equal((await nativeWindow()).maximized, true);
   const capture = (name) => page.screenshot({path:join(screenshots, 'vanta-' + name + '.png'), animations:'disabled'});
   await button(page, 'Настройки').click();
@@ -638,8 +641,7 @@ async function measureRedesign(instance) {
   const settings = button(page, 'Настройки');
   const appearance = button(page, 'Оформление');
   const root = page.locator('html');
-  await button(page, 'Развернуть').click();
-  await button(page, 'Восстановить размер').waitFor();
+  await ensureMaximized(page);
   const redesigned = await page.locator('#horizon-intensity').count() > 0;
   async function measure() {
     const { stdout } = await runFile('powershell.exe', [
