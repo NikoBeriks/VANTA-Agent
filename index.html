@@ -164,6 +164,7 @@
                 <label class="field" id="catalog-endpoint-wrap">Адрес API<input id="catalog-endpoint" type="url" autocomplete="off" spellcheck="false"></label>
                 <label class="checks-toggle" id="catalog-auth-wrap"><input id="catalog-auth" type="checkbox">Сервер требует ключ</label>
                 <label class="field" id="catalog-key-wrap">Ключ сервиса<input id="catalog-key" type="password" autocomplete="off" spellcheck="false"></label>
+                <label class="field">Имя подключения<input id="catalog-profile" type="text" autocomplete="off" maxlength="64" placeholder="По умолчанию"></label>
                 <details class="advanced">
                   <summary>Модель и возможности</summary>
                   <label class="field">ID модели вручную<input id="catalog-manual-model" maxlength="256" type="text" autocomplete="off" spellcheck="false"></label>
@@ -175,6 +176,7 @@
             </form>
             <div class="catalog-models" id="catalog-models" hidden>
               <label class="field">Поиск по сохранённым моделям<input type="search" id="catalog-model-search" autocomplete="off" placeholder="ID модели или название подключения"></label>
+              <label class="field" id="gemini-filter-wrap" hidden>Модели Gemini<select id="gemini-filter"><option value="all">Все модели</option><option value="free">Есть бесплатный тариф</option><option value="paid">Только платный тариф</option><option value="tools">Инструменты</option><option value="vision">Изображения</option><option value="reasoning">Рассуждение</option></select></label>
               <label class="field">Найденные модели<select id="catalog-model-results"></select></label>
               <p class="secondary">Доступность запуска зависит от тарифа, региона и баланса.</p>
             </div>
@@ -239,7 +241,7 @@
               <label class="select-pill"><span data-icon="bolt"></span><select id="mode" aria-label="Режим работы">
                 <option value="agent">Агент</option><option value="chat">Чат</option><option value="plan">План</option><option value="review">Проверка</option><option value="computer">Компьютер</option>
               </select><span data-icon="chevron"></span></label>
-              <label class="select-pill model-pill" id="run-key-wrap" hidden><select id="run-key" aria-label="Профиль ключа AI Studio"><option value="">Автовыбор профиля</option></select><span data-icon="chevron"></span></label>
+              <label class="select-pill model-pill" id="run-key-wrap" hidden><select id="run-key" aria-label="Профиль ключа AI Studio"><option value="">Основной профиль</option></select><span data-icon="chevron"></span></label>
           </div>
             <div class="composer-permissions" id="composer-permissions" role="group" aria-label="Доступы для задачи">
               <label id="allow-checks-wrap" class="checks-toggle" title="Разрешает запуск проектных проверок в выбранной папке"><input id="allow-checks" type="checkbox">Запуск проверок</label>
@@ -415,7 +417,7 @@
     <div class="task-dialog-body">
       <div id="recent-projects" class="recent-projects" aria-label="Недавние рабочие папки"></div>
       <p class="notice" id="projects-message" role="status" hidden></p>
-      <div class="form-actions"><button type="button" class="button primary" data-action="workspace"><span data-icon="folder"></span>Выбрать другую папку</button></div>
+      <div class="form-actions"><button type="button" id="detach-project" class="button subtle" data-action="detach-project" hidden>Отключить папку</button><button type="button" class="button primary" data-action="workspace"><span data-icon="folder"></span>Выбрать другую папку</button></div>
     </div>
   </dialog>
   <dialog id="resume-dialog" class="task-dialog" aria-labelledby="resume-heading">

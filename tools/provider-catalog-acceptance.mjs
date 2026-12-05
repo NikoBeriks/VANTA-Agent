@@ -42,6 +42,9 @@ export async function verifyProviderCatalog(page, screenshots) {
     const service = page.locator('#catalog-service');
     await service.waitFor();
     assert.equal(await service.locator('option:not([value=""])').count(), 44);
+    await service.selectOption('gemini');
+    await expect(page.locator('#catalog-guide')).toContainText('На бесплатном тарифе Google');
+    await page.screenshot({path:join(screenshots, 'windows-google-ai-studio.png')});
     await service.selectOption('bedrock');
     assert(await page.locator('#catalog-setup').isHidden());
     await expect(page.locator('#catalog-guide')).toContainText('регион AWS');

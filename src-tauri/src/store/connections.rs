@@ -13,7 +13,7 @@ impl Binding {
             Source::Custom => Self {
                 source: "custom",
                 endpoint: custom_endpoint(settings.custom_base_url.as_deref())?,
-                scope: String::new(),
+                scope: settings.custom_profile.clone(),
             },
             Source::Developers => {
                 if !matches!(
@@ -187,6 +187,7 @@ impl Store {
         settings.source = old.source;
         settings.scope = old.scope;
         settings.custom_base_url = old.custom_base_url;
+        settings.custom_profile = old.custom_profile;
         settings.custom_capabilities = old.custom_capabilities;
         let settings = serde_json::to_string(&settings).map_err(local_error)?;
         tx.execute(

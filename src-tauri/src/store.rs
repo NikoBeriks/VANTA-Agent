@@ -50,6 +50,7 @@ pub struct Settings {
     pub extra_dirs: Vec<String>,
     pub instructions: String,
     pub custom_base_url: Option<String>,
+    pub custom_profile: String,
     pub custom_capabilities: CustomCapabilities,
     #[serde(default = "default_max_steps")]
     pub max_steps: u32,
@@ -73,6 +74,7 @@ impl Default for Settings {
             extra_dirs: Vec::new(),
             instructions: String::new(),
             custom_base_url: None,
+            custom_profile: String::new(),
             custom_capabilities: CustomCapabilities::default(),
             max_steps: default_max_steps(),
             token_limit: default_token_limit(),
@@ -83,6 +85,11 @@ impl Default for Settings {
 
 impl Settings {
     pub fn model_info(&self, id: &str) -> ModelInfo {
+        if self.source == Source::Custom && self.custom_base_url.as_deref() == Some(crate::provider::gemini::BASE) {
+            if let Some(model) = crate::provider::gemini::model_info(id, false) {
+                return model;
+            }
+        }
         if self.source == Source::Custom && self.model == id {
             self.custom_capabilities.model(id)
         } else {
@@ -92,7 +99,14 @@ impl Settings {
 
     pub fn provider_identity(&self) -> (Source, String) {
         let binding = match self.source {
-            Source::Custom => self.custom_base_url.clone().unwrap_or_default(),
+            Source::Custom => {
+                let mut endpoint = self.custom_base_url.clone().unwrap_or_default();
+                if !self.custom_profile.is_empty() {
+                    endpoint.push('\n');
+                    endpoint.push_str(&self.custom_profile);
+                }
+                endpoint
+            }
             Source::Developers => self.scope.clone(),
             Source::Studio | Source::Mock => String::new(),
         };
@@ -127,6 +141,10 @@ pub struct Run {
     pub task: String,
     pub mode: Mode,
     pub workspace: String,
+    #[serde(default)]
+    pub managed_workspace: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_parent: Option<String>,
     pub status: String,
     pub answer: String,
     pub tokens: Option<u64>,
@@ -187,6 +205,8 @@ impl Run {
             task,
             mode,
             workspace,
+            managed_workspace: false,
+            chat_parent: None,
             status: "running".into(),
             answer: String::new(),
             tokens: None,
@@ -242,6 +262,8 @@ impl Run {
                 ("id".into(), serde_json::json!(self.id)),
                 ("task".into(), serde_json::json!(self.task)),
                 ("mode".into(), serde_json::json!(self.mode)),
+                ("managed_workspace".into(), serde_json::json!(self.managed_workspace)),
+                ("chat_parent".into(), serde_json::json!(self.chat_parent)),
                 ("status".into(), serde_json::json!(self.status)),
                 ("answer".into(), serde_json::json!(self.answer)),
                 ("events".into(), serde_json::json!(self.events)),
@@ -304,6 +326,13 @@ impl Run {
 #[derive(Clone)]
 pub struct Store(PathBuf);
 
+pub struct ManagedWorkspace {
+    pub path: String,
+    _root: crate::workspace::Workspace,
+    _sessions: crate::workspace::Workspace,
+    _session: crate::workspace::Workspace,
+}
+
 fn local_error(e: impl std::fmt::Display) -> String {
     format!("Локальное хранилище: {e}")
 }
@@ -329,6 +358,30 @@ impl Store {
 
     pub fn db_path(&self) -> &Path {
         &self.0
+    }
+
+    pub fn managed_workspace(&self, id: &str, create: bool) -> Result<ManagedWorkspace, String> {
+        use crate::workspace::{paths, Workspace};
+
+        let id = uuid::Uuid::parse_str(id).map_err(|_| "Недопустимый ID задачи")?;
+        let root = self.0.parent().ok_or("Отсутствует папка профиля VANTA")?;
+        let root_guard = Workspace::new(root.to_str().ok_or("Недопустимый путь профиля")?)?;
+        let sessions = root.join("session-workspaces");
+        if create && paths::kind(&sessions)?.is_none() {
+            match std::fs::create_dir(&sessions) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(local_error(error)),
+            }
+        }
+        let sessions_guard = Workspace::new(sessions.to_str().ok_or("Недопустимый путь сессий")?)?;
+        let path = sessions.join(id.to_string());
+        if create {
+            std::fs::create_dir(&path).map_err(local_error)?;
+        }
+        let path = path.into_os_string().into_string().map_err(|_| "Недопустимый путь сессии")?;
+        let session_guard = Workspace::new(&path)?;
+        Ok(ManagedWorkspace { path, _root: root_guard, _sessions: sessions_guard, _session: session_guard })
     }
 
     pub(crate) fn protect_bytes(&self, input: &[u8]) -> Result<Vec<u8>, String> {
@@ -367,6 +420,28 @@ impl Store {
             .optional()
             .map_err(local_error)?;
         serde_json::from_str(&value.ok_or("Задача не найдена")?).map_err(local_error)
+    }
+
+    pub fn chat_history(&self, run: &Run, settings: &Settings) -> Result<Vec<Run>, String> {
+        let mut next = run.chat_parent.clone();
+        let mut history = Vec::new();
+        let identity = settings.provider_identity();
+        while let Some(id) = next {
+            let turn = self.get_run(&id)?;
+            if turn.mode != Mode::Chat || turn.status != "done" {
+                return Err("Продолжить можно завершённый чат".into());
+            }
+            if turn.provider_identity.as_ref() != Some(&identity) || turn.studio_key_id != run.studio_key_id {
+                return Err("Для продолжения выберите исходное подключение. С другим подключением начните новый чат".into());
+            }
+            next = turn.chat_parent.clone();
+            history.push(turn);
+            if history.len() == 8 {
+                break;
+            }
+        }
+        history.reverse();
+        Ok(history)
     }
 
     pub fn recent_views(&self) -> Result<Vec<serde_json::Value>, String> {
@@ -705,6 +780,52 @@ mod tests {
         let view = parsed.view();
         assert_eq!(view["steps_used"], 0);
         assert_eq!(view["steps_remaining"], 0);
+    }
+
+    #[test]
+    fn managed_workspaces_are_distinct_and_can_be_reopened_by_run_id() {
+        let fixture = tempfile::tempdir().unwrap();
+        let store = Store::open(fixture.path().join("db.sqlite3")).unwrap();
+        let first = uuid::Uuid::new_v4().to_string();
+        let second = uuid::Uuid::new_v4().to_string();
+        let a = store.managed_workspace(&first, true).unwrap();
+        let b = store.managed_workspace(&second, true).unwrap();
+        std::fs::write(Path::new(&a.path).join("artifact.txt"), b"fixture").unwrap();
+        assert!(!Path::new(&b.path).join("artifact.txt").exists());
+        assert_eq!(store.managed_workspace(&first, false).unwrap().path, a.path);
+        assert!(store.managed_workspace(&first, true).is_err());
+        assert!(store.managed_workspace("../other-project", true).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn named_profiles_keep_separate_keys_and_chat_history_at_the_same_endpoint() {
+        let fixture = tempfile::tempdir().unwrap();
+        let store = Store::open(fixture.path().join("db.sqlite3")).unwrap();
+        let mut settings = Settings {
+            source: Source::Custom,
+            model: "fixture-model".into(),
+            custom_base_url: Some("https://models.example/v1".into()),
+            custom_profile: "Main".into(),
+            ..Settings::default()
+        };
+        let models = [settings.model.clone()];
+        store.save_connection(&settings, &models, Some("fixture-main")).unwrap();
+        let mut turn = Run::new("First turn".into(), Mode::Chat, String::new());
+        turn.provider_identity = Some(settings.provider_identity());
+        turn.status = "done".into();
+        store.save_run(&turn).unwrap();
+        let mut next = Run::new("Follow-up".into(), Mode::Chat, String::new());
+        next.chat_parent = Some(turn.id.clone());
+        assert_eq!(store.chat_history(&next, &settings).unwrap()[0].id, turn.id);
+
+        settings.custom_profile = "Reserve".into();
+        store.save_connection(&settings, &models, Some("fixture-reserve")).unwrap();
+        assert!(store.chat_history(&next, &settings).is_err());
+        assert_eq!(store.connection_key(&settings).unwrap().as_deref(), Some("fixture-reserve"));
+        settings.custom_profile = "Main".into();
+        store.activate_saved_connection(&settings, true).unwrap();
+        assert_eq!(store.key().unwrap().as_deref(), Some("fixture-main"));
     }
 
     #[test]

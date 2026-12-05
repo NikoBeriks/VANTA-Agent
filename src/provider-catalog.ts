@@ -8,10 +8,15 @@ type Route =
 
 type Preset = { id: string; name: string; group: string; route: Route };
 export type ConnectionChoice = { source: 'studio' | 'developers' | 'custom'; endpoint: string; scope: string; models: string[] };
+type GeminiMetadata = { id: string; name: string; tools: boolean; vision: boolean; reasoning: boolean; free_tier: boolean };
+let geminiModels = new Map<string, GeminiMetadata>();
+export const geminiEndpoint = 'https://generativelanguage.googleapis.com/v1beta/openai';
+export const geminiMetadata = (model: string) => geminiModels.get(model);
 export type CatalogInput = {
   preset: string;
   endpoint?: string;
   key: string;
+  profile?: string;
   model?: string;
   capabilities: { tools: boolean; vision: boolean };
   refresh: boolean;
@@ -21,6 +26,7 @@ let presets: Preset[] = [];
 const select = byId<HTMLSelectElement>('catalog-service');
 const endpoint = byId<HTMLInputElement>('catalog-endpoint');
 const key = byId<HTMLInputElement>('catalog-key');
+const profile = byId<HTMLInputElement>('catalog-profile');
 const auth = byId<HTMLInputElement>('catalog-auth');
 const connect = byId<HTMLButtonElement>('catalog-connect');
 const refresh = byId<HTMLButtonElement>('catalog-refresh');
@@ -55,6 +61,7 @@ function showRoute() {
   key.disabled = byId('catalog-key-wrap').hidden;
   guide.textContent = route?.kind === 'unavailable' ? route.requirements :
     route?.kind === 'giga_chat' ? 'Выберите AI Studio или Developers ниже.' :
+      select.value === 'gemini' ? 'На бесплатном тарифе Google может использовать запросы и ответы для улучшения продуктов. Доступ и квота зависят от проекта Google.' :
       route?.kind === 'compatible' || route?.kind === 'native' ? route.base :
         usable ? 'Укажите ID вручную, если сервер не предоставляет каталог.' : '';
   connect.disabled = !usable || busy;
@@ -66,7 +73,12 @@ export async function initProviderCatalog(
   onReady: () => void,
 ) {
   if (!isTauri()) return;
-  presets = (await invoke<Preset[]>('provider_presets').catch(() => [])) ?? [];
+  const [available, metadata] = await Promise.all([
+    invoke<Preset[]>('provider_presets').catch(() => []),
+    invoke<GeminiMetadata[]>('gemini_model_metadata').catch(() => []),
+  ]);
+  presets = available ?? [];
+  geminiModels = new Map((metadata ?? []).map((model) => [model.id, model]));
   if (!presets?.length) return;
   for (const group of [...new Set(presets.map((preset) => preset.group))]) {
     const list = make('optgroup');
@@ -86,6 +98,7 @@ export async function initProviderCatalog(
     const route = selected()?.route;
     endpoint.value = route && 'base' in route ? route.base : '';
     key.value = '';
+    profile.value = '';
     auth.checked = false;
     byId<HTMLInputElement>('catalog-manual-model').value = '';
     byId<HTMLInputElement>('catalog-tools').checked = false;
@@ -113,6 +126,7 @@ export async function initProviderCatalog(
       preset: select.value,
       endpoint: endpoint.disabled ? undefined : endpoint.value.trim(),
       key: refreshing || key.disabled ? '' : key.value.trim(),
+      profile: profile.value.trim() || undefined,
       model: byId<HTMLInputElement>('catalog-manual-model').value.trim() || undefined,
       capabilities: {
         tools: byId<HTMLInputElement>('catalog-tools').checked,

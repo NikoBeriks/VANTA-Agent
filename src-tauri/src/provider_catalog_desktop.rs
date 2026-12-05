@@ -12,6 +12,11 @@ pub fn provider_presets() -> &'static [catalog::Preset] {
 }
 
 #[tauri::command]
+pub fn gemini_model_metadata() -> &'static [giga_harness::provider::gemini::Metadata] {
+    giga_harness::provider::gemini::MODELS
+}
+
+#[tauri::command]
 pub fn provider_profiles(state: State<'_, Desktop>) -> Result<Vec<ConnectionChoice>, String> {
     state.store.connection_choices()
 }
@@ -22,6 +27,7 @@ pub struct CatalogInput {
     preset: String,
     endpoint: Option<String>,
     key: String,
+    profile: Option<String>,
     model: Option<String>,
     capabilities: CustomCapabilities,
     refresh: bool,
@@ -37,6 +43,7 @@ pub async fn connect_catalog(
     let (mut settings, _, _) = state.store.settings()?;
     settings.source = Source::Custom;
     settings.custom_base_url = Some(endpoint);
+    settings.custom_profile = profile_name(input.profile.as_deref())?;
     settings.custom_capabilities = input.capabilities;
     let previous_model = settings.model.clone();
     let manual_model = input
@@ -130,6 +137,7 @@ pub fn select_provider_profile(
         settings.custom_base_url = Some(giga_harness::provider::custom_endpoint(
             selection.endpoint.as_deref(),
         )?);
+        settings.custom_profile = profile_name(selection.scope.as_deref())?;
     } else if settings.source == Source::Developers {
         settings.scope = selection
             .scope
@@ -144,6 +152,14 @@ pub fn select_provider_profile(
         .provider = None;
     let (settings, _, _) = state.store.settings()?;
     Ok(reply(settings, models))
+}
+
+fn profile_name(input: Option<&str>) -> Result<String, String> {
+    let name = input.unwrap_or_default().trim();
+    if name.chars().count() > 64 || name.chars().any(char::is_control) {
+        return Err("Имя подключения должно содержать до 64 символов без управляющих знаков".into());
+    }
+    Ok(name.into())
 }
 
 fn reply(settings: Settings, models: Vec<String>) -> Connected {

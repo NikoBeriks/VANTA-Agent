@@ -796,7 +796,7 @@ async fn drive(
     if settings.model.is_empty() {
         return Err("Сначала подключите модель".into());
     }
-    let custom_without_tools = settings.source == Source::Custom && !settings.custom_capabilities.tools;
+    let custom_without_tools = settings.source == Source::Custom && !settings.model_info(&settings.model).supports_tools;
     let mut workspace = if run.mode == Mode::Chat || custom_without_tools {
         None
     } else {
@@ -992,6 +992,10 @@ async fn drive(
         }
     }
     let user_msg = json!({"role":"user","content":task});
+    let chat_history: Vec<Value> = store.chat_history(run, settings)?.into_iter().flat_map(|turn| [
+        json!({"role":"user","content":scrub_with_keys(&turn.task, keys, 16_000)}),
+        json!({"role":"assistant","content":scrub_with_keys(&turn.answer, keys, 24_000)}),
+    ]).collect();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(8 * 60);
     let mut repeats = LoopDetector::default();
     let mut allowed_for_run = HashSet::<String>::new();
@@ -1038,7 +1042,7 @@ async fn drive(
         let (mut messages, prompt_tokens) = request_messages(
             system_message(&system, protocol, run, keys),
             &user_msg,
-            &run.context,
+            if run.mode == Mode::Chat { &chat_history } else { &run.context },
             tool_schema_tokens + execution.images.estimated_tokens(),
             remaining,
         );
@@ -1047,6 +1051,9 @@ async fn drive(
         }
         if !execution.images.is_empty() {
             messages[1] = execution.images.message(&task, execution.computer.is_some());
+        }
+        if run.mode == Mode::Chat {
+            messages[1..].rotate_left(1);
         }
         let remaining_steps = run.max_steps - run.steps_used;
         if !warned_steps && remaining_steps <= (run.max_steps / 5).clamp(1, 5) {

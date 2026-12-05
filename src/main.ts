@@ -1,4 +1,4 @@
-import { catalogConnectionName, initProviderCatalog, savedProviders, type CatalogInput, type ConnectionChoice } from './provider-catalog';
+import { catalogConnectionName, geminiEndpoint, geminiMetadata, initProviderCatalog, savedProviders, type CatalogInput, type ConnectionChoice } from './provider-catalog';
 import './style.css';
 import './themes.css';
 import { invoke, isTauri } from '@tauri-apps/api/core';
@@ -31,6 +31,7 @@ type Settings = {
   extra_dirs?: string[];
   instructions?: string;
   custom_base_url?: string;
+  custom_profile?: string;
   custom_capabilities?: CustomCapabilities;
   max_steps?: number;
   token_limit?: number;
@@ -40,7 +41,7 @@ type RunEvent = { kind: string; text: string };
 type PlanStep = { title: string; status: string };
 type Progress = { api_requests?: number; steps_used?: number; max_steps?: number; steps_remaining?: number; token_limit?: number; tokens?: number; estimated_tokens?: number; tokens_used?: number; tokens_remaining?: number };
 type RunAccess = { allow_checks?: boolean; allow_commands?: boolean; allow_git_write?: boolean };
-type Run = Progress & RunAccess & { id: string; task: string; mode: Mode; status: string; answer: string; events: RunEvent[]; changed_files?: string[]; stop_reason?: string; studio_key_id?: string | null; plan?: PlanStep[]; structured_plan?: boolean };
+type Run = Progress & RunAccess & { id: string; task: string; mode: Mode; status: string; answer: string; events: RunEvent[]; managed_workspace?: boolean; chat_parent?: string | null; changed_files?: string[]; stop_reason?: string; studio_key_id?: string | null; plan?: PlanStep[]; structured_plan?: boolean };
 type Boot = { settings: Settings; runs: Run[]; connected: boolean; models?: string[]; vision_models?: string[]; tool_models?: string[] };
 type Attachment = { name: string; text: string } | { name: string; image: VisionInput };
 
@@ -144,7 +145,7 @@ function folderName(path: string) {
 }
 
 function allowsAgentTools() {
-  return settings.source !== 'custom' || settings.custom_capabilities?.tools === true;
+  return settings.source !== 'custom' || toolModels.has(settings.model) || settings.custom_capabilities?.tools === true;
 }
 
 function renderStatus() {
@@ -175,7 +176,7 @@ function renderStatus() {
   if (agentStatus.textContent !== status) agentStatus.textContent = status;
   byId('inspector-requests').textContent = typeof run?.api_requests === 'number' ? format.format(run.api_requests) : '–';
   byId('inspector-tokens').textContent = typeof run?.tokens === 'number' ? format.format(run.tokens) : '–';
-  byId('workspace-hint').textContent = modeField.value === 'chat' ? 'Чат без инструментов' : settings.workspace ? settings.workspace : 'Для работы с файлами выберите папку';
+  byId('workspace-hint').textContent = modeField.value === 'chat' ? '' : settings.workspace || 'Изолированная папка VANTA';
   byId('workspace-hint').title = byId('workspace-hint').textContent ?? '';
   byId('start').hidden = active();
   byId<HTMLButtonElement>('stop').hidden = !active();
@@ -191,9 +192,9 @@ function renderStatus() {
   byId('allow-computer-wrap').hidden = !isAgent || !target;
   byId('allow-computer-label').textContent = target || 'Выбранное окно';
   byId('allow-computer-wrap').title = target ? 'Доступ к окну «' + target + '» для одного запуска' : '';
-  allowChecks.disabled = active() || readonly;
-  allowCommands.disabled = active() || readonly;
-  allowGitWrite.disabled = active() || readonly;
+  allowChecks.disabled = active() || readonly || !settings.workspace;
+  allowCommands.disabled = active() || readonly || !settings.workspace;
+  allowGitWrite.disabled = active() || readonly || !settings.workspace;
   allowBrowser.disabled = active() || readonly;
   browserOrigin.hidden = !isAgent || !allowBrowser.checked;
   browserOrigin.disabled = allowBrowser.disabled;
@@ -202,7 +203,7 @@ function renderStatus() {
   const computer = modeField.value === 'computer';
   taskField.disabled = active() || computer;
   taskField.required = !computer;
-  taskField.placeholder = computer ? 'Откройте панель управления Windows…' : 'Опишите, что должен сделать агент…';
+  taskField.placeholder = computer ? 'Откройте панель управления Windows…' : modeField.value === 'chat' ? 'Напишите сообщение…' : 'Опишите, что должен сделать агент…';
   byId('start').setAttribute('aria-label', computer ? 'Открыть управление Windows' : 'Запустить задачу');
 }
 
@@ -230,17 +231,19 @@ function renderProgress(run?: Run) {
 }
 
 function currentConnectionName() {
-  return settings.source === 'custom' ? catalogConnectionName(settings.custom_base_url) : sources[settings.source];
+  if (settings.source !== 'custom') return sources[settings.source];
+  const service = catalogConnectionName(settings.custom_base_url);
+  return settings.custom_profile ? service + ' · ' + settings.custom_profile : service;
 }
 
 function sameConnection(profile: ConnectionChoice) {
   return profile.source === settings.source &&
-    (profile.source === 'custom' ? profile.endpoint === settings.custom_base_url :
+    (profile.source === 'custom' ? profile.endpoint === settings.custom_base_url && profile.scope === (settings.custom_profile ?? '') :
       profile.source === 'developers' ? profile.scope === settings.scope : true);
 }
 
 function profileName(profile: ConnectionChoice) {
-  if (profile.source === 'custom') return catalogConnectionName(profile.endpoint) + ' · ' + profile.endpoint;
+  if (profile.source === 'custom') return catalogConnectionName(profile.endpoint) + ' · ' + (profile.scope || profile.endpoint);
   if (profile.source === 'developers') return 'GigaChat Developers · ' + profile.scope;
   return 'GigaChat AI Studio';
 }
@@ -251,8 +254,10 @@ function renderModels() {
   if (connected && list.length) {
     const group = make('optgroup');
     group.label = currentConnectionName();
+    group.dataset.endpoint = settings.source === 'custom' ? settings.custom_base_url : '';
     for (const model of list) {
-      const option = make('option', '', visionModels.has(model) ? model + ' · изображения' : model);
+      const label = (group.dataset.endpoint === geminiEndpoint ? geminiMetadata(model)?.name : undefined) ?? model;
+      const option = make('option', '', visionModels.has(model) ? label + ' · изображения' : label);
       option.value = model;
       option.selected = model === settings.model;
       group.append(option);
@@ -269,8 +274,9 @@ function renderModels() {
     if (connected && sameConnection(profile)) continue;
     const group = make('optgroup');
     group.label = profileName(profile);
+    group.dataset.endpoint = profile.endpoint;
     for (const model of profile.models) {
-      const option = make('option', '', model);
+      const option = make('option', '', (profile.endpoint === geminiEndpoint ? geminiMetadata(model)?.name : undefined) ?? model);
       option.value = model;
       option.dataset.profileIndex = String(index);
       group.append(option);
@@ -284,6 +290,10 @@ function renderModels() {
 
 function renderModelSearch() {
   const filter = byId<HTMLInputElement>('catalog-model-search').value.trim().toLocaleLowerCase();
+  const geminiFilter = byId<HTMLSelectElement>('gemini-filter');
+  const showGemini = Boolean(modelField.querySelector(`optgroup[data-endpoint="${geminiEndpoint}"]`));
+  byId('gemini-filter-wrap').hidden = !showGemini;
+  if (!showGemini) geminiFilter.value = 'all';
   const result = byId<HTMLSelectElement>('catalog-model-results');
   byId('catalog-models').hidden = !connected && !providerProfiles.length;
   result.replaceChildren();
@@ -293,8 +303,20 @@ function renderModelSearch() {
   blank.selected = true;
   result.append(blank);
   for (const group of modelField.querySelectorAll('optgroup')) {
-    const matches = [...group.querySelectorAll('option')].filter((option) =>
-      (group.label + ' ' + option.textContent).toLocaleLowerCase().includes(filter));
+    const matches = [...group.querySelectorAll('option')].filter((option) => {
+      if (!(group.label + ' ' + option.value + ' ' + option.textContent).toLocaleLowerCase().includes(filter)) return false;
+      if (geminiFilter.value === 'all') return true;
+      const metadata = group.dataset.endpoint === geminiEndpoint ? geminiMetadata(option.value) : undefined;
+      if (!metadata) return false;
+      switch (geminiFilter.value) {
+        case 'free': return metadata.free_tier;
+        case 'paid': return !metadata.free_tier;
+        case 'tools': return metadata.tools;
+        case 'vision': return metadata.vision;
+        case 'reasoning': return metadata.reasoning;
+        default: return false;
+      }
+    });
     if (!matches.length) continue;
     const clone = group.cloneNode(false) as HTMLOptGroupElement;
     for (const option of matches) {
@@ -454,6 +476,17 @@ function renderFeed() {
   const traceWasOpen = previousTrace?.open && previousTrace.dataset.runId === run?.id;
   conversation.replaceChildren();
   if (!run) return;
+  const priorTurns: Run[] = [];
+  for (let parent = run.chat_parent; parent && priorTurns.length < 50;) {
+    const turn = runs.find((entry) => entry.id === parent && entry.mode === 'chat');
+    if (!turn || turn.id === run.id || priorTurns.includes(turn)) break;
+    priorTurns.unshift(turn);
+    parent = turn.chat_parent;
+  }
+  for (const turn of priorTurns) {
+    const prompt = turn.task.split('\n\n--- Контекст из приложенных файлов ---')[0];
+    conversation.append(make('blockquote', 'prompt', prompt), make('div', 'response-body', turn.answer));
+  }
   const heading = make('div', 'run-meta');
   heading.append(make('span', '', modes[run.mode] ?? run.mode), make('span', 'run-state', statusLabels[run.status] ?? run.status));
   const prompt = make('blockquote', 'prompt', run.task.split('\n\n--- Контекст из приложенных файлов ---')[0]);
@@ -613,7 +646,11 @@ function syncProvider(source: Source) {
   customVisionField.checked = existing && Boolean(settings.custom_capabilities?.vision);
   keyField.value = '';
   scopeField.value = settings.scope || fallback.scope;
-  byId('reasoning-wrap').hidden = source !== 'studio';
+  byId('reasoning-wrap').hidden = !canSetReasoning();
+}
+
+function canSetReasoning() {
+  return settings.source === 'studio' || (settings.source === 'custom' && settings.custom_base_url === geminiEndpoint && Boolean(geminiMetadata(settings.model)?.reasoning));
 }
 
 type SettingsSection = 'task' | 'provider' | 'theme' | 'limits' | 'keys' | 'extensions' | 'mcp';
@@ -679,6 +716,7 @@ async function connect(source: Source) {
 }
 
 function showProjects() {
+  byId('detach-project').hidden = !settings.workspace;
   const list = byId('recent-projects');
   const folders = [...new Set([settings.workspace, ...(settings.recent_workspaces ?? [])].filter(Boolean))].slice(0, 10);
   list.replaceChildren();
@@ -708,9 +746,15 @@ async function chooseWorkspace(recentPath?: string) {
   choosingWorkspace = true;
   try {
     const path = recentPath ?? await invoke<string | null>('choose_workspace');
-    if (!path) return;
-    const recent = (settings.recent_workspaces ?? []).filter((entry) => entry !== path);
-    await saveSettings({ workspace: path, recent_workspaces: [path, ...recent].slice(0, 10) });
+    if (path === null) return;
+    if (path) {
+      const recent = (settings.recent_workspaces ?? []).filter((entry) => entry !== path);
+      await saveSettings({ workspace: path, recent_workspaces: [path, ...recent].slice(0, 10) });
+    } else {
+      await saveSettings({ workspace: '' });
+      modeField.value = 'chat';
+      renderStatus();
+    }
     scheduleSkillRoute(taskField.value, settings.workspace);
     if (projectsDialog.open) projectsDialog.close();
     if (onboarding.open) {
@@ -719,7 +763,7 @@ async function chooseWorkspace(recentPath?: string) {
     }
     if (activeInspector === 'git') void loadGit(gitView);
     else renderInspector();
-    toast('Рабочая папка выбрана');
+    toast(path ? 'Рабочая папка выбрана' : 'Рабочая папка отключена');
   } catch (error) {
     if (projectsDialog.open) showNotice('projects-message', describe(error), true);
     else toast(describe(error), true);
@@ -730,6 +774,7 @@ async function chooseWorkspace(recentPath?: string) {
 
 function setSelected(id: string | undefined) {
   selectedId = id;
+  if (selected()?.mode === 'chat') modeField.value = 'chat';
   renderHistory();
   renderFeed();
   renderStatus();
@@ -808,12 +853,9 @@ async function startRun(resumeId?: string, continuation: Continuation = {}) {
     return;
   }
   const mode = previous?.mode ?? modeField.value as Mode;
-  if (!settings.workspace && ['plan', 'agent', 'review'].includes(mode)) {
-    if (resumeDialog.open) resumeDialog.close();
-    showNotice('composer-notice', 'Выберите рабочую папку проекта', true);
-    byId('workspace-button').focus();
-    return;
-  }
+  const selectedChat = selected();
+  const chatParent = !resumeId && mode === 'chat' && selectedChat?.mode === 'chat' && completed.has(selectedChat.status) ? selectedChat.id : undefined;
+  const managedWorkspace = previous?.managed_workspace ?? (mode !== 'chat' && !settings.workspace);
   const files = resumeId ? [] : attachments;
   const images = files.flatMap((file) => 'image' in file ? [file.image] : []);
   if (images.length && !visionModels.has(settings.model)) {
@@ -838,9 +880,9 @@ async function startRun(resumeId?: string, continuation: Continuation = {}) {
   const useMcp = externalTools && (resumeId ? resumeMcp.checked : allowMcp.checked);
   const selectedOrigin = (resumeId ? resumeOrigin : browserOrigin).value.trim();
   const access = {
-    allowChecks: externalTools && (resumeId ? resumeChecks.checked : allowChecks.checked),
-    allowCommands: externalTools && (resumeId ? resumeCommands.checked : allowCommands.checked),
-    allowGitWrite: externalTools && (resumeId ? resumeGit.checked : allowGitWrite.checked),
+    allowChecks: externalTools && !managedWorkspace && (resumeId ? resumeChecks.checked : allowChecks.checked),
+    allowCommands: externalTools && !managedWorkspace && (resumeId ? resumeCommands.checked : allowCommands.checked),
+    allowGitWrite: externalTools && !managedWorkspace && (resumeId ? resumeGit.checked : allowGitWrite.checked),
   };
   if (resumeId) submitResume.disabled = true;
   starting = true;
@@ -859,11 +901,14 @@ async function startRun(resumeId?: string, continuation: Continuation = {}) {
       selectedSkills: resumeId ? undefined : getSelectedSkills(),
       excludedSkills: resumeId ? undefined : getExcludedSkills(),
       ...(images.length ? { images } : {}),
+      ...(chatParent ? { chatParent } : {}),
       ...(resumeId ? { resumeId, ...continuation } : { studioKeyId }),
     });
     if (resumeId && resumeDialog.open) resumeDialog.close();
     const run: Run = {
       ...previous, id, task, mode, status: 'running', answer: '', events: [...previous?.events ?? []],
+      managed_workspace: managedWorkspace,
+      chat_parent: previous?.chat_parent ?? chatParent,
       studio_key_id: previous?.studio_key_id ?? studioKeyId,
       allow_checks: access.allowChecks, allow_commands: access.allowCommands, allow_git_write: access.allowGitWrite,
     };
@@ -1122,6 +1167,7 @@ const actionHandlers: Record<string, (control: HTMLElement) => void> = {
   projects: showProjects,
   'close-projects': () => projectsDialog.close(),
   'switch-project': (control) => { if (control.dataset.path) void chooseWorkspace(control.dataset.path); },
+  'detach-project': () => void chooseWorkspace(''),
   provider: () => showSettings('provider'),
   settings: () => showSettings('provider'),
   'task-settings': () => showSettings('task'),
@@ -1286,6 +1332,7 @@ providerForm.addEventListener('change', (event) => {
 });
 modelField.addEventListener('change', () => void selectModel(modelField.selectedOptions[0]));
 byId('catalog-model-search').addEventListener('input', renderModelSearch);
+byId('gemini-filter').addEventListener('change', renderModelSearch);
 const modelSearch = byId<HTMLSelectElement>('catalog-model-results');
 modelSearch.addEventListener('change', () => void selectModel(modelSearch.selectedOptions[0]));
 generationForm.addEventListener('submit', async (event) => {
@@ -1293,7 +1340,7 @@ generationForm.addEventListener('submit', async (event) => {
   const values = new FormData(generationForm);
   const number = (name: string) => values.get(name) ? Number(values.get(name)) : undefined;
   try {
-    await saveSettings({ options: { temperature: number('temperature'), top_p: number('top_p'), max_tokens: number('max_tokens'), reasoning_effort: settings.source === 'studio' ? String(values.get('reasoning_effort') || '') || undefined : undefined, streaming: values.has('streaming') } });
+    await saveSettings({ options: { temperature: number('temperature'), top_p: number('top_p'), max_tokens: number('max_tokens'), reasoning_effort: canSetReasoning() ? String(values.get('reasoning_effort') || '') || undefined : undefined, streaming: values.has('streaming') } });
     byId('generation-message').textContent = 'Параметры сохранены';
   } catch (error) {
     byId('generation-message').textContent = describe(error);
@@ -1411,6 +1458,7 @@ async function init() {
     visionModels = new Set(boot.vision_models);
     toolModels = new Set(boot.tool_models);
     runs = boot.runs;
+    if (!settings.workspace) modeField.value = 'chat';
     activeId = runs.find((run) => run.status === 'running')?.id;
     renderModels();
     setSelected(activeId ?? runs.find((run) => ['paused', 'interrupted'].includes(run.status))?.id);

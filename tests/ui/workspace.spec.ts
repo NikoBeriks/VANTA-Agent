@@ -6,7 +6,7 @@ test.beforeEach(async ({ page }) => {
     const scenario = new URLSearchParams(location.search).get('scenario');
     const seed = {
       settings: {
-        source: 'mock', model: 'test-model', workspace: 'C:/Fixture', theme: 'obsidian', scope: 'GIGACHAT_API_PERS',
+        source: 'mock', model: 'test-model', workspace: scenario === 'projectless' ? '' : 'C:/Fixture', theme: 'obsidian', scope: 'GIGACHAT_API_PERS',
         options: { streaming: true }, recent_workspaces: scenario === 'projects' ? ['C:/Fixture', 'C:/Other'] : [],
       },
       connected: true,
@@ -15,6 +15,7 @@ test.beforeEach(async ({ page }) => {
       runs: [],
     };
     let respond: ((e: unknown) => void) | undefined;
+    let chatTurn = 0;
     let callbackId = 0;
     let maximized = false;
     let minimized = false;
@@ -73,6 +74,14 @@ test.beforeEach(async ({ page }) => {
             return;
           case 'computer_clear': return;
           case 'start_task':
+            if (scenario === 'projectless' && args.mode !== (args.task === 'Create an artifact' ? 'agent' : 'chat')) throw Error('Wrong projectless mode');
+            if (scenario === 'projectless' && args.mode === 'chat') {
+              const prior = chatTurn ? 'chat-' + chatTurn : undefined;
+              if (args.chatParent !== prior) throw Error('Wrong conversation history');
+              const id = 'chat-' + ++chatTurn;
+              window.setTimeout(() => respond?.({ payload: { id, kind: 'final', text: 'Тестовый результат' } }), 40);
+              return id;
+            }
             if (scenario === 'vision') {
               const images = args.images as { data_url: string }[];
               if (args.task !== 'Describe the color' || images?.length !== 1 || !images[0].data_url.startsWith('data:image/png;base64,')) {
@@ -111,6 +120,34 @@ test.beforeEach(async ({ page }) => {
       },
     } });
   });
+});
+
+test('a projectless session starts a conversation directly from the composer', async ({ page }) => {
+  await page.goto('/?scenario=projectless');
+  await page.locator('#task').fill('Say hello');
+  await page.locator('#start').click();
+  await expect(page.locator('#response-body')).toHaveText('Тестовый результат');
+});
+
+test('agent mode can start without choosing a project', async ({ page }) => {
+  await page.goto('/?scenario=projectless');
+  await page.getByRole('button', { name: 'Параметры задачи' }).click();
+  await page.locator('#mode').selectOption('agent');
+  await page.getByRole('button', { name: 'Закрыть настройки' }).click();
+  await page.locator('#task').fill('Create an artifact');
+  await page.locator('#start').click();
+  await expect(page.locator('#response-body')).toHaveText('Тестовый результат');
+});
+
+test('a follow-up keeps previous turns visible in the conversation', async ({ page }) => {
+  await page.goto('/?scenario=projectless');
+  const task = page.locator('#task');
+  await task.fill('First turn');
+  await page.locator('#start').click();
+  await expect(page.locator('#response-body')).toHaveText('Тестовый результат');
+  await task.fill('Follow-up question');
+  await page.locator('#start').click();
+  await expect(page.locator('#feed blockquote')).toHaveText(['First turn', 'Follow-up question']);
 });
 
 test('vision composer previews images and requires an image-capable model', async ({ page }) => {

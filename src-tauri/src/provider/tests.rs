@@ -8,6 +8,24 @@ const KEY: &str = "test-key-not-a-secret";
 type FixtureReply = (&'static str, &'static str, &'static str);
 
 #[tokio::test]
+async fn gemini_discovers_chat_models_via_google_models_endpoint() {
+    let (base, requests) = http_fixture(vec![
+        ("200 OK", "Content-Type: application/json\r\n", r#"{"models":[{"name":"models/gemini-4-hydrogen","supportedGenerationMethods":["generateContent"]},{"name":"models/gemini-embedding-001","supportedGenerationMethods":["embedContent"]}],"nextPageToken":"cursor +"}"#),
+        ("200 OK", "Content-Type: application/json\r\n", r#"{"models":[{"name":"models/gemini-3.8-flash","supportedGenerationMethods":["generateContent"]}]}"#),
+    ]);
+    let mut provider = Provider::new_with_base(Source::Custom, KEY.into(), None,
+        Some("https://generativelanguage.googleapis.com/v1beta/openai".into())).unwrap();
+    provider.client = Client::builder().no_proxy().build().unwrap();
+    provider.base = format!("{base}/v1beta/openai");
+    assert_eq!(provider.models().await.unwrap(), ["gemini-4-hydrogen", "gemini-3.8-flash"]);
+    let first = received(&requests).to_ascii_lowercase();
+    assert!(first.starts_with("get /v1beta/models?pagesize=1000 "));
+    assert!(first.contains(&format!("x-goog-api-key: {KEY}")));
+    assert!(!first.contains("authorization:"));
+    assert!(received(&requests).contains("pageToken=cursor+%2B"));
+}
+
+#[tokio::test]
 async fn desktop_vision_sends_multipart_without_storing_the_input_pixels() {
     use crate::{
         agent::{self, Execution, Mode},
@@ -795,6 +813,9 @@ async fn registered_catalog_routes_use_documented_paths_and_separate_bearer_keys
         let catalog::Route::Compatible { base } = entry.route else {
             continue;
         };
+        if base == gemini::BASE {
+            continue; // Gemini has a dedicated native catalog test.
+        }
         let path = reqwest::Url::parse(base).unwrap().path().to_owned();
         let key = format!("mock-key-{}", entry.id);
         let response = r#"{"data":[{"id":"fixture-model"},{"id":"fixture-model"},{"id":"embedding-example"}]}"#;

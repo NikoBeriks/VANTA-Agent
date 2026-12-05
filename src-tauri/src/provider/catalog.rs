@@ -42,7 +42,7 @@ use Route::*;
 pub const PRESETS: &[Preset] = &[
     preset!("openai", "OpenAI", DIRECT, "https://developers.openai.com/api/reference/resources/models/methods/list", Compatible { base: "https://api.openai.com/v1" }),
     preset!("anthropic", "Anthropic (Claude)", DIRECT, "https://platform.claude.com/docs/en/api/models/list", Native { base: super::anthropic::BASE }),
-    preset!("gemini", "Google AI Studio (Gemini API)", DIRECT, "https://ai.google.dev/gemini-api/docs/openai", Compatible { base: "https://generativelanguage.googleapis.com/v1beta/openai" }),
+    preset!("gemini", "Google AI Studio (Gemini API)", DIRECT, "https://aistudio.google.com/docs/openai", Compatible { base: super::gemini::BASE }),
     preset!("deepseek", "DeepSeek", DIRECT, "https://api-docs.deepseek.com/api/list-models/", Compatible { base: "https://api.deepseek.com/v1" }),
     preset!("xai", "xAI (Grok)", DIRECT, "https://docs.x.ai/developers/rest-api-reference/inference/chat", Compatible { base: "https://api.x.ai/v1" }),
     preset!("mistral", "Mistral AI", DIRECT, "https://docs.mistral.ai/api/endpoint/models", Compatible { base: "https://api.mistral.ai/v1" }),

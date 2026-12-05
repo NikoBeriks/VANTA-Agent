@@ -135,9 +135,13 @@ async fn connect(
         }
     }
     if source == Source::Custom {
-        settings.custom_base_url = Some(custom_endpoint(
+        let endpoint = custom_endpoint(
             custom_base_url.as_deref().or(settings.custom_base_url.as_deref()),
-        )?);
+        )?;
+        if settings.custom_base_url.as_deref() != Some(&endpoint) {
+            settings.custom_profile.clear();
+        }
+        settings.custom_base_url = Some(endpoint);
     }
 
     let key = key.trim();
@@ -420,6 +424,7 @@ fn start_task(
     mode: Mode,
     allow_checks: bool,
     resume_id: Option<String>,
+    chat_parent: Option<String>,
     allow_commands: Option<bool>,
     allow_git_write: Option<bool>,
     confirm_interactive: Option<bool>,
@@ -479,7 +484,13 @@ fn start_task(
     if mode == Mode::Worker {
         return Err("Используйте giga-worker.exe для внешних задач".into());
     }
+    if mode == Mode::Computer {
+        return Err("Откройте панель управления Windows".into());
+    }
     let resuming = resume_id.is_some();
+    if chat_parent.is_some() && (mode != Mode::Chat || resuming) {
+        return Err("Предыдущий ответ относится только к новому сообщению в чате".into());
+    }
     if resuming && studio_key_id.is_some() {
         return Err("При продолжении используется профиль исходной задачи".into());
     }
@@ -487,7 +498,7 @@ fn start_task(
     let allow_browser = allow_browser.unwrap_or(false);
     let allow_mcp = allow_mcp.unwrap_or(false);
     if settings.source == Source::Custom
-        && !settings.custom_capabilities.tools
+        && !settings.model_info(&settings.model).supports_tools
         && (allow_computer || allow_browser || allow_mcp || allow_checks
             || allow_commands.unwrap_or(false) || allow_git_write.unwrap_or(false))
     {
@@ -505,16 +516,10 @@ fn start_task(
         return Err("Дополнительный бюджет и уточнение относятся к продолжению задачи".into());
     }
     agent::validate_budgets(extra_steps, extra_tokens, continuation_note.as_deref())?;
-    agent::validate_mode(mode, &settings.workspace)?;
-    let lease = if mode == Mode::Chat {
-        None
-    } else {
-        Some(store::workspace_lease(&settings.workspace)?)
-    };
-    let run = if let Some(resume_id) = resume_id {
+    let mut run = if let Some(resume_id) = resume_id {
         let previous = store.get_run(&resume_id)?;
         if previous.mode != mode
-            || previous.workspace != settings.workspace
+            || (!previous.managed_workspace && mode != Mode::Chat && previous.workspace != settings.workspace)
             || !previous.resumable()
             || previous
                 .provider_identity
@@ -530,15 +535,36 @@ fn start_task(
         let mut run = Run::new(
             agent::scrub_with_keys(&task, &keys, 32_000),
             mode,
-            settings.workspace.clone(),
+            if mode == Mode::Chat { String::new() } else { settings.workspace.clone() },
         );
-        run.studio_key_id = studio_key_id;
+        run.studio_key_id = if settings.source == Source::Studio && studio_key_id.is_none() {
+            Some(store.studio_primary_key_id()?)
+        } else {
+            studio_key_id
+        };
+        run.chat_parent = chat_parent;
         run.selected_skills =
             extensions::validate_skill_selection(selected_skills.unwrap_or_default())?;
         run.excluded_skills =
             extensions::validate_skill_selection(excluded_skills.unwrap_or_default())?;
         run
     };
+    if run.chat_parent.is_some() {
+        store.chat_history(&run, &settings)?;
+    }
+    let managed = if mode != Mode::Chat && (run.managed_workspace || (!resuming && run.workspace.is_empty())) {
+        let area = store.managed_workspace(&run.id, !resuming)?;
+        if resuming && area.path != run.workspace {
+            return Err("Путь изолированной рабочей папки изменился".into());
+        }
+        run.workspace.clone_from(&area.path);
+        run.managed_workspace = true;
+        Some(area)
+    } else {
+        None
+    };
+    agent::validate_mode(mode, &run.workspace)?;
+    let lease = if mode == Mode::Chat { None } else { Some(store::workspace_lease(&run.workspace)?) };
     let provider = if settings.source == Source::Studio || run.studio_key_id.is_some() {
         store.configured_provider(&settings, run.studio_key_id.as_deref())?
     } else {
@@ -552,8 +578,11 @@ fn start_task(
         }
     };
     let mut execution = agent::Execution::current_process(
-        allow_checks && settings.permission_profile != PermissionProfile::ReadOnly,
-    )?.with_local_extensions(&store)?;
+        allow_checks && !run.managed_workspace && settings.permission_profile != PermissionProfile::ReadOnly,
+    )?;
+    if mode != Mode::Chat && !run.managed_workspace {
+        execution = execution.with_local_extensions(&store)?;
+    }
     execution.extra_steps = extra_steps;
     execution.extra_tokens = extra_tokens;
     execution.continuation_note = continuation_note;
@@ -568,7 +597,7 @@ fn start_task(
     }
     if allow_browser {
         execution.browser = Some(giga_harness::browser::Browser::from_environment(
-            &settings.workspace,
+            &run.workspace,
             browser_origin.as_deref(),
             app.path()
                 .resource_dir()
@@ -577,10 +606,10 @@ fn start_task(
         )?);
     }
     if allow_mcp {
-        execution.mcp = match mcp_manager::build_runtime_mcp(&store, &settings.workspace)? {
+        execution.mcp = match mcp_manager::build_runtime_mcp(&store, &run.workspace)? {
             Some(mcp) => Some(mcp),
             None => Some(giga_harness::mcp::Mcp::from_environment(
-                &settings.workspace,
+                &run.workspace,
             )?),
         };
     }
@@ -598,6 +627,10 @@ fn start_task(
             execution.allow_commands = allow_commands.unwrap_or(true);
             execution.allow_git_write = allow_git_write.unwrap_or(true);
         }
+    }
+    if run.managed_workspace {
+        execution.allow_commands = false;
+        execution.allow_git_write = false;
     }
     let desktop = state.inner().clone();
     if allow_computer
@@ -659,6 +692,7 @@ fn start_task(
     tauri::async_runtime::spawn(async move {
         let mut terminal_event = None;
         {
+            let _managed = managed;
             let _lease = lease;
             let mut notify = |event: store::Event| {
                 if matches!(
@@ -787,10 +821,12 @@ fn undo_task(id: String, state: State<'_, Desktop>) -> Result<String, String> {
     }
     let mut run = state.store.get_run(&id)?;
     let (settings, _, _) = state.store.settings()?;
-    if run.workspace != settings.workspace {
+    let managed = run.managed_workspace.then(|| state.store.managed_workspace(&run.id, false)).transpose()?;
+    let authorized_workspace = managed.as_ref().map_or(settings.workspace.as_str(), |area| area.path.as_str());
+    if run.workspace != authorized_workspace {
         return Err("Откройте рабочую папку этой задачи".into());
     }
-    let _lease = store::workspace_lease(&settings.workspace)?;
+    let _lease = store::workspace_lease(authorized_workspace)?;
     run.recover_file_change(&state.store)?;
     if run.changes.is_empty() {
         return Err("В журнале задачи нет правок для восстановления".into());
@@ -877,6 +913,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             provider_catalog_desktop::provider_presets,
+            provider_catalog_desktop::gemini_model_metadata,
             provider_catalog_desktop::provider_profiles,
             provider_catalog_desktop::connect_catalog,
             provider_catalog_desktop::select_provider_profile,

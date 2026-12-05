@@ -4,6 +4,7 @@
   [switch]$Phase3,
   [switch]$Phase4,
   [switch]$Office,
+  [switch]$Projectless,
   [string]$UpgradeFrom,
   [switch]$ProviderUpgrade,
   [string]$Screenshots = (Join-Path (Split-Path $PSScriptRoot) 'docs/screenshots')
@@ -32,6 +33,7 @@ try {
     if ($Phase3) { $desktopOptions += '--phase3' }
     if ($Phase4) { $desktopOptions += '--phase4' }
     if ($Office) { $desktopOptions += '--office' }
+    if ($Projectless) { $desktopOptions += '--projectless' }
     if ($UpgradeFrom) { $desktopOptions += @('--upgrade-to', $setup) }
     if ($ProviderUpgrade) { $desktopOptions += '--provider-upgrade' }
     & node (Join-Path $PSScriptRoot 'desktop-acceptance.mjs') @desktopOptions

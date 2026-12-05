@@ -1,4 +1,5 @@
 mod anthropic;
+pub mod gemini;
 pub mod catalog;
 use crate::{
     agent::estimate_tokens,
@@ -241,6 +242,7 @@ pub struct Provider {
     studio: Option<StudioAccess>,
     custom: CustomCapabilities,
     anthropic: bool,
+    gemini: bool,
 }
 
 struct Token {
@@ -270,6 +272,7 @@ impl Provider {
             }
         };
         let local = source == Source::Custom && local_endpoint(&base);
+        let gemini = source == Source::Custom && base == gemini::BASE;
         let client = Client::builder()
             .https_only(!local)
             .retry(reqwest::retry::never())
@@ -320,6 +323,7 @@ impl Provider {
             studio: None,
             custom: CustomCapabilities::default(),
             anthropic,
+            gemini,
         })
     }
 
@@ -378,6 +382,9 @@ impl Provider {
         }
         if self.anthropic {
             return self.anthropic_catalog().await;
+        }
+        if self.gemini {
+            return self.gemini_catalog().await;
         }
 
         let deadline = Instant::now() + MAX_QUEUE_WAIT;
@@ -500,8 +507,15 @@ impl Provider {
         if model.trim().is_empty() || messages.is_empty() {
             return Err("Выберите модель и добавьте сообщение".into());
         }
-        let mut body = completion_body(model, messages, self.source, options, self.custom)?;
-        if self.source == Source::Custom && !self.custom.tools && !tools.is_empty() {
+        let metadata = self.gemini.then(|| gemini::metadata(model)).flatten();
+        let capabilities = metadata.map_or(self.custom, |item| CustomCapabilities { tools: item.tools, vision: item.vision });
+        let mut body = completion_body(model, messages, self.source, options, capabilities)?;
+        if self.gemini && metadata.is_some_and(|item| item.reasoning) {
+            if let Some(level @ ("minimal" | "low" | "medium" | "high")) = options.reasoning_effort.as_deref() {
+                body["reasoning_effort"] = json!(level);
+            }
+        }
+        if self.source == Source::Custom && !capabilities.tools && !tools.is_empty() {
             return Err("У этого профиля выключены вызовы инструментов".into());
         }
         if self.source == Source::Mock {

@@ -18,6 +18,7 @@ const office = process.argv.includes('--office');
 const themeGallery = process.argv.includes('--theme-gallery');
 const mainScreens = process.argv.includes('--main-screens');
 const checkCatalog = process.argv.includes('--provider-catalog');
+const projectless = process.argv.includes('--projectless');
 const nativeMeasure = process.argv.includes('--measure-redesign');
 const upgradeOption = process.argv.indexOf('--upgrade-to');
 const upgradeTo = upgradeOption < 0 ? undefined : resolve(process.argv[upgradeOption + 1]);
@@ -53,13 +54,13 @@ async function unusedPort() {
   return port;
 }
 
-async function start() {
+async function start(selectProject = true) {
   const port = await unusedPort();
   const url = 'http://127.0.0.1:' + port;
   const launchedAt = performance.now();
   const testEnvironment = { ...globalThis.process.env };
   if (phase3) delete testEnvironment.GIGA_HARNESS_BROWSER_RUNNER;
-  const process = spawn(exe, ['--workspace=' + workspace], {
+  const process = spawn(exe, selectProject ? ['--workspace=' + workspace] : [], {
     env: { ...testEnvironment, GIGA_HARNESS_PROFILE: profile,
       WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: '--remote-debugging-port=' + port + ' --remote-debugging-address=127.0.0.1' },
     stdio: 'ignore',
@@ -203,6 +204,60 @@ async function finishedRun(page, id) {
     await pause(250);
   }
   throw new Error('Временная задача не завершилась в срок');
+}
+
+async function verifyProjectless(instance) {
+  const { page } = instance;
+  assert.equal((await invoke(page, 'bootstrap')).settings.workspace, workspace);
+  await invoke(page, 'connect', { source: 'mock', key: '' });
+  await page.reload();
+  await page.locator('#workspace-button').click();
+  await button(page, 'Отключить папку').click();
+  const task = page.getByRole('textbox', { name: 'Задание' });
+  await page.locator('#attachments').setInputFiles({
+    name: 'fixture.txt', mimeType: 'text/plain', buffer: Buffer.from('Проверка вложения без проекта'),
+  });
+  await task.fill('Привет из тестового профиля');
+  await button(page, 'Запустить задачу').click();
+  await page.waitForFunction(() => document.querySelector('#response-body')?.textContent.includes('без обращения к сети.'));
+  await task.fill('Продолжи разговор');
+  await button(page, 'Запустить задачу').click();
+  await page.waitForFunction(() => document.querySelector('#feed blockquote:last-of-type')?.textContent === 'Продолжи разговор' &&
+    document.querySelector('#response-body')?.textContent.includes('без обращения к сети.'));
+  const boot = await invoke(page, 'bootstrap');
+  assert.equal(boot.settings.workspace, '');
+  const [followup, opening] = boot.runs;
+  assert.equal(opening.mode, 'chat');
+  assert.equal(followup.status, 'done');
+  assert.equal(followup.chat_parent, opening.id);
+  assert(opening.task.includes('Проверка вложения без проекта'));
+  assert(!(await page.locator('#feed blockquote').allTextContents()).some((line) => line.includes('fixture.txt')));
+  await page.screenshot({path:join(screenshots, 'windows-projectless-chat.png')});
+
+  const startAgent = () => invoke(page, 'start_task', {
+    task: 'GIGA_PHASE3_FIXTURE isolated artifact', mode: 'agent', allowChecks: false,
+  });
+  const id = await startAgent();
+  const run = await finishedRun(page, id);
+  assert.equal(run.status, 'done');
+  assert.equal(run.managed_workspace, true);
+  const path = join(profile, 'session-workspaces', id, 'answer.txt');
+  assert.equal(await readFile(path, 'utf8'), 'good\n');
+  const nextId = await startAgent();
+  assert.notEqual(nextId, id);
+  assert.equal((await finishedRun(page, nextId)).status, 'done');
+  assert.equal(await readFile(join(profile, 'session-workspaces', nextId, 'answer.txt'), 'utf8'), 'good\n');
+  await page.reload();
+  await page.locator(`[data-action="open-run"][data-run-id="${id}"]`).click();
+  await page.screenshot({path:join(screenshots, 'windows-projectless-agent.png')});
+  await page.locator(`[data-action="open-run"][data-run-id="${followup.id}"]`).click();
+  await closeByWindowButton(instance);
+  const restarted = await start(false);
+  assert.equal((await invoke(restarted.page, 'bootstrap')).settings.workspace, '');
+  await restarted.page.locator(`[data-action="open-run"][data-run-id="${followup.id}"]`).click();
+  assert.equal(await restarted.page.locator('#feed blockquote').count(), 2);
+  assert.equal(await readFile(path, 'utf8'), 'good\n');
+  return restarted;
 }
 
 async function verifyCalculator(page) {
@@ -670,7 +725,7 @@ try {
     await runFile(upgradeTo, ['/S', '/D=' + dirname(exe)], { windowsHide: true, timeout: 180_000 });
   }
 
-  const second = await start();
+  let second = await start(!projectless);
   if (checkProviderUpgrade) await verifyUpgradedProviders(second.page);
   await second.page.waitForFunction(() => document.querySelector('#model').value === 'giga-harness-mock');
   assert.equal(await second.page.locator('html').evaluate((node) => getComputedStyle(node).getPropertyValue('--accent').trim()), phase4 ? '#8cd3ff' : expectedAccent);
@@ -695,9 +750,10 @@ try {
   const providerCatalog = checkCatalog ? await verifyProviderCatalog(second.page, screenshots) : undefined;
   const performance = nativeMeasure ? await measureRedesign(second) : undefined;
   const officeResult = office ? await verifyOffice(second.page) : undefined;
+  if (projectless) second = await verifyProjectless(second);
   await closeByWindowButton(second);
   assert.deepEqual(errors, []);
-  console.log(JSON.stringify({ status:'passed', startup_ms:first.startupMs, restart_ms:second.startupMs, window_controls:'passed', screenshots, theme_gallery:gallery, performance, provider_catalog:providerCatalog, phase3:phase3Result, phase4:phase4Result, office:officeResult, upgrade }));
+  console.log(JSON.stringify({ status:'passed', startup_ms:first.startupMs, restart_ms:second.startupMs, window_controls:'passed', screenshots, theme_gallery:gallery, performance, provider_catalog:providerCatalog, phase3:phase3Result, phase4:phase4Result, office:officeResult, upgrade, projectless }));
 } finally {
   for (const process of active) if (process.exitCode === null) process.kill();
   await rm(temporary, { recursive:true, force:true, maxRetries:8, retryDelay:400 });

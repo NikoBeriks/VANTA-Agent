@@ -336,7 +336,8 @@ impl Store {
         id: Option<&str>,
     ) -> Result<Provider, String> {
         if settings.source == Source::Studio {
-            return Provider::with_studio_access(self.studio_access(id, Some(&settings.model))?);
+            let primary = if id.is_none() { Some(self.studio_primary_key_id()?) } else { None };
+            return Provider::with_studio_access(self.studio_access(id.or(primary.as_deref()), Some(&settings.model))?);
         }
         if id.is_some() {
             return Err("Профили ключей доступны при подключении AI Studio".into());
@@ -348,6 +349,14 @@ impl Store {
             settings.custom_base_url.clone(),
         )
         .map(|provider| provider.with_custom_capabilities(settings.custom_capabilities))
+    }
+
+    pub fn studio_primary_key_id(&self) -> Result<String, String> {
+        self.connection()?
+            .query_row("SELECT id FROM studio_keys WHERE is_primary=1", [], |row| row.get(0))
+            .optional()
+            .map_err(local_error)?
+            .ok_or_else(|| "Подключите основной ключ GigaChat AI Studio".into())
     }
 
     pub fn studio_key_provider(
@@ -371,7 +380,10 @@ impl Store {
                     ignore_auth_cooldown: true,
                 }
             }
-            None => self.studio_access(id, None)?,
+            None => {
+                let primary = if id.is_none() { Some(self.studio_primary_key_id()?) } else { None };
+                self.studio_access(id.or(primary.as_deref()), None)?
+            }
         };
         access.ignore_auth_cooldown |= id.is_some();
         Provider::with_studio_access(access)

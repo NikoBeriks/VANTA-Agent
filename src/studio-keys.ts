@@ -42,8 +42,8 @@ function action(label: string, onClick: () => void) {
 
 function renderPicker() {
   const previous = picker.value;
-  const automatic = new Option('Автовыбор профиля', '');
-  picker.replaceChildren(automatic, ...profiles.map((profile) => new Option(profile.name, profile.id)));
+  const primary = new Option('Основной профиль', '');
+  picker.replaceChildren(primary, ...profiles.map((profile) => new Option(profile.name, profile.id)));
   if (profiles.some((profile) => profile.id === previous)) picker.value = previous;
 }
 
