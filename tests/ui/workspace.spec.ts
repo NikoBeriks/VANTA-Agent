@@ -41,6 +41,11 @@ test.beforeEach(async ({ page }) => {
             if (args.event === 'giga:event') respond = callbacks.get(Number(args.handler));
             return 1;
           case 'bootstrap': return seed;
+          case 'search_history':
+            return args.query === 'архивная деталь' ? [{ id: 'old-run', task: 'Старый диалог', status: 'done' }] : [];
+          case 'open_history_run':
+            if (args.id !== 'old-run') throw Error('Wrong history entry');
+            return { id: 'old-run', task: 'Старый диалог', status: 'done', mode: 'chat', answer: 'Архивная деталь', events: [] };
           case 'save_settings':
             if (scenario === 'limits') {
               const settings = args.settings as { max_steps: number; token_limit: number };
@@ -544,4 +549,13 @@ test('history finds a saved turn by text in its answer regardless of case', asyn
   await expect(entry).toBeVisible();
   await entry.click();
   await expect(page.locator('#response-body')).toHaveText('Готово');
+});
+
+test('history opens a search result outside the initial list', async ({ page }) => {
+  await page.goto('/?scenario=artifacts');
+  const entry = page.getByRole('button', { name: 'Старый диалог' });
+  await expect(entry).toHaveCount(0);
+  await page.locator('#history-filter').fill('архивная деталь');
+  await entry.click();
+  await expect(page.locator('#response-body')).toHaveText('Архивная деталь');
 });

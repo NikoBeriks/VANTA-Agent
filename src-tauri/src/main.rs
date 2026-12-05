@@ -118,6 +118,19 @@ fn bootstrap(state: State<'_, Desktop>) -> Result<Boot, String> {
 }
 
 #[tauri::command]
+async fn search_history(query: String, state: State<'_, Desktop>) -> Result<Vec<serde_json::Value>, String> {
+    let store = state.store.clone();
+    tokio::task::spawn_blocking(move || store.search_history(&query, 250))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+fn open_history_run(id: String, state: State<'_, Desktop>) -> Result<serde_json::Value, String> {
+    Ok(state.store.get_run(&id)?.view())
+}
+
+#[tauri::command]
 async fn connect(
     source: Source,
     key: String,
@@ -969,6 +982,8 @@ fn main() {
             provider_catalog_desktop::connect_catalog,
             provider_catalog_desktop::select_provider_profile,
             bootstrap,
+            search_history,
+            open_history_run,
             connect,
             model_catalog,
             studio_keys,

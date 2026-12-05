@@ -499,6 +499,40 @@ impl Store {
         .collect()
     }
 
+    pub fn search_history(&self, query: &str, limit: usize) -> Result<Vec<serde_json::Value>, String> {
+        let query = query.trim().to_lowercase();
+        if query.is_empty() || query.len() > 512 {
+            return Ok(Vec::new());
+        }
+        let db = self.connection()?;
+        let mut stmt = db.prepare(
+            "SELECT id, status, json_extract(value, '$.task'), json_extract(value, '$.answer'),
+                    json_extract(value, '$.events') FROM runs ORDER BY seq DESC",
+        ).map_err(local_error)?;
+        let mut rows = stmt.query([]).map_err(local_error)?;
+        let mut matches = Vec::new();
+        let limit = limit.clamp(1, 250);
+        let contains = |text: &str| text.to_lowercase().contains(&query);
+        while let Some(row) = rows.next().map_err(local_error)? {
+            let task: String = row.get(2).map_err(local_error)?;
+            let answer: Option<String> = row.get(3).map_err(local_error)?;
+            if contains(&task) || answer.as_deref().is_some_and(contains) || {
+                let events: Option<String> = row.get(4).map_err(local_error)?;
+                events.and_then(|json| serde_json::from_str::<Vec<Event>>(&json).ok())
+                    .is_some_and(|events| events.iter().any(|event| contains(&event.text)))
+            } {
+                let id: String = row.get(0).map_err(local_error)?;
+                let status: String = row.get(1).map_err(local_error)?;
+                let title: String = task.lines().next().unwrap_or_default().chars().take(512).collect();
+                matches.push(serde_json::json!({ "id": id, "status": status, "task": title }));
+                if matches.len() == limit {
+                    break;
+                }
+            }
+        }
+        Ok(matches)
+    }
+
     pub fn mark_interrupted(&self) -> Result<(), String> {
         let db = self.connection()?;
         db.execute(
@@ -690,6 +724,24 @@ pub fn workspace_lease(path: &str) -> Result<std::fs::File, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_search_finds_saved_answers_outside_the_recent_window() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path().join("db.sqlite3")).unwrap();
+        let mut old = Run::new("Старый диалог".into(), Mode::Chat, String::new());
+        old.answer = "Ответ содержит Жёлтый отчёт".into();
+        store.save_run(&old).unwrap();
+        for index in 0..50 {
+            let recent = Run::new(format!("Задача {index}"), Mode::Chat, String::new());
+            store.save_run(&recent).unwrap();
+        }
+        let matches = store.search_history("жЁЛТЫЙ", 50).unwrap();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0]["id"], old.id);
+        assert_eq!(matches[0]["task"], old.task);
+        assert!(matches[0].get("answer").is_none());
+    }
 
     #[test]
     fn free_only_requires_a_verified_free_generation_route() {

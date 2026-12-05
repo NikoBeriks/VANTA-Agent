@@ -48,6 +48,7 @@ type PlanStep = { title: string; status: string };
 type Progress = { api_requests?: number; steps_used?: number; max_steps?: number; steps_remaining?: number; token_limit?: number; tokens?: number; estimated_tokens?: number; tokens_used?: number; tokens_remaining?: number };
 type RunAccess = { allow_checks?: boolean; allow_commands?: boolean; allow_git_write?: boolean };
 type Run = Progress & RunAccess & { id: string; task: string; mode: Mode; execution_mode?: Mode; status: string; answer: string; events: RunEvent[]; managed_workspace?: boolean; chat_parent?: string | null; changed_files?: string[]; artifacts?: string[]; stop_reason?: string; studio_key_id?: string | null; plan?: PlanStep[]; structured_plan?: boolean };
+type HistoryEntry = Pick<Run, 'id' | 'task' | 'status'>;
 type Boot = { settings: Settings; runs: Run[]; connected: boolean; models?: string[]; vision_models?: string[]; tool_models?: string[] };
 type Attachment = { name: string; text: string } | { name: string; image: VisionInput };
 
@@ -116,6 +117,10 @@ let cancelling = false;
 let connected = false;
 let connecting = false;
 let historyLimit = 50;
+let historyMatches: HistoryEntry[] = [];
+let historyTimer = 0;
+let historyRequest = 0;
+let historySelection = 0;
 let activeInspector = 'plan';
 let activeLog = 'all';
 let renderedInspector = '';
@@ -406,11 +411,51 @@ async function selectModel(option: HTMLOptionElement | undefined) {
   }
 }
 
+function updateHistorySearch() {
+  const request = ++historyRequest;
+  clearTimeout(historyTimer);
+  const query = byId<HTMLInputElement>('history-filter').value.trim();
+  historyLimit = 50;
+  historyMatches = [];
+  renderHistory();
+  if (!query || !isTauri()) return;
+  historyTimer = window.setTimeout(async () => {
+    try {
+      const results = await invoke<HistoryEntry[]>('search_history', { query });
+      if (request !== historyRequest) return;
+      historyMatches = results;
+      renderHistory();
+    } catch (error) {
+      if (request === historyRequest) toast(describe(error), true);
+    }
+  }, 200);
+}
+
+async function openHistoryRun(id: string | undefined) {
+  const request = ++historySelection;
+  if (!id || runs.some((run) => run.id === id)) {
+    setSelected(id);
+    return;
+  }
+  try {
+    const run = await invoke<Run>('open_history_run', { id });
+    if (historySelection !== request) return;
+    if (!runs.some((known) => known.id === run.id)) runs.push(run);
+    setSelected(id);
+  } catch (error) {
+    if (historySelection === request) toast(describe(error), true);
+  }
+}
+
 function renderHistory() {
   const filter = byId<HTMLInputElement>('history-filter').value.trim().toLocaleLowerCase('ru');
   const includes = (text: string) => text.toLocaleLowerCase('ru').includes(filter);
-  const list = runs.filter((run) => !filter || includes(run.task) || includes(run.answer) ||
+  const list: HistoryEntry[] = runs.filter((run) => !filter || includes(run.task) || includes(run.answer) ||
     run.events.some((event) => includes(event.text)));
+  if (filter && historyMatches.length) {
+    const known = new Set(list.map((run) => run.id));
+    list.push(...historyMatches.filter((run) => !known.has(run.id)));
+  }
   list.sort((a, b) => Number(pinned.has(b.id)) - Number(pinned.has(a.id)));
   const history = byId('history');
   history.replaceChildren();
@@ -856,6 +901,7 @@ async function chooseWorkspace(recentPath?: string) {
 }
 
 function setSelected(id: string | undefined) {
+  historySelection++;
   selectedId = id;
   const run = selected();
   if (run && (run.execution_mode ?? run.mode) === 'chat') modeField.value = run.mode;
@@ -1392,7 +1438,7 @@ const actionHandlers: Record<string, (control: HTMLElement) => void> = {
     if (control.dataset.mode) changeMode(control.dataset.mode);
   },
   'open-mcp': () => showSettings('mcp'),
-  'open-run': (control) => setSelected(control.dataset.runId),
+  'open-run': (control) => void openHistoryRun(control.dataset.runId),
   'more-history': () => { historyLimit += 50; renderHistory(); },
   'history-search': () => {
     if (shell.dataset.nav === 'closed') actionHandlers['toggle-nav'](byId('toggle-nav'));
@@ -1525,7 +1571,7 @@ instructionsForm.addEventListener('submit', async (event) => {
 modeField.addEventListener('change', () => { renderStatus(); if (modeField.value === 'computer') openComputer(); });
 allowBrowser.addEventListener('change', renderStatus);
 resumeBrowser.addEventListener('change', () => { resumeOrigin.hidden = !resumeBrowser.checked; });
-byId('history-filter').addEventListener('input', () => { historyLimit = 50; renderHistory(); });
+byId('history-filter').addEventListener('input', updateHistorySearch);
 byId('inspector-content').addEventListener('focusout', () => {
   if (!toolDialog.open && activeInspector === 'tools') scheduleDetails();
 });
