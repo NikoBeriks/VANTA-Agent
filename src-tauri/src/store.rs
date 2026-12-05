@@ -49,6 +49,7 @@ pub struct Settings {
     pub permission_profile: PermissionProfile,
     pub extra_dirs: Vec<String>,
     pub instructions: String,
+    pub project_memory_enabled: bool,
     pub custom_base_url: Option<String>,
     pub custom_profile: String,
     pub custom_capabilities: CustomCapabilities,
@@ -73,6 +74,7 @@ impl Default for Settings {
             permission_profile: PermissionProfile::Workspace,
             extra_dirs: Vec::new(),
             instructions: String::new(),
+            project_memory_enabled: true,
             custom_base_url: None,
             custom_profile: String::new(),
             custom_capabilities: CustomCapabilities::default(),
@@ -140,6 +142,8 @@ pub struct Run {
     pub id: String,
     pub task: String,
     pub mode: Mode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_execution_mode: Option<Mode>,
     pub workspace: String,
     #[serde(default)]
     pub managed_workspace: bool,
@@ -204,6 +208,7 @@ impl Run {
             id: uuid::Uuid::new_v4().to_string(),
             task,
             mode,
+            auto_execution_mode: None,
             workspace,
             managed_workspace: false,
             chat_parent: None,
@@ -262,11 +267,15 @@ impl Run {
                 ("id".into(), serde_json::json!(self.id)),
                 ("task".into(), serde_json::json!(self.task)),
                 ("mode".into(), serde_json::json!(self.mode)),
+                ("execution_mode".into(), serde_json::json!(self.execution_mode())),
                 ("managed_workspace".into(), serde_json::json!(self.managed_workspace)),
                 ("chat_parent".into(), serde_json::json!(self.chat_parent)),
                 ("status".into(), serde_json::json!(self.status)),
                 ("answer".into(), serde_json::json!(self.answer)),
                 ("events".into(), serde_json::json!(self.events)),
+                ("artifacts".into(), serde_json::json!(self.changes.iter()
+                    .filter(|change| change.produced_file())
+                    .map(|change| &change.path).collect::<Vec<_>>())),
                 (
                     "changed_files".into(),
                     serde_json::json!(self
@@ -301,6 +310,14 @@ impl Run {
         self.tokens
             .unwrap_or(0)
             .saturating_add(self.estimated_tokens)
+    }
+
+    pub fn execution_mode(&self) -> Mode {
+        match self.mode {
+            Mode::Auto if self.auto_execution_mode == Some(Mode::Agent) => Mode::Agent,
+            Mode::Auto => Mode::Chat,
+            mode => mode,
+        }
     }
 
     pub fn resumable(&self) -> bool {
@@ -428,7 +445,7 @@ impl Store {
         let identity = settings.provider_identity();
         while let Some(id) = next {
             let turn = self.get_run(&id)?;
-            if turn.mode != Mode::Chat || turn.status != "done" {
+            if turn.execution_mode() != Mode::Chat || turn.status != "done" {
                 return Err("Продолжить можно завершённый чат".into());
             }
             if turn.provider_identity.as_ref() != Some(&identity) || turn.studio_key_id != run.studio_key_id {
@@ -514,6 +531,15 @@ impl Store {
              ON CONFLICT(workspace) DO UPDATE SET content=excluded.content, updated_at=excluded.updated_at",
             params![key, content, now],
         ).map_err(local_error)?;
+        Ok(())
+    }
+
+    pub fn delete_project_memory(&self, workspace: &str) -> Result<(), String> {
+        let key = memory_key(workspace);
+        if key.is_empty() {
+            return Err("Выберите проект".into());
+        }
+        self.connection()?.execute("DELETE FROM project_memory WHERE workspace=?1", [key]).map_err(local_error)?;
         Ok(())
     }
 }
@@ -838,6 +864,9 @@ mod tests {
             .unwrap();
         store.save_memory("C:\\RepoB", "Python unittest").unwrap();
         assert_eq!(store.get_memory("C:\\RepoA").unwrap(), "Uses cargo nextest");
+        assert_eq!(store.get_memory("C:\\RepoB").unwrap(), "Python unittest");
+        store.delete_project_memory("C:\\RepoA").unwrap();
+        assert_eq!(store.get_memory("C:\\RepoA").unwrap(), "");
         assert_eq!(store.get_memory("C:\\RepoB").unwrap(), "Python unittest");
     }
 }

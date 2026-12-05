@@ -436,16 +436,20 @@ function render() {
   byId<HTMLButtonElement>('orch-rerun').disabled = running || !cur;
 }
 
+export function openOrchestrator(task?: string) {
+  const dialog = byId<HTMLDialogElement>('orchestrator-dialog');
+  if (task !== undefined) byId<HTMLTextAreaElement>('orch-task').value = task;
+  setNotice('');
+  if (!dialog.open) dialog.showModal();
+  void refreshData();
+}
+
 export function initOrchestratorUi() {
   const btn = document.getElementById('orchestrator-btn');
   const dialog = document.getElementById('orchestrator-dialog') as HTMLDialogElement | null;
   if (!btn || !dialog) return;
 
-  btn.addEventListener('click', () => {
-    setNotice('');
-    dialog.showModal();
-    void refreshData();
-  });
+  btn.addEventListener('click', () => openOrchestrator());
 
   byId('orch-close').addEventListener('click', () => dialog.close());
 

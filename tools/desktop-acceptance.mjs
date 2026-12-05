@@ -19,7 +19,10 @@ const themeGallery = process.argv.includes('--theme-gallery');
 const mainScreens = process.argv.includes('--main-screens');
 const checkCatalog = process.argv.includes('--provider-catalog');
 const projectless = process.argv.includes('--projectless');
+const checkModes = process.argv.includes('--agent-modes');
 const nativeMeasure = process.argv.includes('--measure-redesign');
+const sampleSeconds = Number(process.argv.find((arg) => arg.startsWith('--measure-seconds='))?.split('=')[1] ?? 12);
+assert(Number.isInteger(sampleSeconds) && sampleSeconds >= 10 && sampleSeconds <= 300, 'Invalid measurement duration');
 const upgradeOption = process.argv.indexOf('--upgrade-to');
 const upgradeTo = upgradeOption < 0 ? undefined : resolve(process.argv[upgradeOption + 1]);
 const checkProviderUpgrade = process.argv.includes('--provider-upgrade');
@@ -265,6 +268,60 @@ async function verifyProjectless(instance) {
   return restarted;
 }
 
+async function verifyAgentModes(page) {
+  const task = 'GIGA_FIXTURE_TEST policy test';
+  const fixture = join(workspace, 'answer.txt');
+  await writeFile(fixture, 'bad\n');
+  for (const mode of ['plan', 'review']) {
+    const id = await invoke(page, 'start_task', { task, mode, allowChecks: true, allowCommands: true, allowGitWrite: true });
+    const run = await finishedRun(page, id);
+    assert.equal(run.status, 'done');
+    assert.equal(run.allow_checks, false);
+    assert.equal(run.allow_commands, false);
+    assert.equal(await readFile(fixture, 'utf8'), 'bad\n');
+  }
+  const id = await invoke(page, 'start_task', { task, mode: 'auto', allowChecks: false });
+  const run = await finishedRun(page, id);
+  assert.equal(run.status, 'done');
+  assert.equal(run.mode, 'auto');
+  assert.equal(run.execution_mode, 'agent');
+  assert.equal(await readFile(fixture, 'utf8'), 'good\n');
+  assert(run.artifacts.includes('answer.txt'));
+  await assert.rejects(invoke(page, 'artifact_action', { id, path: '../answer.txt', action: 'open' }));
+  await page.reload();
+  await page.locator(`[data-action="open-run"][data-run-id="${id}"]`).click();
+  await expect(page.getByRole('button', { name: 'Расположение answer.txt' })).toBeVisible();
+  await page.screenshot({path:join(screenshots, 'windows-artifact.png')});
+
+  await button(page, 'Параметры задачи').click();
+  await page.locator('#mode').selectOption('team');
+  await page.screenshot({path:join(screenshots, 'windows-agent-modes.png')});
+  await button(page, 'Закрыть настройки').click();
+  await page.locator('#task').fill('Review the local test fixture');
+  await button(page, 'Запустить задачу').click();
+  await expect(page.locator('#orch-task')).toHaveValue('Review the local test fixture');
+  const team = await invoke(page, 'orch_start_session', { task: 'Review the local test fixture', mode: 'developer_reviewer', allowParallel: false });
+  assert.equal(team.status, 'completed');
+  assert(team.nodes.length >= 2);
+  await button(page.locator('#orchestrator-dialog'), 'Закрыть').click();
+
+  const { settings } = await invoke(page, 'bootstrap');
+  await invoke(page, 'save_memory', { content: 'Synthetic note for memory verification' });
+  await invoke(page, 'save_settings', { settings: { ...settings, project_memory_enabled: false } });
+  assert.equal((await invoke(page, 'context_preview')).memory_preview, '');
+  await invoke(page, 'delete_project_memory');
+  assert.equal(await invoke(page, 'get_memory'), '');
+  await invoke(page, 'save_settings', { settings: { ...settings, workspace: '' } });
+  const chatId = await invoke(page, 'start_task', { task: 'Hello in Auto', mode: 'auto', allowChecks: false });
+  const chat = await finishedRun(page, chatId);
+  assert.equal(chat.status, 'done');
+  assert.equal(chat.execution_mode, 'chat');
+  assert.equal(chat.managed_workspace, false);
+  await invoke(page, 'save_settings', { settings });
+  await page.reload();
+  return { auto_chat: true, auto_agent: true, plan_review_readonly: true, team_nodes: team.nodes.length, artifact: 'answer.txt', project_memory: 'disabled and deleted' };
+}
+
 async function verifyCalculator(page) {
   const isCalculator = ({ title }) => /^(calculator|калькулятор)$/iu.test(title);
   if ((await invoke(page, 'computer_windows')).some(isCalculator)) return 'already open';
@@ -313,9 +370,9 @@ async function verifyPhase3(page) {
     server.listen(0, '127.0.0.1', ok);
   });
   const origin = 'http://127.0.0.1:' + server.address().port;
+  const { settings } = await invoke(page, 'bootstrap');
   try {
     await writeFile(join(workspace, 'answer.txt'), 'bad\n');
-    const { settings } = await invoke(page, 'bootstrap');
     await invoke(page, 'save_settings', { settings: { ...settings, max_steps: 2 } });
     const task = { task: 'GIGA_PHASE3_FIXTURE', mode: 'agent', allowChecks: true };
     const id = await invoke(page, 'start_task', task);
@@ -353,6 +410,7 @@ async function verifyPhase3(page) {
   } finally {
     server.closeAllConnections();
     await new Promise((resolve) => server.close(resolve));
+    await invoke(page, 'save_settings', { settings });
   }
 }
 
@@ -646,8 +704,8 @@ async function measureRedesign(instance) {
   async function measure() {
     const { stdout } = await runFile('powershell.exe', [
       '-NoProfile', '-NonInteractive', '-File', resolve('tools/idle-measure.ps1'),
-      '-ExistingProcessId', String(process.pid), '-Seconds', '12', '-WarmupSeconds', '4', '-GpuCounters',
-    ], { windowsHide: true, timeout: 45_000 });
+      '-ExistingProcessId', String(process.pid), '-Seconds', String(sampleSeconds), '-WarmupSeconds', '4', '-GpuCounters',
+    ], { windowsHide: true, timeout: (sampleSeconds + 40) * 1000 });
     return JSON.parse(stdout);
   }
   async function setHorizon(intensity) {
@@ -749,13 +807,14 @@ try {
   }
   if (mainScreens) await captureWorkspaceScreens(second.page);
   const gallery = themeGallery ? await captureThemeGallery(second.page) : undefined;
+  const agentModes = checkModes ? await verifyAgentModes(second.page) : undefined;
   const officeResult = office ? await verifyOffice(second.page) : undefined;
   const providerCatalog = checkCatalog ? await verifyProviderCatalog(second.page, screenshots) : undefined;
   const performance = nativeMeasure ? await measureRedesign(second) : undefined;
   if (projectless) second = await verifyProjectless(second);
   await closeByWindowButton(second);
   assert.deepEqual(errors, []);
-  console.log(JSON.stringify({ status:'passed', startup_ms:first.startupMs, restart_ms:second.startupMs, window_controls:'passed', screenshots, theme_gallery:gallery, performance, provider_catalog:providerCatalog, phase3:phase3Result, phase4:phase4Result, office:officeResult, upgrade, projectless }));
+  console.log(JSON.stringify({ status:'passed', startup_ms:first.startupMs, restart_ms:second.startupMs, window_controls:'passed', screenshots, theme_gallery:gallery, performance, provider_catalog:providerCatalog, phase3:phase3Result, phase4:phase4Result, office:officeResult, upgrade, projectless, agent_modes:agentModes }));
 } finally {
   for (const process of active) if (process.exitCode === null) process.kill();
   await rm(temporary, { recursive:true, force:true, maxRetries:8, retryDelay:400 });

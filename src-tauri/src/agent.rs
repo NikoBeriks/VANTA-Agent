@@ -28,6 +28,7 @@ mod native;
 #[serde(rename_all = "snake_case")]
 pub enum Mode {
     Chat,
+    Auto,
     Plan,
     Agent,
     Review,
@@ -397,7 +398,11 @@ fn decode(text: &str) -> Result<Action, &'static str> {
 }
 
 pub fn preview_context(store: &Store, settings: &Settings, run: Option<&Run>) -> ContextPreview {
-    let memory_preview = store.get_memory(&settings.workspace).unwrap_or_default();
+    let memory_preview = if settings.project_memory_enabled {
+        store.get_memory(&settings.workspace).unwrap_or_default()
+    } else {
+        String::new()
+    };
     let summary_preview = run.map(|r| r.summary.clone()).unwrap_or_default();
     let has_agents_md = !settings.workspace.is_empty()
         && Path::new(&settings.workspace).join("AGENTS.md").is_file();
@@ -444,6 +449,15 @@ pub fn validate_mode(mode: Mode, workspace: &str) -> Result<(), String> {
         Workspace::new(workspace)?;
     }
     Ok(())
+}
+
+pub fn automatic_mode(settings: &Settings, has_external_tools: bool) -> Mode {
+    let supports_tools = settings.source != Source::Custom || settings.model_info(&settings.model).supports_tools;
+    if supports_tools && (!settings.workspace.is_empty() || has_external_tools) {
+        Mode::Agent
+    } else {
+        Mode::Chat
+    }
 }
 
 fn clip(text: &str, limit: usize) -> &str {
@@ -630,7 +644,7 @@ fn prepare_run(run: &mut Run, settings: &Settings, execution: &Execution) -> Res
     }
     run.status = "running".into();
     let writable = settings.permission_profile != PermissionProfile::ReadOnly
-        && matches!(run.mode, Mode::Agent | Mode::Worker);
+        && matches!(run.execution_mode(), Mode::Agent | Mode::Worker);
     run.allow_checks = writable && execution.allow_checks;
     run.allow_commands = writable && execution.allow_commands;
     run.allow_git_write = writable && execution.allow_git_write;
@@ -732,7 +746,7 @@ pub async fn execute(
         Err(error) => ("error", "error", scrub_with_keys(&error, keys, 2500)),
     };
     run.status = status.into();
-    if let Some(hooks) = &execution.hooks {
+    if let Some(hooks) = execution.hooks.as_ref().filter(|_| matches!(run.mode, Mode::Agent | Mode::Worker)) {
         let end_event = if status == "done" {
             HookEvent::TaskCompleted
         } else {
@@ -792,18 +806,20 @@ async fn drive(
     keys: &[String],
 ) -> Result<String, String> {
     validate_task(&run.task)?;
-    validate_mode(run.mode, &run.workspace)?;
+    let mode = run.execution_mode();
+    let hooks = execution.hooks.as_ref().filter(|_| matches!(run.mode, Mode::Agent | Mode::Worker));
+    validate_mode(mode, &run.workspace)?;
     if settings.model.is_empty() {
         return Err("Сначала подключите модель".into());
     }
     let custom_without_tools = settings.source == Source::Custom && !settings.model_info(&settings.model).supports_tools;
-    let mut workspace = if run.mode == Mode::Chat || custom_without_tools {
+    let mut workspace = if mode == Mode::Chat || custom_without_tools {
         None
     } else {
         Some(Workspace::new(&run.workspace)?)
     };
-    let readonly = settings.permission_profile == PermissionProfile::ReadOnly;
-    let writable = !readonly && matches!(run.mode, Mode::Agent | Mode::Worker);
+    let readonly = settings.permission_profile == PermissionProfile::ReadOnly || matches!(mode, Mode::Plan | Mode::Review);
+    let writable = !readonly && matches!(mode, Mode::Agent | Mode::Worker);
     let allow_checks = run.allow_checks;
     let allow_commands = run.allow_commands;
     let allow_git_write = run.allow_git_write;
@@ -815,13 +831,18 @@ async fn drive(
     } else {
         "Ты помощник Giga Harness. Ответь на языке пользователя. Инструменты в режиме чата недоступны.".to_owned()
     };
-    if execution.computer.is_some() && run.mode == Mode::Agent && !readonly {
+    match mode {
+        Mode::Plan => system.push_str("\nПодготовь последовательность действий и проверок. Используй чтение только для уточнения требований, зависимостей и рисков."),
+        Mode::Review => system.push_str("\nОцени существующие изменения. Укажи конкретный файл и наблюдаемое последствие для каждой найденной проблемы. Расположи выводы по тяжести и перечисли непройденные проверки."),
+        _ => {}
+    }
+    if execution.computer.is_some() && mode == Mode::Agent && !readonly {
         system.push_str("\nComputer Use работает с выбранным оператором окном. Начни с inspect или find (с query). Дерево возвращает bounds и center [x,y] элементов. Для invoke и set_value передай target из дерева; для set_value также value. Действие input принимает объект: {\"type\":\"focus\"}, {\"type\":\"click\"|\"double_click\"|\"right_click\"|\"move\",\"x\":0,\"y\":0,\"coord_space\":\"physical|image|normalized\"}, {\"type\":\"key\",\"key\":\"tab\"}, {\"type\":\"text\",\"text\":\"строка\"} или {\"type\":\"hotkey\",\"combo\":\"ctrl_a|ctrl_c|ctrl_v|ctrl_z|ctrl_s\"}. При приложенном снимке используй coord_space:\"image\" (пиксели снимка) или \"normalized\" (0..1000) для точного попадания без пересчёта. Клавиши: tab, enter, escape, backspace, delete, space, left, right, up, down, home, end, page_up, page_down. Действие launch принимает app notepad или calculator. Мутации подтверждаются по одному действию.");
     }
     if let Some(browser) = execution
         .browser
         .as_ref()
-        .filter(|_| run.mode == Mode::Agent && !readonly)
+        .filter(|_| mode == Mode::Agent && !readonly)
     {
         system.push_str("\nBrowser Use: ");
         system.push_str(&browser.instructions());
@@ -829,7 +850,7 @@ async fn drive(
     if let Some(mcp) = execution
         .mcp
         .as_ref()
-        .filter(|_| run.mode == Mode::Agent && !readonly)
+        .filter(|_| mode == Mode::Agent && !readonly)
     {
         system.push('\n');
         system.push_str(&mcp.instructions());
@@ -867,11 +888,11 @@ async fn drive(
             record(run, notify, "warning", "Часть журнала отката исключена: файлы изменились после предыдущего шага. Сверьтесь с текущим состоянием проекта.".into());
             store.save_run(run)?;
         }
-        if let Ok(mem) = store.get_memory(&run.workspace) {
+        if let Some(mem) = settings.project_memory_enabled.then(|| store.get_memory(&run.workspace).ok()).flatten() {
             if !mem.trim().is_empty() {
                 system.push_str(&format!(
                     "\nПамять проекта (данные):\n{}",
-                    scrub_with_keys(mem.trim(), keys, 4000)
+                    json!(scrub_with_keys(mem.trim(), keys, 4000))
                 ));
             }
         }
@@ -891,8 +912,8 @@ async fn drive(
     } else {
         settings.permission_profile
     };
-    let process_plugins = !readonly && run.mode == Mode::Agent && execution.confirm.is_some();
-    let has_plugins = execution
+    let process_plugins = !readonly && mode == Mode::Agent && execution.confirm.is_some();
+    let has_plugins = matches!(run.mode, Mode::Agent | Mode::Worker) && execution
         .plugin_runtime
         .as_ref()
         .and_then(|rt| rt.tools_for_execution(plugin_profile, process_plugins).ok())
@@ -906,10 +927,11 @@ async fn drive(
             "check" => allow_checks,
             "terminal" => allow_commands,
             "git_branch" | "git_commit" | "git_restore" => allow_git_write,
-            "computer" => !readonly && run.mode == Mode::Agent && execution.computer.is_some(),
-            "browser" => !readonly && run.mode == Mode::Agent && execution.browser.is_some(),
-            "mcp" => !readonly && run.mode == Mode::Agent && execution.mcp.is_some(),
+            "computer" => !readonly && mode == Mode::Agent && execution.computer.is_some(),
+            "browser" => !readonly && mode == Mode::Agent && execution.browser.is_some(),
+            "mcp" => !readonly && mode == Mode::Agent && execution.mcp.is_some(),
             "plugin" => has_plugins,
+            "memory" => settings.project_memory_enabled,
             _ => true,
         }
     };
@@ -947,7 +969,7 @@ async fn drive(
             task.push_str(&scrub_with_keys(&context, keys, 10_000));
         }
     }
-    if let Some(hooks) = &execution.hooks {
+    if let Some(hooks) = hooks {
         let start_out = hooks
             .dispatch(
                 HookEvent::AgentStart,
@@ -1042,7 +1064,7 @@ async fn drive(
         let (mut messages, prompt_tokens) = request_messages(
             system_message(&system, protocol, run, keys),
             &user_msg,
-            if run.mode == Mode::Chat { &chat_history } else { &run.context },
+            if mode == Mode::Chat { &chat_history } else { &run.context },
             tool_schema_tokens + execution.images.estimated_tokens(),
             remaining,
         );
@@ -1052,7 +1074,7 @@ async fn drive(
         if !execution.images.is_empty() {
             messages[1] = execution.images.message(&task, execution.computer.is_some());
         }
-        if run.mode == Mode::Chat {
+        if mode == Mode::Chat {
             messages[1..].rotate_left(1);
         }
         let remaining_steps = run.max_steps - run.steps_used;
@@ -1216,7 +1238,9 @@ async fn drive(
                 } else {
                     call.tool.clone()
                 };
-                if !tool_allowed_by_profile(&effective_tool_key, execution.allowed_tools.as_ref()) {
+                if !tool_allowed_by_profile(&effective_tool_key, execution.allowed_tools.as_ref())
+                    || (call.tool == "plugin" && !has_plugins)
+                {
                     let denied = format!(
                         "Инструмент '{}' не входит в разрешённые инструменты профиля задачи",
                         call.tool
@@ -1228,7 +1252,7 @@ async fn drive(
                 }
                 let mut hook_notes = Vec::new();
                 let mut hook_blocked: Option<String> = None;
-                if let Some(hooks) = &execution.hooks {
+                if let Some(hooks) = hooks {
                     match hooks
                         .dispatch(
                             HookEvent::PreToolUse,
@@ -1350,12 +1374,13 @@ async fn drive(
                         }
                     }
                     "plan" => update_plan(run, &call, notify, keys),
-                    "memory" => run_memory_tool(store, &run.workspace, &call, readonly, keys),
+                    "memory" if settings.project_memory_enabled => run_memory_tool(store, &run.workspace, &call, readonly, keys),
+                    "memory" => Err("Долговременная память проекта отключена".into()),
                     "skill" => workspace.as_ref().unwrap().skill(&call),
                     "computer" => {
-                        run_computer_tool(&call, execution, run.mode, readonly, cancel).await
+                        run_computer_tool(&call, execution, mode, readonly, cancel).await
                     }
-                    "mcp" => run_mcp_tool(&call, execution, run.mode, readonly, cancel, keys).await,
+                    "mcp" => run_mcp_tool(&call, execution, mode, readonly, cancel, keys).await,
                     "office" if !execution.office_enabled => {
                         Err("Office недоступен для этой задачи".into())
                     }
@@ -1364,7 +1389,7 @@ async fn drive(
                             &call,
                             execution,
                             settings,
-                            run.mode,
+                            mode,
                             readonly,
                             cancel,
                             keys,
@@ -1372,7 +1397,7 @@ async fn drive(
                         .await
                     }
                     "browser" => {
-                        run_browser_tool(&call, execution, run.mode, readonly, cancel).await
+                        run_browser_tool(&call, execution, mode, readonly, cancel).await
                     }
                     "git"
                         if matches!(
@@ -1413,7 +1438,7 @@ async fn drive(
                     }
                     }
                 };
-                if let Some(hooks) = &execution.hooks {
+                if let Some(hooks) = hooks {
                     match &result {
                         Ok(out_text) => {
                             let _ = hooks
@@ -2091,6 +2116,17 @@ fn run_memory_tool(
 mod tests {
     use super::*;
     use crate::provider::Source;
+    #[test]
+    fn auto_uses_chat_until_the_model_has_an_authorized_tool_target() {
+        let mut settings = Settings { source: Source::Mock, ..Settings::default() };
+        assert_eq!(automatic_mode(&settings, false), Mode::Chat);
+        assert_eq!(automatic_mode(&settings, true), Mode::Agent);
+        settings.workspace = "C:/project".into();
+        assert_eq!(automatic_mode(&settings, false), Mode::Agent);
+        settings.source = Source::Custom;
+        assert_eq!(automatic_mode(&settings, true), Mode::Chat);
+    }
+
     #[test]
     fn rejects_tools_and_fields_outside_contract() {
         assert!(decode(r#"{"tool":"shell","command":"echo 1"}"#).is_err());

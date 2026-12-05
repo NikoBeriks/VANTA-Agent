@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod provider_catalog_desktop;
+mod artifact_desktop;
 mod startup;
 
 use giga_harness::{
@@ -364,6 +365,11 @@ fn save_settings(mut settings: Settings, state: State<'_, Desktop>) -> Result<()
         return Err("Подключение ещё выполняется".into());
     }
     let (old, models, connected) = state.store.settings()?;
+    if settings.project_memory_enabled != old.project_memory_enabled
+        && (session.active.is_some() || session.orch_cancel.is_some() || session.wf_cancel.is_some())
+    {
+        return Err("Дождитесь завершения активной задачи".into());
+    }
     settings.source = old.source;
     settings.scope = old.scope;
     settings.custom_base_url = old.custom_base_url;
@@ -488,15 +494,22 @@ fn start_task(
         return Err("Откройте панель управления Windows".into());
     }
     let resuming = resume_id.is_some();
-    if chat_parent.is_some() && (mode != Mode::Chat || resuming) {
-        return Err("Предыдущий ответ относится только к новому сообщению в чате".into());
-    }
     if resuming && studio_key_id.is_some() {
         return Err("При продолжении используется профиль исходной задачи".into());
     }
     let allow_computer = allow_computer.unwrap_or(false);
     let allow_browser = allow_browser.unwrap_or(false);
     let allow_mcp = allow_mcp.unwrap_or(false);
+    let has_external_tools = allow_computer || allow_browser || allow_mcp;
+    let previous = resume_id.as_deref().map(|id| store.get_run(id)).transpose()?;
+    let execution_mode = match previous.as_ref() {
+        Some(previous) => previous.execution_mode(),
+        None if mode == Mode::Auto => agent::automatic_mode(&settings, has_external_tools),
+        None => mode,
+    };
+    if chat_parent.is_some() && (execution_mode != Mode::Chat || resuming) {
+        return Err("Предыдущий ответ относится только к новому сообщению в чате".into());
+    }
     if settings.source == Source::Custom
         && !settings.model_info(&settings.model).supports_tools
         && (allow_computer || allow_browser || allow_mcp || allow_checks
@@ -504,8 +517,8 @@ fn start_task(
     {
         return Err("Инструменты выключены в профиле совместимого API".into());
     }
-    if (allow_computer || allow_browser || allow_mcp)
-        && (mode != Mode::Agent || settings.permission_profile == PermissionProfile::ReadOnly)
+    if has_external_tools
+        && (execution_mode != Mode::Agent || settings.permission_profile == PermissionProfile::ReadOnly)
     {
         return Err(
             "Внешние инструменты доступны в режиме агента с разрешениями на действия".into(),
@@ -516,10 +529,9 @@ fn start_task(
         return Err("Дополнительный бюджет и уточнение относятся к продолжению задачи".into());
     }
     agent::validate_budgets(extra_steps, extra_tokens, continuation_note.as_deref())?;
-    let mut run = if let Some(resume_id) = resume_id {
-        let previous = store.get_run(&resume_id)?;
+    let mut run = if let Some(previous) = previous {
         if previous.mode != mode
-            || (!previous.managed_workspace && mode != Mode::Chat && previous.workspace != settings.workspace)
+            || (!previous.managed_workspace && execution_mode != Mode::Chat && previous.workspace != settings.workspace)
             || !previous.resumable()
             || previous
                 .provider_identity
@@ -535,8 +547,9 @@ fn start_task(
         let mut run = Run::new(
             agent::scrub_with_keys(&task, &keys, 32_000),
             mode,
-            if mode == Mode::Chat { String::new() } else { settings.workspace.clone() },
+            if execution_mode == Mode::Chat { String::new() } else { settings.workspace.clone() },
         );
+        run.auto_execution_mode = (mode == Mode::Auto).then_some(execution_mode);
         run.studio_key_id = if settings.source == Source::Studio && studio_key_id.is_none() {
             Some(store.studio_primary_key_id()?)
         } else {
@@ -552,7 +565,7 @@ fn start_task(
     if run.chat_parent.is_some() {
         store.chat_history(&run, &settings)?;
     }
-    let managed = if mode != Mode::Chat && (run.managed_workspace || (!resuming && run.workspace.is_empty())) {
+    let managed = if execution_mode != Mode::Chat && (run.managed_workspace || (!resuming && run.workspace.is_empty())) {
         let area = store.managed_workspace(&run.id, !resuming)?;
         if resuming && area.path != run.workspace {
             return Err("Путь изолированной рабочей папки изменился".into());
@@ -563,8 +576,8 @@ fn start_task(
     } else {
         None
     };
-    agent::validate_mode(mode, &run.workspace)?;
-    let lease = if mode == Mode::Chat { None } else { Some(store::workspace_lease(&run.workspace)?) };
+    agent::validate_mode(execution_mode, &run.workspace)?;
+    let lease = if execution_mode == Mode::Chat { None } else { Some(store::workspace_lease(&run.workspace)?) };
     let provider = if settings.source == Source::Studio || run.studio_key_id.is_some() {
         store.configured_provider(&settings, run.studio_key_id.as_deref())?
     } else {
@@ -580,7 +593,7 @@ fn start_task(
     let mut execution = agent::Execution::current_process(
         allow_checks && !run.managed_workspace && settings.permission_profile != PermissionProfile::ReadOnly,
     )?;
-    if mode != Mode::Chat && !run.managed_workspace {
+    if mode == Mode::Agent && !run.managed_workspace {
         execution = execution.with_local_extensions(&store)?;
     }
     execution.extra_steps = extra_steps;
@@ -624,8 +637,8 @@ fn start_task(
             execution.allow_git_write = allow_git_write.unwrap_or(false);
         }
         PermissionProfile::Extended | PermissionProfile::Trusted => {
-            execution.allow_commands = allow_commands.unwrap_or(true);
-            execution.allow_git_write = allow_git_write.unwrap_or(true);
+            execution.allow_commands = allow_commands.unwrap_or(mode != Mode::Auto);
+            execution.allow_git_write = allow_git_write.unwrap_or(mode != Mode::Auto);
         }
     }
     if run.managed_workspace {
@@ -784,6 +797,16 @@ fn get_memory(workspace: Option<String>, state: State<'_, Desktop>) -> Result<St
 }
 
 #[tauri::command]
+fn delete_project_memory(state: State<'_, Desktop>) -> Result<(), String> {
+    let session = state.session.lock().map_err(|error| error.to_string())?;
+    if session.active.is_some() || session.orch_cancel.is_some() || session.wf_cancel.is_some() {
+        return Err("Дождитесь завершения активной задачи".into());
+    }
+    let settings = state.store.settings()?.0;
+    state.store.delete_project_memory(&settings.workspace)
+}
+
+#[tauri::command]
 fn save_memory(
     content: String,
     workspace: Option<String>,
@@ -934,7 +957,9 @@ fn main() {
             git_view,
             git_diff_files,
             undo_task,
+            artifact_desktop::artifact_action,
             get_memory,
+            delete_project_memory,
             save_memory,
             context_preview,
             computer_windows,

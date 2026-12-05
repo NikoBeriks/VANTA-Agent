@@ -10,11 +10,11 @@ import { initWindow } from './window';
 import { maxImageAttachments, readVisionFile, type VisionInput } from './vision';
 import { chosenStudioKey, clearStudioKeyForm, initStudioKeys, refreshStudioKeys, updateKeyPicker } from './studio-keys';
 import { clearSelectedSkills, getExcludedSkills, getSelectedSkills, initExtensionsUi, refreshExtensionsSection, refreshMcpSection, scheduleSkillRoute } from './extensions';
-import { initOrchestratorUi } from './orchestrator';
+import { initOrchestratorUi, openOrchestrator } from './orchestrator';
 
 type Source = 'studio' | 'developers' | 'custom' | 'mock';
 type CustomCapabilities = { tools: boolean; vision: boolean };
-type Mode = 'chat' | 'plan' | 'agent' | 'review' | 'computer';
+type Mode = 'chat' | 'auto' | 'plan' | 'agent' | 'review' | 'computer' | 'team';
 type GitView = 'status' | 'diff' | 'log';
 type PermissionProfile = 'read_only' | 'workspace' | 'extended' | 'trusted';
 type ConfirmDecision = 'allow_once' | 'allow_for_run' | { deny: string };
@@ -30,6 +30,7 @@ type Settings = {
   permission_profile?: PermissionProfile;
   extra_dirs?: string[];
   instructions?: string;
+  project_memory_enabled?: boolean;
   custom_base_url?: string;
   custom_profile?: string;
   custom_capabilities?: CustomCapabilities;
@@ -41,12 +42,12 @@ type RunEvent = { kind: string; text: string };
 type PlanStep = { title: string; status: string };
 type Progress = { api_requests?: number; steps_used?: number; max_steps?: number; steps_remaining?: number; token_limit?: number; tokens?: number; estimated_tokens?: number; tokens_used?: number; tokens_remaining?: number };
 type RunAccess = { allow_checks?: boolean; allow_commands?: boolean; allow_git_write?: boolean };
-type Run = Progress & RunAccess & { id: string; task: string; mode: Mode; status: string; answer: string; events: RunEvent[]; managed_workspace?: boolean; chat_parent?: string | null; changed_files?: string[]; stop_reason?: string; studio_key_id?: string | null; plan?: PlanStep[]; structured_plan?: boolean };
+type Run = Progress & RunAccess & { id: string; task: string; mode: Mode; execution_mode?: Mode; status: string; answer: string; events: RunEvent[]; managed_workspace?: boolean; chat_parent?: string | null; changed_files?: string[]; artifacts?: string[]; stop_reason?: string; studio_key_id?: string | null; plan?: PlanStep[]; structured_plan?: boolean };
 type Boot = { settings: Settings; runs: Run[]; connected: boolean; models?: string[]; vision_models?: string[]; tool_models?: string[] };
 type Attachment = { name: string; text: string } | { name: string; image: VisionInput };
 
 const sources: Record<Source, string> = { studio: 'AI Studio', developers: 'Developers', custom: 'Совместимый API', mock: 'Тестовый провайдер' };
-const modes: Record<Mode, string> = { chat: 'Чат', plan: 'План', agent: 'Агент', review: 'Проверка', computer: 'Компьютер' };
+const modes: Record<Mode, string> = { chat: 'Чат', auto: 'Авто', plan: 'План', agent: 'Агент', review: 'Проверка', computer: 'Компьютер', team: 'Команда' };
 const statusLabels: Record<string, string> = { running: 'Выполняется', completed: 'Завершено', done: 'Завершено', finished: 'Завершено', success: 'Завершено', error: 'Ошибка', failed: 'Ошибка', cancelled: 'Отменено', interrupted: 'Прервано', paused: 'Приостановлено', pending: 'Ожидание', cancelling: 'Остановка' };
 const eventLabels: Record<string, string> = { started: 'Задача запущена', tool: 'Действие', output: 'Вывод', final: 'Ответ', error: 'Ошибка', cancelled: 'Остановка', paused: 'Пауза', warning: 'Предупреждение', result: 'Результат', tokens: 'Токены', plan: 'План' };
 const planStatuses: Record<string, string> = { pending: 'Ожидает', in_progress: 'В работе', done: 'Готово', failed: 'Ошибка' };
@@ -185,7 +186,7 @@ function renderStatus() {
   byId<HTMLSelectElement>('catalog-model-results').disabled = modelField.disabled;
   updateKeyPicker(connected && settings.source === 'studio' && modeField.value !== 'computer', active());
   modeField.disabled = active();
-  const isAgent = modeField.value === 'agent' && allowsAgentTools();
+  const isAgent = (modeField.value === 'agent' || modeField.value === 'auto') && allowsAgentTools();
   const readonly = settings.permission_profile === 'read_only';
   byId('composer-permissions').hidden = !isAgent;
   const target = computerTarget();
@@ -471,14 +472,14 @@ function renderFeed() {
   pin.setAttribute('aria-label', isPinned ? 'Открепить задачу' : 'Закрепить задачу');
   pin.title = pin.getAttribute('aria-label')!;
   byId('resume-run').hidden = !run || !resumable.has(run.status) || active();
-  byId('undo-run').hidden = !run || !completed.has(run.status) || run.mode !== 'agent' || !run.changed_files?.length || active();
+  byId('undo-run').hidden = !run || !completed.has(run.status) || (run.execution_mode ?? run.mode) !== 'agent' || !run.changed_files?.length || active();
   const previousTrace = conversation.querySelector<HTMLDetailsElement>('.run-details');
   const traceWasOpen = previousTrace?.open && previousTrace.dataset.runId === run?.id;
   conversation.replaceChildren();
   if (!run) return;
   const priorTurns: Run[] = [];
   for (let parent = run.chat_parent; parent && priorTurns.length < 50;) {
-    const turn = runs.find((entry) => entry.id === parent && entry.mode === 'chat');
+    const turn = runs.find((entry) => entry.id === parent && (entry.execution_mode ?? entry.mode) === 'chat');
     if (!turn || turn.id === run.id || priorTurns.includes(turn)) break;
     priorTurns.unshift(turn);
     parent = turn.chat_parent;
@@ -488,7 +489,8 @@ function renderFeed() {
     conversation.append(make('blockquote', 'prompt', prompt), make('div', 'response-body', turn.answer));
   }
   const heading = make('div', 'run-meta');
-  heading.append(make('span', '', modes[run.mode] ?? run.mode), make('span', 'run-state', statusLabels[run.status] ?? run.status));
+  const modeName = run.mode === 'auto' && run.execution_mode ? `${modes.auto} · ${modes[run.execution_mode]}` : modes[run.mode];
+  heading.append(make('span', '', modeName ?? run.mode), make('span', 'run-state', statusLabels[run.status] ?? run.status));
   const prompt = make('blockquote', 'prompt', run.task.split('\n\n--- Контекст из приложенных файлов ---')[0]);
   const details = make('details', 'run-details');
   details.dataset.runId = run.id;
@@ -504,7 +506,28 @@ function renderFeed() {
   body.id = 'response-body';
   response.append(label, body);
   response.hidden = !run.answer && run.status !== 'running';
-  conversation.append(heading, prompt, response, details);
+  conversation.append(heading, prompt, response);
+  if (run.artifacts?.length && run.status !== 'running') {
+    const list = make('ul', 'artifact-list');
+    for (const path of run.artifacts) {
+      const row = make('li', 'artifact-row');
+      const actions = make('span', 'artifact-actions');
+      for (const [action, glyph, label] of [['open', 'file', 'Открыть'], ['save', 'download', 'Сохранить копию'], ['reveal', 'folder', 'Расположение']]) {
+        const control = button('', 'artifact', glyph);
+        control.dataset.artifactAction = action;
+        control.dataset.artifactPath = path;
+        control.setAttribute('aria-label', label + ' ' + path);
+        control.title = label;
+        actions.append(control);
+      }
+      row.append(make('span', '', path), actions);
+      list.append(row);
+    }
+    const section = make('section', 'run-artifacts');
+    section.append(make('h2', '', 'Файлы задачи'), list);
+    conversation.append(section);
+  }
+  conversation.append(details);
 }
 
 function button(label: string, action: string, iconName?: string) {
@@ -669,6 +692,8 @@ function showSettings(section: SettingsSection) {
     maxStepsField.value = String(settings.max_steps ?? 40);
     tokenLimitField.value = String(settings.token_limit ?? 200_000);
     instructionsField.value = settings.instructions ?? '';
+    byId<HTMLInputElement>('project-memory-enabled').checked = settings.project_memory_enabled ?? true;
+    byId<HTMLButtonElement>('delete-project-memory').disabled = !settings.workspace || active();
     showNotice('limits-message', '');
     showNotice('instructions-message', '');
     showNotice('provider-message', connected ? 'Подключён ' + sources[settings.source] : '');
@@ -774,7 +799,8 @@ async function chooseWorkspace(recentPath?: string) {
 
 function setSelected(id: string | undefined) {
   selectedId = id;
-  if (selected()?.mode === 'chat') modeField.value = 'chat';
+  const run = selected();
+  if (run && (run.execution_mode ?? run.mode) === 'chat') modeField.value = run.mode;
   renderHistory();
   renderFeed();
   renderStatus();
@@ -824,7 +850,7 @@ function showResume() {
   const run = selected();
   if (!run || active()) return;
   resumeForm.reset();
-  const permitted = run.mode === 'agent' && settings.permission_profile !== 'read_only';
+  const permitted = (run.execution_mode ?? run.mode) === 'agent' && settings.permission_profile !== 'read_only';
   byId('resume-permissions').hidden = !permitted;
   resumeChecks.checked = permitted && Boolean(run.allow_checks);
   resumeCommands.checked = permitted && Boolean(run.allow_commands);
@@ -854,8 +880,6 @@ async function startRun(resumeId?: string, continuation: Continuation = {}) {
   }
   const mode = previous?.mode ?? modeField.value as Mode;
   const selectedChat = selected();
-  const chatParent = !resumeId && mode === 'chat' && selectedChat?.mode === 'chat' && completed.has(selectedChat.status) ? selectedChat.id : undefined;
-  const managedWorkspace = previous?.managed_workspace ?? (mode !== 'chat' && !settings.workspace);
   const files = resumeId ? [] : attachments;
   const images = files.flatMap((file) => 'image' in file ? [file.image] : []);
   if (images.length && !visionModels.has(settings.model)) {
@@ -870,14 +894,27 @@ async function startRun(resumeId?: string, continuation: Continuation = {}) {
     showNotice('composer-notice', 'Задание и файлы вместе должны занимать до 16 000 символов', true);
     return;
   }
+  if (mode === 'team') {
+    if (images.length) {
+      showNotice('composer-notice', 'Передача изображений команде пока недоступна', true);
+      return;
+    }
+    openOrchestrator(task);
+    return;
+  }
   showNotice('composer-notice', '');
   showNotice('resume-message', '');
   const submitResume = resumeForm.querySelector<HTMLButtonElement>('[type=submit]')!;
   const studioKeyId = !resumeId ? chosenStudioKey() : undefined;
-  const externalTools = mode === 'agent' && allowsAgentTools() && settings.permission_profile !== 'read_only';
+  const externalTools = (mode === 'agent' || mode === 'auto') && allowsAgentTools() && settings.permission_profile !== 'read_only';
   const useComputer = externalTools && Boolean(computerTarget()) && (resumeId ? resumeComputer.checked : allowComputer.checked);
   const useBrowser = externalTools && (resumeId ? resumeBrowser.checked : allowBrowser.checked);
   const useMcp = externalTools && (resumeId ? resumeMcp.checked : allowMcp.checked);
+  const hasToolTarget = Boolean(settings.workspace || useComputer || useBrowser || useMcp);
+  const automaticMode = allowsAgentTools() && hasToolTarget ? 'agent' : 'chat';
+  const executionMode = previous?.execution_mode ?? (mode === 'auto' ? automaticMode : mode);
+  const chatParent = !resumeId && executionMode === 'chat' && selectedChat && (selectedChat.execution_mode ?? selectedChat.mode) === 'chat' && completed.has(selectedChat.status) ? selectedChat.id : undefined;
+  const managedWorkspace = previous?.managed_workspace ?? (executionMode !== 'chat' && !settings.workspace);
   const selectedOrigin = (resumeId ? resumeOrigin : browserOrigin).value.trim();
   const access = {
     allowChecks: externalTools && !managedWorkspace && (resumeId ? resumeChecks.checked : allowChecks.checked),
@@ -907,6 +944,7 @@ async function startRun(resumeId?: string, continuation: Continuation = {}) {
     if (resumeId && resumeDialog.open) resumeDialog.close();
     const run: Run = {
       ...previous, id, task, mode, status: 'running', answer: '', events: [...previous?.events ?? []],
+      execution_mode: executionMode,
       managed_workspace: managedWorkspace,
       chat_parent: previous?.chat_parent ?? chatParent,
       studio_key_id: previous?.studio_key_id ?? studioKeyId,
@@ -1044,8 +1082,11 @@ async function refreshStoredRun(run: Run) {
     if (persisted.status !== run.status && !(completed.has(persisted.status) && completed.has(run.status))) return;
     run.changed_files = persisted.changed_files;
     run.studio_key_id = persisted.studio_key_id;
+    run.execution_mode = persisted.execution_mode ?? run.execution_mode;
+    run.artifacts = persisted.artifacts;
     if (selectedId !== run.id) return;
-    byId('undo-run').hidden = !run.changed_files?.length || run.mode !== 'agent' || !completed.has(run.status) || active();
+    if (run.artifacts?.length || run.mode === 'auto') renderFeed();
+    byId('undo-run').hidden = !run.changed_files?.length || (run.execution_mode ?? run.mode) !== 'agent' || !completed.has(run.status) || active();
     scheduleDetails();
   } catch { /* The returned terminal event still reflects the run's completion. */ }
 }
@@ -1153,6 +1194,7 @@ async function undoSelected() {
   try {
     toast(await invoke<string>('undo_task', { id: run.id }));
     run.changed_files = [];
+    run.artifacts = [];
     renderFeed();
     if (activeInspector === 'files') renderInspector();
     if (activeInspector === 'git') void loadGit(gitView);
@@ -1168,6 +1210,18 @@ const actionHandlers: Record<string, (control: HTMLElement) => void> = {
   'close-projects': () => projectsDialog.close(),
   'switch-project': (control) => { if (control.dataset.path) void chooseWorkspace(control.dataset.path); },
   'detach-project': () => void chooseWorkspace(''),
+  artifact: (control) => {
+    const run = selected();
+    if (!run || !control.dataset.artifactPath) return;
+    void invoke<string>('artifact_action', { id: run.id, path: control.dataset.artifactPath, action: control.dataset.artifactAction })
+      .then((message) => { if (message) toast(message); })
+      .catch((error) => toast(describe(error), true));
+  },
+  'delete-project-memory': () => {
+    if (!settings.workspace || active() || !window.confirm(`Удалить сохранённые заметки проекта «${workspaceName()}»?`)) return;
+    void invoke('delete_project_memory').then(() => showNotice('instructions-message', 'Память проекта удалена'))
+      .catch((error) => showNotice('instructions-message', describe(error), true));
+  },
   provider: () => showSettings('provider'),
   settings: () => showSettings('provider'),
   'task-settings': () => showSettings('task'),
@@ -1311,7 +1365,7 @@ instructionsForm.addEventListener('submit', async (event) => {
   const submit = instructionsForm.querySelector<HTMLButtonElement>('[type=submit]')!;
   submit.disabled = true;
   try {
-    await saveSettings({ instructions });
+    await saveSettings({ instructions, project_memory_enabled: byId<HTMLInputElement>('project-memory-enabled').checked });
     showNotice('instructions-message', 'Инструкции сохранены');
   } catch (error) {
     showNotice('instructions-message', describe(error), true);

@@ -6,13 +6,13 @@ test.beforeEach(async ({ page }) => {
     const scenario = new URLSearchParams(location.search).get('scenario');
     const seed = {
       settings: {
-        source: 'mock', model: 'test-model', workspace: scenario === 'projectless' ? '' : 'C:/Fixture', theme: 'obsidian', scope: 'GIGACHAT_API_PERS',
+        source: 'mock', model: 'test-model', workspace: ['projectless', 'auto'].includes(scenario ?? '') ? '' : 'C:/Fixture', theme: 'obsidian', scope: 'GIGACHAT_API_PERS',
         options: { streaming: true }, recent_workspaces: scenario === 'projects' ? ['C:/Fixture', 'C:/Other'] : [],
       },
       connected: true,
       models: ['test-model'],
       vision_models: scenario === 'vision' ? ['test-model'] : [],
-      runs: [],
+      runs: scenario === 'artifacts' ? [{ id: 'output-run', task: 'Создать отчёт', mode: 'agent', status: 'done', answer: 'Готово', events: [], artifacts: ['report.md'] }] : [],
     };
     let respond: ((e: unknown) => void) | undefined;
     let chatTurn = 0;
@@ -62,6 +62,9 @@ test.beforeEach(async ({ page }) => {
           case 'plugin:window|minimize': minimized = true; return;
           case 'plugin:window|toggle_maximize': maximized = !maximized; return;
           case 'git_view': return '## main';
+          case 'artifact_action':
+            if (scenario !== 'artifacts' || args.id !== 'output-run' || args.path !== 'report.md' || args.action !== 'reveal') throw Error('Wrong artifact action');
+            return 'Расположение файла открыто';
           case 'computer_windows':
             return [{ handle: '9', pid: 7, title: 'Тестовое окно' }];
           case 'computer_select':
@@ -74,6 +77,7 @@ test.beforeEach(async ({ page }) => {
             return;
           case 'computer_clear': return;
           case 'start_task':
+            if (scenario === 'auto' && (args.mode !== 'auto' || args.allowChecks || args.allowCommands || args.allowGitWrite)) throw Error('Wrong automatic task policy');
             if (scenario === 'projectless' && args.mode !== (args.task === 'Create an artifact' ? 'agent' : 'chat')) throw Error('Wrong projectless mode');
             if (scenario === 'projectless' && args.mode === 'chat') {
               const prior = chatTurn ? 'chat-' + chatTurn : undefined;
@@ -148,6 +152,35 @@ test('a follow-up keeps previous turns visible in the conversation', async ({ pa
   await task.fill('Follow-up question');
   await page.locator('#start').click();
   await expect(page.locator('#feed blockquote')).toHaveText(['First turn', 'Follow-up question']);
+});
+
+test('Auto submits to the desktop policy without requesting process permissions', async ({ page }) => {
+  await page.goto('/?scenario=auto');
+  await page.getByRole('button', { name: 'Параметры задачи' }).click();
+  await page.locator('#mode').selectOption('auto', { timeout: 5000 });
+  await page.getByRole('button', { name: 'Закрыть настройки' }).click();
+  await page.locator('#task').fill('Скажи привет');
+  await page.locator('#start').click();
+  await expect(page.locator('#response-body')).toHaveText('Тестовый результат');
+});
+
+test('Team sends the exact draft to the real orchestrator controls', async ({ page }) => {
+  await page.goto('/');
+  await page.getByRole('button', { name: 'Параметры задачи' }).click();
+  await page.locator('#mode').selectOption('team', { timeout: 5000 });
+  await page.getByRole('button', { name: 'Закрыть настройки' }).click();
+  await page.locator('#task').fill('Разделите проверку сборки и файлов');
+  await page.locator('#start').click();
+  await expect(page.getByRole('dialog', { name: 'Giga Orchestrator' })).toBeVisible();
+  await expect(page.locator('#orch-task')).toHaveValue('Разделите проверку сборки и файлов');
+});
+
+test('a saved artifact is directly accessible from the task result', async ({ page }) => {
+  await page.goto('/?scenario=artifacts');
+  await page.getByRole('button', { name: 'Создать отчёт' }).click();
+  await expect(page.getByText('report.md', { exact: true })).toBeVisible();
+  await page.getByRole('button', { name: 'Расположение report.md' }).click();
+  await expect(page.getByText('Расположение файла открыто')).toBeVisible();
 });
 
 test('vision composer previews images and requires an image-capable model', async ({ page }) => {

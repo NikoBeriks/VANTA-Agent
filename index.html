@@ -239,7 +239,7 @@
           <p class="secondary">Агент подбирает инструменты в пределах выданных доступов и лимитов. Провайдер задаётся в разделе «Подключение».</p>
           <div class="task-selects">
               <label class="select-pill"><span data-icon="bolt"></span><select id="mode" aria-label="Режим работы">
-                <option value="agent">Агент</option><option value="chat">Чат</option><option value="plan">План</option><option value="review">Проверка</option><option value="computer">Компьютер</option>
+                <option value="agent">Агент</option><option value="chat">Чат</option><option value="auto">Авто</option><option value="plan">План</option><option value="review">Проверка</option><option value="team">Команда</option><option value="computer">Компьютер</option>
               </select><span data-icon="chevron"></span></label>
               <label class="select-pill model-pill" id="run-key-wrap" hidden><select id="run-key" aria-label="Профиль ключа AI Studio"><option value="">Основной профиль</option></select><span data-icon="chevron"></span></label>
           </div>
@@ -274,6 +274,8 @@
           </form>
           <form id="instructions-form" class="settings-form instructions-form">
             <label class="field">Инструкции агента<textarea id="agent-instructions" rows="5" maxlength="4000" placeholder="Например, язык ответов и требования к проверкам"></textarea></label>
+            <label class="checks-toggle"><input id="project-memory-enabled" type="checkbox" checked>Использовать долговременную память проекта</label>
+            <button type="button" class="button subtle" id="delete-project-memory" data-action="delete-project-memory">Удалить память проекта</button>
             <p class="secondary">Приложение добавляет эти инструкции к задачам агента.</p>
             <div class="form-actions"><button type="submit" class="button">Сохранить инструкции</button></div>
             <p id="instructions-message" class="notice" role="status" hidden></p>

@@ -85,6 +85,10 @@ pub struct Change {
 }
 
 impl Change {
+    pub fn produced_file(&self) -> bool {
+        matches!(self.after, Some(Entry::File(_) | Entry::Office(_)))
+    }
+
     fn bytes(&self) -> usize {
         self.path.len()
             + self.before.as_ref().map_or(0, Entry::bytes)
@@ -95,6 +99,26 @@ impl Change {
 pub struct Workspace {
     inner: paths::Root,
     changes: Vec<Change>,
+}
+
+pub struct Artifact {
+    resolved: paths::Resolved,
+    file: fs::File,
+}
+
+impl Artifact {
+    pub fn path(&self) -> &Path {
+        &self.resolved.path
+    }
+
+    pub fn save_copy(&mut self, destination: &Path) -> Result<(), String> {
+        let parent = destination.parent().ok_or("Выберите папку для сохранения")?;
+        let mut output = tempfile::NamedTempFile::new_in(parent).map_err(safe_io)?;
+        io::copy(&mut self.file, &mut output).map_err(safe_io)?;
+        output.as_file().sync_all().map_err(safe_io)?;
+        output.persist_noclobber(destination).map_err(|error| safe_io(error.error))?;
+        Ok(())
+    }
 }
 
 type Checkpoint<'a> = dyn FnMut(&[Change]) -> Result<(), String> + Send + 'a;
@@ -109,6 +133,14 @@ impl Workspace {
 
     pub fn changes(&self) -> Vec<Change> {
         self.changes.clone()
+    }
+
+    pub fn open_artifact(&self, relative: &str) -> Result<Artifact, String> {
+        let resolved = self.inner.resolve(relative, false)?;
+        let file = paths::open_regular_file(&resolved.path, MAX_JOURNAL)?;
+        #[cfg(windows)]
+        paths::verify_open_path(&file, &resolved.path)?;
+        Ok(Artifact { resolved, file })
     }
 
     pub async fn execute(

@@ -219,6 +219,11 @@ details .event-text { max-height: 230px; overflow: auto; padding: 8px; border: 1
 .response { border-top: 1px solid var(--border); padding-top: 15px; padding-bottom: 20px; }
 .response h2 { margin-bottom: 8px; color: var(--secondary); font-size: .9rem; font-weight: 550; }
 .response-body { font-size: 1rem; line-height: 1.65; white-space: pre-wrap; overflow-wrap: anywhere; }
+.run-artifacts h2 { font-size: .9rem; margin: 0 0 8px; }
+.artifact-list { margin: 0; padding: 0; list-style: none; }
+.artifact-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 6px 0; border-top: 1px solid var(--border); overflow-wrap: anywhere; }
+.artifact-actions { display: flex; flex: 0 0 auto; gap: 4px; }
+.artifact-actions .button { padding: 5px 8px; }
 
 .composer-area { flex: 0 0 auto; padding: 12px clamp(16px, 4vw, 44px) 17px; width: min(100%, 1040px); margin: 0 auto; }
 .composer { border: 1px solid var(--border); border-radius: 12px; background: color-mix(in srgb, var(--panel) var(--surface-opacity), transparent); min-width: 0; transition: border-color var(--motion) var(--ease); }

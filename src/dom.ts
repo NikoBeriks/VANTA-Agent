@@ -45,6 +45,7 @@ const paths: Record<string, string> = {
   restore: 'M9 6h9v9m-3 3H6V9h9z',
   key: 'M14 10a4 4 0 1 1-8 0 4 4 0 0 1 8 0Zm-1 3 6 6m-2-2 2-2',
   copy: 'M8 8h11v12H8z M5 16V4h11',
+  download: 'M12 4v11m-4-4 4 4 4-4M5 17v3h14v-3',
 };
 
 export function icon(name: string): SVGSVGElement {

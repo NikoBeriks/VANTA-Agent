@@ -26,6 +26,38 @@ async fn gemini_discovers_chat_models_via_google_models_endpoint() {
 }
 
 #[tokio::test]
+async fn gemini_compatible_stream_carries_thinking_images_and_function_arguments() {
+    let events = concat!(
+        r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-one","function":{"name":"giga_list","arguments":"{\"path\":"}}]}}]}"#, "\n\n",
+        r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\".\"}"}}]},"finish_reason":"tool_calls"}]}"#, "\n\n",
+        r#"data: {"choices":[],"usage":{"total_tokens":18}}"#, "\n\n",
+        "data: [DONE]\n\n",
+    );
+    let (base, requests) = http_fixture(vec![("200 OK", "Content-Type: text/event-stream\r\n", events)]);
+    let mut provider = Provider::new_with_base(Source::Custom, KEY.into(), None, Some(gemini::BASE.into())).unwrap();
+    provider.client = Client::builder().no_proxy().build().unwrap();
+    provider.base = format!("{base}/v1beta/openai");
+    let messages = [json!({"role":"user","content":[
+        {"type":"text","text":"List the folder"},
+        {"type":"image_url","image_url":{"url":"data:image/png;base64,fixture"}}
+    ]})];
+    let tools = [json!({"type":"function","function":{"name":"giga_list","parameters":{"type":"object"}}})];
+    let options = Options { reasoning_effort: Some("low".into()), ..Options::default() };
+    let reply = provider.complete_agent("gemini-4-hydrogen", &messages, &options, &tools, &mut |_| {}).await.unwrap();
+    assert_eq!(reply.tokens, Some(18));
+    let call = reply.native_call.unwrap();
+    assert_eq!(call.name, "giga_list");
+    assert_eq!(call.arguments, r#"{"path":"."}"#);
+    let request = received(&requests);
+    assert!(request.starts_with("POST /v1beta/openai/chat/completions HTTP/1.1"));
+    assert!(request.contains(&format!("authorization: Bearer {KEY}")));
+    let body: Value = serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(body["reasoning_effort"], "low");
+    assert_eq!(body["messages"][0]["content"][1]["type"], "image_url");
+    assert_eq!(body["tools"][0]["function"]["name"], "giga_list");
+}
+
+#[tokio::test]
 async fn desktop_vision_sends_multipart_without_storing_the_input_pixels() {
     use crate::{
         agent::{self, Execution, Mode},
