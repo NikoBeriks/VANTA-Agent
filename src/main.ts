@@ -1,15 +1,18 @@
 import { catalogConnectionName, geminiEndpoint, geminiMetadata, initProviderCatalog, savedProviders, type CatalogInput, type ConnectionChoice } from './provider-catalog';
 import './style.css';
 import './themes.css';
+import './obsidian.css';
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { byId, fillIcons, icon, make, readLocal, writeLocal } from './dom';
-import { initTheme, themeAction } from './theme';
+import { initTheme, setHeroVisible, themeAction } from './theme';
+import { initCommandPalette } from './command-palette';
+import { initObsidianMotion } from './obsidian-motion';
 import { clearComputerTarget, computerTarget, initComputer, openComputer } from './computer';
 import { initWindow } from './window';
 import { maxImageAttachments, readVisionFile, type VisionInput } from './vision';
 import { chosenStudioKey, clearStudioKeyForm, initStudioKeys, refreshStudioKeys, updateKeyPicker } from './studio-keys';
-import { clearSelectedSkills, getExcludedSkills, getSelectedSkills, initExtensionsUi, refreshExtensionsSection, refreshMcpSection, scheduleSkillRoute } from './extensions';
+import { clearSelectedSkills, getExcludedSkills, getSelectedSkills, initExtensionsUi, refreshExtensionsSection, refreshMcpSection, scheduleSkillRoute, type McpLogEntry } from './extensions';
 import { initOrchestratorUi, openOrchestrator } from './orchestrator';
 
 type Source = 'studio' | 'developers' | 'custom' | 'mock';
@@ -128,7 +131,12 @@ let visionModels = new Set<string>();
 let toolModels = new Set<string>();
 const mobileNav = window.matchMedia('(max-width: 610px)');
 let mobileNavOpen = false;
-const layout = { nav: 286, inspector: 310, log: 172, navOpen: true, inspectorOpen: false, logOpen: false, ...readLocal('layout', {}) };
+const layout = { nav: 260, inspector: 310, log: 224, navOpen: true, inspectorOpen: false, logOpen: false, ...readLocal('layout', {}) };
+const openCommandPalette = initCommandPalette();
+const modePicker = byId('mode-picker');
+const inlineMode = byId<HTMLButtonElement>('inline-mode');
+const systemLog: RunEvent[] = [];
+let mcpLog: McpLogEntry[] = [];
 
 function selected() {
   return runs.find((run) => run.id === selectedId);
@@ -160,8 +168,8 @@ function renderStatus() {
     visionModels.has(currentModel) ? 'Изображения доступны' : 'Изображения недоступны',
   ].join(' · ');
 
-  byId('workspace-name').textContent = settings.workspace ? workspaceName() : 'Выбрать рабочую папку';
-  byId('side-project-name').textContent = settings.workspace ? workspaceName() : 'Рабочие папки';
+  byId('workspace-name').textContent = settings.workspace ? workspaceName() : 'Без проекта';
+  byId('side-project-name').textContent = settings.workspace ? workspaceName() : 'Без проекта';
   byId('workspace-button').title = settings.workspace || 'Выбрать рабочую папку';
   const connectIndicator = byId('connect-indicator');
   connectIndicator.dataset.connected = String(connected);
@@ -187,6 +195,12 @@ function renderStatus() {
   byId<HTMLSelectElement>('catalog-model-results').disabled = modelField.disabled;
   updateKeyPicker(connected && settings.source === 'studio' && modeField.value !== 'computer', active());
   modeField.disabled = active();
+  inlineMode.disabled = modeField.disabled;
+  byId('inline-mode-name').textContent = modes[modeField.value as Mode];
+  for (const option of modePicker.querySelectorAll<HTMLButtonElement>('button')) {
+    option.setAttribute('aria-pressed', String(option.dataset.mode === modeField.value));
+  }
+  if (inlineMode.disabled && !modePicker.hidden) setModePicker(false);
   const isAgent = (modeField.value === 'agent' || modeField.value === 'auto') && allowsAgentTools();
   const readonly = settings.permission_profile === 'read_only';
   byId('composer-permissions').hidden = !isAgent;
@@ -211,7 +225,7 @@ function renderStatus() {
 
 function renderProgress(run?: Run) {
   const panel = byId('run-progress');
-  panel.hidden = !run?.max_steps && !run?.token_limit;
+  panel.hidden = !run || (run.execution_mode ?? run.mode) === 'chat' || (!run.max_steps && !run.token_limit);
   if (!run || panel.hidden) return;
   const update = (kind: 'steps' | 'tokens', count: number | undefined, limit: number | undefined) => {
     const meter = byId<HTMLProgressElement>(kind + '-meter');
@@ -343,6 +357,7 @@ function acceptConnection(reply: Connected) {
   toolModels = new Set(reply.tool_models);
   settings = reply.settings;
   connected = true;
+  recordSystemEvent('connection', 'Подключение установлено · ' + (sources[settings.source] ?? 'API'));
   renderModels();
   renderStatus();
 }
@@ -361,6 +376,7 @@ async function connectFromCatalog(input: CatalogInput) {
     showNotice('catalog-message', 'Подключение сохранено. Моделей: ' + format.format(models.length));
   } catch (error) {
     showNotice('catalog-message', describe(error).split(input.key || '\u0000').join('••••'), true);
+    recordSystemEvent('connection_error', 'Проверка подключения завершилась ошибкой');
   } finally {
     connecting = false;
     renderStatus();
@@ -400,12 +416,17 @@ function renderHistory() {
     button.type = 'button';
     button.dataset.action = 'open-run';
     button.dataset.runId = run.id;
+    button.dataset.status = run.status;
     button.title = run.task.split('\n')[0];
     button.setAttribute('aria-current', run.id === selectedId ? 'page' : 'false');
     button.append(icon(pinned.has(run.id) ? 'pin' : 'history'), make('span', '', run.task.split('\n')[0]));
     history.append(button);
   }
-  if (!list.length) history.append(make('p', 'history-empty', filter ? 'Задачи не найдены' : 'Здесь появятся запущенные задачи'));
+  if (!list.length) {
+    const empty = make('p', filter ? 'history-empty' : 'history-empty is-empty', filter ? 'Задачи не найдены' : 'Здесь появятся запущенные задачи');
+    if (!filter) empty.prepend(icon('history'));
+    history.append(empty);
+  }
   byId('more-history').hidden = list.length <= historyLimit;
 }
 
@@ -462,7 +483,10 @@ const traceKinds = ['tool', 'plan', 'output', 'result', 'error', 'cancelled', 'p
 
 function renderFeed() {
   const run = selected();
-  byId('empty').hidden = Boolean(run);
+  const hero = byId('empty');
+  hero.hidden = Boolean(run);
+  hero.inert = Boolean(run);
+  setHeroVisible(!run);
   conversation.hidden = !run;
   byId('run-header').hidden = !run;
   if (!run) byId<HTMLDetailsElement>('run-progress-details').open = false;
@@ -478,6 +502,9 @@ function renderFeed() {
   const traceWasOpen = previousTrace?.open && previousTrace.dataset.runId === run?.id;
   conversation.replaceChildren();
   if (!run) return;
+  const mode = run.execution_mode ?? run.mode;
+  const plainChat = mode === 'chat' || mode === 'auto' && !run.execution_mode;
+  conversation.dataset.runMode = plainChat ? 'chat' : 'agent';
   const priorTurns: Run[] = [];
   for (let parent = run.chat_parent; parent && priorTurns.length < 50;) {
     const turn = runs.find((entry) => entry.id === parent && (entry.execution_mode ?? entry.mode) === 'chat');
@@ -501,11 +528,17 @@ function renderFeed() {
   const timeline = make('div', 'run-plan');
   timeline.replaceChildren(...renderPlan(run));
   details.append(make('summary', '', 'Действия и проверки'), timeline, trace);
-  const response = make('section', 'response');
-  const label = make('h2', '', 'Ответ агента');
+  const response = make('section', plainChat ? 'response' : 'response agent-response');
+  const label = make('h2', '', plainChat ? 'Ответ' : 'Ответ агента');
   const body = make('div', 'response-body', run.answer || (run.status === 'running' ? 'В работе…' : ''));
   body.id = 'response-body';
   response.append(label, body);
+  if (!plainChat && run.status === 'running') {
+    const progress = make('div', 'liquid-track');
+    progress.setAttribute('aria-hidden', 'true');
+    progress.append(make('div', 'liquid-progress'));
+    response.append(progress);
+  }
   response.hidden = !run.answer && run.status !== 'running';
   conversation.append(heading, prompt, response);
   if (run.artifacts?.length && run.status !== 'running') {
@@ -528,7 +561,7 @@ function renderFeed() {
     section.append(make('h2', '', 'Файлы задачи'), list);
     conversation.append(section);
   }
-  conversation.append(details);
+  if (!plainChat) conversation.append(details);
 }
 
 function button(label: string, action: string, iconName?: string) {
@@ -613,17 +646,35 @@ function renderInspector() {
   }
 }
 
+function recordSystemEvent(kind: string, text: string) {
+  systemLog.push({ kind, text });
+  if (systemLog.length > 80) systemLog.shift();
+  renderLog();
+}
+
+async function loadJournalMcp() {
+  if (!isTauri()) return;
+  try {
+    mcpLog = await invoke<McpLogEntry[]>('ext_mcp_logs', { limit: 30 });
+    renderLog();
+  } catch { /* Task and connection events remain available without MCP history. */ }
+}
+
 function renderLog() {
   if (!layout.logOpen) return;
   const log = byId('log-body');
   const atBottom = log.scrollHeight - log.clientHeight - log.scrollTop < 50;
-  const events = (selected()?.events ?? []).filter((event) => activeLog === 'all' ? !['delta', 'progress', 'plan_snapshot'].includes(event.kind) : event.kind === activeLog);
+  const taskEvents = (selected()?.events ?? []).filter((event) => !['delta', 'progress', 'plan_snapshot'].includes(event.kind));
+  const systemEvents = [...systemLog, ...mcpLog.map((event) => ({ kind: 'mcp', text: `[${event.alias}] ${event.message}` }))];
+  const events = activeLog === 'system' ? systemEvents : activeLog === 'all' ? [...systemEvents, ...taskEvents]
+    : [...systemEvents, ...taskEvents].filter((event) => event.kind === activeLog || (activeLog === 'error' && event.kind === 'connection_error'));
   log.replaceChildren();
   document.querySelectorAll<HTMLButtonElement>('[data-log]').forEach((tab) => tab.setAttribute('aria-pressed', String(tab.dataset.log === activeLog)));
   if (!events.length) log.append(make('p', 'panel-message', 'Событий пока нет'));
   for (const event of events.slice(-120)) {
     const row = make('div', 'log-row');
-    row.append(make('span', 'log-kind', eventLabels[event.kind] ?? event.kind), make('pre', '', event.text));
+    const systemLabel = { connection: 'Подключение', connection_error: 'Ошибка подключения', workspace: 'Проект', mcp: 'MCP' };
+    row.append(make('span', 'log-kind', eventLabels[event.kind] ?? systemLabel[event.kind as keyof typeof systemLabel] ?? event.kind), make('pre', '', event.text));
     log.append(row);
   }
   if (atBottom) log.scrollTop = log.scrollHeight;
@@ -736,6 +787,7 @@ async function connect(source: Source) {
     toast('Провайдер подключён');
   } catch (error) {
     showNotice('provider-message', describe(error).split(key || '\u0000').join('••••'), true);
+    recordSystemEvent('connection_error', 'Проверка подключения завершилась ошибкой');
   } finally {
     connecting = false;
     submit.disabled = false;
@@ -791,6 +843,7 @@ async function chooseWorkspace(recentPath?: string) {
     if (activeInspector === 'git') void loadGit(gitView);
     else renderInspector();
     toast(path ? 'Рабочая папка выбрана' : 'Рабочая папка отключена');
+    recordSystemEvent('workspace', path ? 'Выбран проект · ' + folderName(path) : 'Проект отключён');
   } catch (error) {
     if (projectsDialog.open) showNotice('projects-message', describe(error), true);
     else toast(describe(error), true);
@@ -1072,6 +1125,7 @@ function consumeEvent(id: string, event: RunEvent) {
     if (settings.source === 'studio') void refreshStudioKeys();
     void refreshStoredRun(run);
   }
+  if (['final', 'error', 'cancelled', 'paused'].includes(event.kind)) renderHistory();
   if (id === selectedId) {
     if (['final', 'error', 'cancelled', 'paused'].includes(event.kind)) renderFeed();
     else if (traceKinds.includes(event.kind)) {
@@ -1144,7 +1198,7 @@ function applyLayout() {
   byId('toggle-nav').setAttribute('aria-expanded', String(navOpen));
   shell.dataset.inspector = layout.inspectorOpen ? 'open' : 'closed';
   shell.dataset.log = layout.logOpen ? 'open' : 'closed';
-  byId('log').hidden = !layout.logOpen;
+  byId('journal-frame').inert = !layout.logOpen;
   for (const separator of document.querySelectorAll<HTMLElement>('[data-resize]')) {
     const key = separator.dataset.resize as 'nav' | 'inspector' | 'log';
     separator.setAttribute('aria-valuenow', String(layout[key]));
@@ -1152,6 +1206,53 @@ function applyLayout() {
   }
   byId('toggle-inspector').setAttribute('aria-expanded', String(layout.inspectorOpen));
   byId('toggle-log').setAttribute('aria-expanded', String(layout.logOpen));
+  byId('top-journal').setAttribute('aria-expanded', String(layout.logOpen));
+}
+
+function setModePicker(open: boolean) {
+  modePicker.hidden = !open;
+  inlineMode.setAttribute('aria-expanded', String(open));
+  if (open) (modePicker.querySelector<HTMLButtonElement>('[aria-pressed="true"]') ?? modePicker.querySelector('button'))?.focus();
+}
+
+function changeMode(value: string) {
+  if (modeField.disabled) return;
+  modeField.value = value;
+  modeField.dispatchEvent(new Event('change'));
+}
+
+function showPalette() {
+  openCommandPalette([
+    { label: 'Новый чат', glyph: 'plus', run: newTask },
+    { label: 'Поиск диалогов в истории', glyph: 'search', run: () => actionHandlers['history-search'](inlineMode) },
+    { label: 'Выбрать модель', glyph: 'bolt', run: () => {
+      if (modelField.disabled) showSettings('provider');
+      else openCommandPalette(Array.from(modelField.options).filter((option) => option.value).map((option) => ({
+        label: option.label, glyph: 'bolt', run: () => void selectModel(option),
+      })));
+    } },
+    { label: 'Подключения', glyph: 'link', run: () => showSettings('provider') },
+    { label: 'Переключить режим работы', glyph: 'bolt', run: () => {
+      if (!inlineMode.disabled) setModePicker(true);
+    } },
+    { label: 'Управление проектами', glyph: 'folder', run: showProjects },
+    { label: 'Инструменты задачи', glyph: 'command', run: () => showSettings('task') },
+    { label: 'Навыки · Skills', glyph: 'map', run: () => {
+      showSettings('extensions');
+      document.querySelector<HTMLButtonElement>('[data-ext-tab="skills"]')?.click();
+    } },
+    { label: 'Серверы MCP', glyph: 'terminal', run: () => showSettings('mcp') },
+    { label: 'Настройки', glyph: 'settings', run: () => showSettings('provider') },
+    { label: 'Оформление и персонализация', glyph: 'palette', run: () => showSettings('theme') },
+    { label: 'Системный журнал', glyph: 'terminal', run: () => { if (!layout.logOpen) actionHandlers['toggle-log'](inlineMode); } },
+    { label: 'Артефакты текущей задачи', glyph: 'file', run: () => {
+      const artifacts = conversation.querySelector<HTMLElement>('.run-artifacts');
+      if (artifacts) {
+        artifacts.scrollIntoView({ block: 'center' });
+        artifacts.querySelector('button')?.focus({ preventScroll: true });
+      } else toast('У текущей задачи нет файлов результата');
+    } },
+  ]);
 }
 
 function resizePanels() {
@@ -1267,11 +1368,27 @@ const actionHandlers: Record<string, (control: HTMLElement) => void> = {
     writeLocal('layout', layout);
   },
   'toggle-log': () => {
+    if (layout.logOpen && byId('journal-frame').contains(document.activeElement)) byId('top-journal').focus();
     layout.logOpen = !layout.logOpen;
     applyLayout();
     renderLog();
+    if (layout.logOpen) void loadJournalMcp();
     writeLocal('layout', layout);
   },
+  'copy-log': () => {
+    const lines = [...byId('log-body').querySelectorAll('.log-row')].map((row) =>
+      [...row.children].map((cell) => cell.textContent).join(' · '));
+    if (lines.length) void navigator.clipboard.writeText(lines.join('\n'))
+      .then(() => toast('Журнал скопирован')).catch((error) => toast(describe(error), true));
+  },
+  palette: showPalette,
+  'inline-mode': () => setModePicker(modePicker.hidden),
+  'choose-mode': (control) => {
+    setModePicker(false);
+    inlineMode.focus();
+    if (control.dataset.mode) changeMode(control.dataset.mode);
+  },
+  'open-mcp': () => showSettings('mcp'),
   'open-run': (control) => setSelected(control.dataset.runId),
   'more-history': () => { historyLimit += 50; renderHistory(); },
   'history-search': () => {
@@ -1309,6 +1426,7 @@ const actionHandlers: Record<string, (control: HTMLElement) => void> = {
 
 document.addEventListener('click', (event) => {
   if (!(event.target instanceof Element)) return;
+  if (!modePicker.hidden && !event.target.closest('.mode-group')) setModePicker(false);
   const action = event.target.closest<HTMLElement>('[data-action]');
   if (action?.dataset.action) {
     const name = action.dataset.action;
@@ -1332,6 +1450,14 @@ document.addEventListener('click', (event) => {
 
 document.addEventListener('keydown', (event) => {
   if (document.querySelector('dialog[open]')) return;
+  if (event.key === 'Escape' && !modePicker.hidden) {
+    setModePicker(false);
+    inlineMode.focus();
+  }
+  if (event.ctrlKey && event.key.toLowerCase() === 'k') {
+    event.preventDefault();
+    showPalette();
+  }
   if (event.ctrlKey && event.key.toLowerCase() === 'n') {
     event.preventDefault();
     newTask();
@@ -1490,6 +1616,12 @@ permissionProfileField.addEventListener('change', async () => {
 async function init() {
   fillIcons();
   initTheme();
+  initObsidianMotion();
+  for (const option of modeField.options) {
+    const control = button(option.label, 'choose-mode');
+    control.dataset.mode = option.value;
+    modePicker.append(control);
+  }
   void initProviderCatalog(connectFromCatalog, () => { renderModels(); renderStatus(); });
   initExtensionsUi();
   initOrchestratorUi();
@@ -1506,6 +1638,7 @@ async function init() {
     const boot = await invoke<Boot>('bootstrap');
     settings = boot.settings;
     connected = boot.connected;
+    if (connected) recordSystemEvent('connection', 'Восстановлено сохранённое подключение · ' + sources[settings.source]);
     models = boot.models ?? [];
     visionModels = new Set(boot.vision_models);
     toolModels = new Set(boot.tool_models);
@@ -1536,6 +1669,7 @@ async function init() {
     renderModels();
     setSelected(activeId ?? runs.find((run) => ['paused', 'interrupted'].includes(run.status))?.id);
     void refreshProviderProfiles();
+    if (layout.logOpen) void loadJournalMcp();
     if (settings.source === 'studio') void refreshStudioKeys();
     if (!connected && !readLocal('onboarded', false)) onboarding.showModal();
   } catch (error) {

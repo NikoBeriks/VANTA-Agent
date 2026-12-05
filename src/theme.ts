@@ -1,12 +1,15 @@
 import { byId, make, readLocal, writeLocal } from './dom';
 import { updateSnowfall } from './frost';
+import { initEclipse } from './eclipse';
 
-import { colorLabels, defaults, importTheme, normalizeColor, presets, sanitize, type Colors, type Theme } from './theme-definition';
+import { colorLabels, defaults, effectKeys, effectLabels, importTheme, normalizeColor, presets, sanitize, type Colors, type Theme } from './theme-definition';
 import { initWallpaper, resetWallpaper, updateWallpaper } from './wallpaper';
 
 const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
 let windowMinimized = false;
-let theme = sanitize(readLocal('theme', null));
+let theme = sanitize(readLocal('theme', null), true);
+let updateEclipse: ReturnType<typeof initEclipse>;
+let heroVisible = true;
 let preview: Theme | undefined;
 let importRevision = 0;
 const shownTheme = () => preview ?? theme;
@@ -46,6 +49,20 @@ function applyMotion() {
   root.dataset.windowHidden = String(hidden);
   updateSnowfall(festive && !hidden, theme.snowIntensity);
   updateWallpaper(theme, animate);
+  const active = heroVisible && !hidden && !document.querySelector('dialog[open]') && byId('wallpaper').dataset.active !== 'true';
+  const animateEffects = animate && (theme.effectQuality === 'ultra' || theme.effectQuality === 'balanced');
+  root.dataset.effectQuality = theme.effectQuality;
+  root.dataset.effects = animateEffects ? effectKeys.filter((key) => theme[key]).join(' ') : '';
+  root.dataset.heroActive = String(active);
+  updateEclipse?.({ quality: theme.effectQuality, active, animated: animateEffects,
+    horizon: theme.horizon / 100, particles: theme.eclipseParticles / 100, parallax: theme.eclipseParallax / 100,
+    glow: theme.eclipseGlow / 100, pulse: theme.eclipsePulse });
+}
+
+export function setHeroVisible(visible: boolean) {
+  if (heroVisible === visible) return;
+  heroVisible = visible;
+  applyMotion();
 }
 
 export function setWindowMinimized(minimized: boolean) {
@@ -60,11 +77,12 @@ function apply() {
   for (const key of Object.keys(colorLabels) as (keyof Colors)[]) root.style.setProperty('--' + key, theme[key]);
   root.style.setProperty('--ink', contrast('#000000', theme.accent) >= contrast('#ffffff', theme.accent) ? '#000000' : '#ffffff');
   root.style.setProperty('--logo-glyph', theme.logo !== 'auto' ? theme.logo : theme.preset === 'black' && theme.accent === presets.black.accent ? '#e5e5e5' : theme.accent);
-  root.style.setProperty('--horizon-strength', String(theme.horizon / 100));
   root.style.setProperty('--surface-opacity', String(theme.opacity) + '%');
   root.style.setProperty('--accent-glow', String(theme.glow) + 'px');
   root.style.setProperty('--text-size', String(theme.size) + 'px');
   root.style.setProperty('--motion', String(theme.motion * 1.6) + 'ms');
+  root.style.setProperty('--effect-blur', String(theme.effectQuality === 'off' ? 0 : theme.effectBlur / 100));
+  root.style.setProperty('--metal-intensity', String(theme.metalIntensity / 100));
   root.dataset.density = theme.density;
   root.dataset.font = theme.font;
   root.dataset.material = theme.material;
@@ -117,6 +135,20 @@ function setPreview(next: Theme | undefined, message: string) {
 }
 
 export function initTheme() {
+  updateEclipse = initEclipse();
+  const visibility = new MutationObserver(applyMotion);
+  for (const dialog of document.querySelectorAll('dialog')) visibility.observe(dialog, { attributes: true, attributeFilter: ['open'] });
+  visibility.observe(byId('wallpaper'), { attributes: true, attributeFilter: ['data-active'] });
+
+  const effects = byId('effect-controls');
+  for (const key of effectKeys) {
+    const label = make('label', 'checks-toggle');
+    const control = make('input');
+    control.type = 'checkbox';
+    control.dataset.themeValue = key;
+    label.append(control, effectLabels[key]);
+    effects.append(label);
+  }
   const presetsContainer = byId('theme-presets');
   for (const [id, preset] of Object.entries(presets)) {
     const button = make('button', 'theme-preset', preset.name);
@@ -126,7 +158,8 @@ export function initTheme() {
     button.style.setProperty('--preview-surface', preset.panel);
     button.addEventListener('click', () => {
       const presetTheme = defaults(id as keyof typeof presets);
-      update({ ...presetTheme, ...Object.fromEntries(wallpaperValues.map((key) => [key, theme[key]])),
+      const retained = [...wallpaperValues, ...effectKeys, 'effectQuality', 'eclipseParticles', 'eclipseParallax', 'eclipseGlow', 'effectBlur', 'metalIntensity'] as const;
+      update({ ...presetTheme, ...Object.fromEntries(retained.map((key) => [key, theme[key]])),
         size: theme.size, density: theme.density, motion: theme.motion === 0 ? 0 : presetTheme.motion });
     });
     presetsContainer.append(button);

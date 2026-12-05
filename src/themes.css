@@ -154,47 +154,7 @@ body:has(#wallpaper[data-active="true"]) main {
   background: linear-gradient(90deg, transparent, var(--accent-line));
 }
 .hero-identity p::after { transform: scaleX(-1); }
-.horizon {
-  z-index: 0;
-  position: absolute;
-  pointer-events: none;
-  top: calc(50% + 50px);
-  left: 50%;
-  width: min(calc(100% + var(--workspace-inline)), 1400px);
-  transform: translateX(-50%);
-  color: var(--logo-glyph, var(--accent));
-  opacity: var(--horizon-strength, 1);
-}
-.horizon svg { position: relative; width: 100%; height: auto; overflow: visible; }
-.horizon::before, .horizon::after { content: ''; position: absolute; left: 50%; transform: translateX(-50%); }
-.horizon::before {
-  top: -19%;
-  width: 72%;
-  height: 54%;
-  background: radial-gradient(ellipse, color-mix(in srgb, currentColor 25%, transparent), transparent 68%);
-}
-.horizon::after {
-  top: -3%;
-  width: 52%;
-  height: 20%;
-  background: radial-gradient(ellipse, color-mix(in srgb, currentColor 90%, transparent) 0%, color-mix(in srgb, currentColor 30%, transparent) 16%, transparent 68%);
-}
-:root[data-motion="true"] .horizon::after { animation: horizon-light 700ms var(--ease) both; }
-@keyframes horizon-light { from { opacity: .45; } to { opacity: 1; } }
-body:has(#wallpaper[data-active="true"]) .horizon { visibility: hidden; }
-
-.composer { border-color: color-mix(in srgb, var(--border) 30%, var(--secondary)); position: relative; }
-.composer::after {
-  content: '';
-  position: absolute;
-  pointer-events: none;
-  bottom: -1px;
-  left: 10%;
-  width: 80%;
-  height: 1px;
-  background: radial-gradient(ellipse, var(--accent), transparent 68%);
-  box-shadow: 0 0 var(--accent-glow) var(--signet-light);
-}
+.composer { position: relative; }
 .composer-area { font-family: "Segoe UI Variable", "Segoe UI", sans-serif; }
 .composer-controls { padding: 7px 10px 10px; }
 .task-options { min-height: 34px; border-color: transparent; color: var(--secondary); }

@@ -1,10 +1,10 @@
 import { expect, test } from '@playwright/test';
 
-test('new profiles use VANTA Black and keep the composer within a compact window', async ({ page }) => {
+test('new profiles keep the Obsidian composer within a compact window', async ({ page }) => {
   await page.setViewportSize({ width: 820, height: 600 });
   await page.goto('/');
-  await expect(page.locator('html')).toHaveAttribute('data-theme', 'black');
-  await expect(page.locator('.horizon')).toBeVisible();
+  await expect(page.locator('html')).toHaveAttribute('data-theme', 'obsidian');
+  await expect(page.locator('#eclipse')).toBeVisible();
   await expect(page.locator('.topbar #model')).toHaveCount(1);
   await expect(page.locator('#start')).toBeInViewport();
   await page.locator('#toggle-nav').click();

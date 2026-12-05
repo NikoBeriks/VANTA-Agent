@@ -50,8 +50,8 @@ test.describe('Giga Extensions, MCP Manager & Frost', () => {
     await page.goto('/');
     const glyphColor = () => page.locator('.topbar .brand-name').evaluate((el) => getComputedStyle(el).color);
 
-    // New profiles use the VANTA Black wordmark.
-    await expect.poll(glyphColor).toBe('rgb(229, 229, 229)');
+    // A new profile uses the platinum Obsidian wordmark.
+    await expect.poll(glyphColor).toBe('rgb(255, 255, 255)');
 
     // Switch to Frost (#8cd3ff -> rgb(140, 211, 255)) with no restart
     await page.locator('[data-action="settings"]').click();

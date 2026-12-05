@@ -438,7 +438,7 @@ test('advanced task controls and activity open on demand', async ({ page }) => {
   await expect(page.getByRole('button', { name: 'Открыть полностью · Проверка результата' })).toBeVisible();
 });
 
-test('theme import rejects unknown content and reset restores VANTA Black', async ({ page }) => {
+test('theme import rejects unknown content and reset restores VANTA Obsidian', async ({ page }) => {
   await page.goto('/');
   await page.getByRole('button', { name: 'Настройки', exact: true }).click();
   await page.getByRole('button', { name: 'Оформление' }).click();
@@ -459,9 +459,9 @@ test('theme import rejects unknown content and reset restores VANTA Black', asyn
   await page.getByRole('button', { name: 'Настройки', exact: true }).click();
   await page.getByRole('button', { name: 'Оформление' }).click();
   await page.getByRole('button', { name: 'Сбросить', exact: true }).click();
-  await expect(root).toHaveAttribute('data-theme', 'black');
+  await expect(root).toHaveAttribute('data-theme', 'obsidian');
   await page.reload();
-  await expect(root).toHaveAttribute('data-theme', 'black');
+  await expect(root).toHaveAttribute('data-theme', 'obsidian');
 });
 
 test('local video wallpaper stays silent and stops for minimization or reduced motion', async ({ page }) => {

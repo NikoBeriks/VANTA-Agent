@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <meta name="theme-color" content="#030303">
+  <meta name="theme-color" content="#030305">
   <title>VANTA AGENT</title>
 </head>
 <body>
@@ -11,6 +11,7 @@
   <div class="shell" id="app">
     <header class="topbar">
       <div class="identity" data-tauri-drag-region>
+        <span class="brand-signet" aria-hidden="true"></span>
         <span class="brand-name">VANTA <small>AGENT</small></span>
       </div>
       <button type="button" class="icon-button" id="toggle-nav" data-action="toggle-nav" aria-expanded="true" data-icon="left" title="Боковая панель" aria-label="Боковая панель"></button>
@@ -18,8 +19,9 @@
       <label class="select-pill model-pill"><select id="model" aria-label="Подключение / модель"><option value="">Модель</option></select><span data-icon="chevron"></span></label>
       <div class="window-drag" data-tauri-drag-region aria-hidden="true"></div>
       <div class="top-actions">
-        <button type="button" class="icon-button" data-action="history-search" data-icon="search" aria-label="Поиск по истории" title="Поиск по истории"></button>
+        <button type="button" class="palette-trigger" data-action="palette" aria-label="Командная палитра" aria-haspopup="dialog" title="Командная палитра (Ctrl+K)"><span data-icon="search"></span><span>Команды</span><kbd>Ctrl K</kbd></button>
         <button type="button" id="connect-indicator" class="connection-button" data-action="provider"><span class="status-dot"></span><span>Нет подключения</span></button>
+        <button type="button" class="icon-button" id="top-journal" data-action="toggle-log" data-icon="terminal" aria-controls="log" aria-expanded="false" aria-label="Открыть журнал" title="Журнал"></button>
         <button type="button" id="toggle-inspector" class="icon-button" data-action="toggle-inspector" data-icon="right" title="Инспектор" aria-label="Инспектор" aria-expanded="false"></button>
       </div>
       <div id="window-controls" class="window-controls" role="group" aria-label="Управление окном" hidden>
@@ -30,7 +32,7 @@
     </header>
 
     <nav class="sidebar" aria-label="Рабочее пространство">
-      <button type="button" class="new-task" data-action="new"><span data-icon="plus"></span><span>Новый чат</span><kbd>Ctrl N</kbd></button>
+      <button type="button" class="new-task metallic-sheen" data-action="new"><span data-icon="plus"></span><span>Новый чат</span><kbd>Ctrl N</kbd></button>
       <div class="nav-group project-group">
         <p>Проект</p>
         <button type="button" data-action="projects" aria-haspopup="dialog"><span data-icon="folder"></span><span id="side-project-name">Рабочие папки</span><span data-icon="chevron"></span></button>
@@ -44,8 +46,16 @@
       <button type="button" class="side-settings" data-action="settings"><span data-icon="settings"></span>Настройки</button>
     </nav>
 
-    <div class="resizer nav-resizer" data-resize="nav" role="separator" aria-label="Ширина навигации" aria-orientation="vertical" aria-valuemin="176" aria-valuemax="345" aria-valuenow="286" tabindex="0"></div>
+    <div class="resizer nav-resizer" data-resize="nav" role="separator" aria-label="Ширина навигации" aria-orientation="vertical" aria-valuemin="176" aria-valuemax="345" aria-valuenow="260" tabindex="0"></div>
     <main>
+      <div id="eclipse" class="eclipse" aria-hidden="true">
+        <div id="eclipse-atmosphere">
+          <canvas id="eclipse-corona"></canvas>
+          <canvas id="eclipse-shadow"></canvas>
+          <canvas id="eclipse-rim"></canvas>
+        </div>
+        <canvas id="eclipse-dust"></canvas>
+      </div>
       <header class="surface-header" id="run-header" hidden>
         <div class="surface-title"><span data-icon="command"></span><h1 id="run-title">Задача</h1></div>
         <div class="surface-actions">
@@ -68,22 +78,14 @@
       <div id="feed" class="feed">
         <section id="empty" class="empty">
           <div class="hero-identity">
-            <h2>VANTA</h2>
+            <h2><span id="wordmark-text">VANTA</span><span class="wordmark-mask" aria-hidden="true"><span class="wordmark-gradient"></span></span></h2>
             <p><span>Универсальная AI-платформа</span></p>
           </div>
-          <div class="horizon" aria-hidden="true">
-            <svg viewBox="0 0 1200 184" preserveAspectRatio="xMidYMin meet" focusable="false">
-              <defs>
-                <linearGradient id="horizon-edge">
-                  <stop stop-color="currentColor" stop-opacity="0"/>
-                  <stop offset=".25" stop-color="currentColor" stop-opacity=".18"/>
-                  <stop offset=".5" stop-color="currentColor"/>
-                  <stop offset=".75" stop-color="currentColor" stop-opacity=".18"/>
-                  <stop offset="1" stop-color="currentColor" stop-opacity="0"/>
-                </linearGradient>
-              </defs>
-              <path d="M0 166 Q600 -138 1200 166" stroke="url(#horizon-edge)" stroke-width="1.45" fill="none"/>
-            </svg>
+          <div class="quick-actions" aria-label="Быстрые действия">
+            <button type="button" class="spotlight" data-action="suggest" data-mode="plan" data-prompt="Проанализировать проект и составить карту зависимостей">Проанализировать проект</button>
+            <button type="button" class="spotlight" data-action="suggest" data-mode="agent" data-prompt="Предложи план рефакторинга архитектуры проекта и обозначь риски.">Рефакторинг архитектуры</button>
+            <button type="button" class="spotlight" data-action="open-mcp">Настроить MCP-сервер</button>
+            <button type="button" class="spotlight" data-action="suggest" data-mode="agent" data-prompt="Проверь окружение проекта и предложи подходящие тесты.">Запустить диагностику</button>
           </div>
         </section>
         <div id="conversation" class="conversation" hidden></div>
@@ -91,18 +93,25 @@
 
       <form class="composer-area" id="composer">
         <p id="composer-notice" class="error notice" role="alert" hidden></p>
+        <div class="composer-aura">
+        <div class="composer-orbit" aria-hidden="true"></div>
         <div class="composer">
           <div id="attachment-list" class="attachment-list" hidden></div>
-          <textarea id="task" name="task" aria-label="Задание" placeholder="Опишите, что должен сделать агент…" rows="3" maxlength="16000" required></textarea>
+          <textarea id="task" name="task" aria-label="Задание" placeholder="Опишите, что должен сделать агент…" rows="2" maxlength="16000" required></textarea>
           <div class="composer-controls">
             <div class="composer-options">
               <button type="button" class="icon-button" data-action="attach" data-icon="clip" title="Прикрепить файл" aria-label="Прикрепить файл"></button>
               <input id="attachments" type="file" accept=".txt,.md,.json,.toml,.yaml,.yml,.csv,.log,.js,.ts,.rs,.py,.html,.css,image/png,image/jpeg,text/plain" multiple hidden>
               <button type="button" class="button subtle task-options" data-action="task-settings"><span data-icon="settings"></span>Параметры задачи</button>
+              <div class="mode-group">
+                <button type="button" id="inline-mode" class="button subtle" data-action="inline-mode" aria-expanded="false" aria-controls="mode-picker" aria-label="Выбрать режим"><span data-icon="bolt"></span><span id="inline-mode-name"></span><span data-icon="chevron"></span></button>
+                <div id="mode-picker" class="spring-popover" role="group" aria-label="Режим работы" hidden></div>
+              </div>
             </div>
-            <button type="submit" class="run-button" id="start" data-icon="send" title="Запустить задачу (Ctrl+Enter)" aria-label="Запустить задачу"></button>
+            <button type="submit" class="run-button metallic-sheen" id="start" data-icon="send" title="Запустить задачу (Ctrl+Enter)" aria-label="Запустить задачу"></button>
             <button type="button" class="run-button stop-button" hidden id="stop" data-action="stop" data-icon="stop" title="Остановить задачу" aria-label="Остановить задачу"></button>
           </div>
+        </div>
         </div>
         <div class="composer-meta"><span id="workspace-hint"></span><span><kbd>Ctrl</kbd> <kbd>Enter</kbd> запуск</span></div>
       </form>
@@ -124,20 +133,28 @@
       </div>
     </aside>
 
-    <div class="resizer log-resizer" data-resize="log" role="separator" aria-label="Высота журнала" aria-orientation="horizontal" aria-valuemin="104" aria-valuemax="420" aria-valuenow="180" tabindex="0" hidden></div>
-    <section class="log" id="log" aria-label="Журнал выполнения" hidden>
+    <div class="journal-frame" id="journal-frame" inert>
+    <div class="resizer log-resizer" data-resize="log" role="separator" aria-label="Высота журнала" aria-orientation="horizontal" aria-valuemin="104" aria-valuemax="420" aria-valuenow="224" tabindex="0"></div>
+    <section class="log" id="log" aria-label="Журнал выполнения">
       <header><span data-icon="terminal"></span><h2>Журнал</h2><div class="tabs" id="log-tabs">
         <button type="button" data-log="all" aria-pressed="true">Все события</button>
+        <button type="button" data-log="system" aria-pressed="false">Система</button>
         <button type="button" data-log="output" aria-pressed="false">Вывод</button>
         <button type="button" data-log="error" aria-pressed="false">Ошибки</button>
-      </div><button type="button" class="icon-button" data-action="toggle-log" data-icon="close" aria-label="Закрыть журнал"></button></header>
+      </div><button type="button" class="icon-button log-copy" data-action="copy-log" data-icon="copy" aria-label="Копировать журнал" title="Копировать журнал"></button><button type="button" class="icon-button" data-action="toggle-log" data-icon="close" aria-label="Закрыть журнал"></button></header>
       <div class="log-body" id="log-body"></div>
     </section>
+    </div>
     <footer class="statusbar">
       <div><button type="button" data-action="toggle-log" id="toggle-log" aria-expanded="false"><span data-icon="terminal"></span>Журнал</button></div>
       <div><span class="status-dot" id="agent-dot"></span><span id="agent-status" role="status">Готов к работе</span></div>
     </footer>
   </div>
+
+  <dialog id="command-palette" aria-label="Командная палитра">
+    <div class="palette-search"><span data-icon="search"></span><input id="palette-query" type="search" placeholder="Введите команду…" aria-label="Поиск команд" autocomplete="off" autofocus><kbd>Esc</kbd></div>
+    <div id="palette-items" role="group" aria-label="Команды"></div>
+  </dialog>
 
   <dialog id="settings-dialog" aria-labelledby="settings-heading">
     <header class="dialog-header"><h2 id="settings-heading">Настройки</h2><button type="button" class="icon-button" data-action="close-settings" data-icon="close" title="Закрыть" aria-label="Закрыть настройки"></button></header>
@@ -384,16 +401,26 @@
           <p id="contrast-warning" class="notice error" role="status" hidden></p>
           <div class="theme-grid">
             <label class="field">Размер текста<input type="range" min="12" max="20" id="font-size" data-theme-value="size"></label>
-            <label class="field">Шрифт<select id="font" data-theme-value="font"><option value="system">Segoe UI</option><option value="humanist">Trebuchet MS</option><option value="mono">Cascadia Mono</option><option value="serif">Georgia</option></select></label>
+            <label class="field">Шрифт<select id="font" data-theme-value="font"><option value="inter">Inter</option><option value="system">Segoe UI</option><option value="humanist">Trebuchet MS</option><option value="mono">Моноширинный</option><option value="serif">Georgia</option></select></label>
             <label class="field">Материал панелей<select id="panel-material" data-theme-value="material"><option value="matte">Матовый</option><option value="glass">Стекло</option><option value="brushed">Металл</option><option value="porcelain">Керамика</option></select></label>
             <label class="field">Плотность<select id="density" data-theme-value="density"><option value="regular">Обычная</option><option value="compact">Компактная</option></select></label>
             <label class="field">Прозрачность панелей<input type="range" min="45" max="100" id="panel-opacity" data-theme-value="opacity"></label>
             <label class="field">Свечение акцента<input type="range" min="0" max="30" id="accent-glow" data-theme-value="glow"></label>
             <label class="field">Движение (0 — выключено)<input type="range" min="0" max="160" id="motions" data-theme-value="motion"></label>
-            <label class="field">Интенсивность Horizon<input type="range" min="0" max="100" id="horizon-intensity" data-theme-value="horizon"></label>
             <label class="field">Интенсивность снегопада<input type="range" min="0" max="100" id="snow-intensity" data-theme-value="snowIntensity"></label>
             <label class="checks-toggle"><input type="checkbox" id="festive-effects" data-theme-value="festiveEffects">Снег в Frost и новогодней теме</label>
           </div>
+          <h4>Визуальные эффекты</h4>
+          <div class="theme-grid">
+            <label class="field">Качество эффектов<select data-theme-value="effectQuality"><option value="ultra">Ultra · 60 FPS</option><option value="balanced">Balanced · 30 FPS</option><option value="static">Static</option><option value="off">Off</option></select></label>
+            <label class="field">Интенсивность горизонта<input type="range" min="0" max="100" id="horizon-intensity" data-theme-value="horizon"></label>
+            <label class="field">Частицы<input type="range" min="0" max="100" data-theme-value="eclipseParticles"></label>
+            <label class="field">Параллакс<input type="range" min="0" max="100" data-theme-value="eclipseParallax"></label>
+            <label class="field">Свечение затмения<input type="range" min="0" max="100" data-theme-value="eclipseGlow"></label>
+            <label class="field">Размытие стекла<input type="range" min="0" max="100" data-theme-value="effectBlur"></label>
+            <label class="field">Сила металлического блеска<input type="range" min="0" max="100" data-theme-value="metalIntensity"></label>
+          </div>
+          <details class="advanced"><summary>Управление отдельными эффектами</summary><div id="effect-controls" class="theme-grid"></div></details>
           <h4>Локальный фон</h4>
           <div class="form-actions"><button type="button" class="button" data-action="wallpaper">Выбрать изображение или видео</button><button type="button" class="button subtle" data-action="wallpaper-clear">Убрать фон</button><input id="wallpaper-input" type="file" accept="image/jpeg,image/png,image/webp,video/mp4,video/webm" hidden></div>
           <div class="theme-grid background-settings">
