@@ -1,3 +1,4 @@
+import { catalogConnectionName, initProviderCatalog, savedProviders, type CatalogInput, type ConnectionChoice } from './provider-catalog';
 import './style.css';
 import './themes.css';
 import { invoke, isTauri } from '@tauri-apps/api/core';
@@ -98,6 +99,7 @@ const pendingEvents = new Map<string, RunEvent[]>();
 
 let settings = fallback;
 let models: string[] = [];
+let providerProfiles: ConnectionChoice[] = [];
 let runs: Run[] = [];
 let selectedId: string | undefined;
 let activeId: string | undefined;
@@ -123,7 +125,7 @@ let visionModels = new Set<string>();
 let toolModels = new Set<string>();
 const mobileNav = window.matchMedia('(max-width: 610px)');
 let mobileNavOpen = false;
-const layout = { nav: 230, inspector: 310, log: 172, navOpen: true, inspectorOpen: false, logOpen: false, ...readLocal('layout', {}) };
+const layout = { nav: 286, inspector: 310, log: 172, navOpen: true, inspectorOpen: false, logOpen: false, ...readLocal('layout', {}) };
 
 function selected() {
   return runs.find((run) => run.id === selectedId);
@@ -150,19 +152,21 @@ function renderStatus() {
   const currentModel = settings.model;
   capabilities.hidden = !connected || !currentModel;
   capabilities.textContent = [
-    currentModel, 'Чат',
+    'Чат',
     toolModels.has(currentModel) ? 'Инструменты доступны' : 'Функции API недоступны',
     visionModels.has(currentModel) ? 'Изображения доступны' : 'Изображения недоступны',
   ].join(' · ');
 
   byId('workspace-name').textContent = settings.workspace ? workspaceName() : 'Выбрать рабочую папку';
+  byId('side-project-name').textContent = settings.workspace ? workspaceName() : 'Рабочие папки';
   byId('workspace-button').title = settings.workspace || 'Выбрать рабочую папку';
   const connectIndicator = byId('connect-indicator');
   connectIndicator.dataset.connected = String(connected);
-  connectIndicator.lastElementChild!.textContent = connected ? sources[settings.source] : 'Нет подключения';
-  byId('source-name').textContent = connected ? sources[settings.source] : 'Не подключён';
-  byId('status-provider').textContent = connected ? [sources[settings.source], settings.model].filter(Boolean).join(' / ') : 'Провайдер не подключён';
-  byId('inspector-model').textContent = settings.model || '–';
+  const connectionName = connected ? currentConnectionName() : 'Нет подключения';
+  connectIndicator.lastElementChild!.textContent = connectionName;
+  connectIndicator.setAttribute('aria-label', connectionName);
+  connectIndicator.title = connectionName;
+  byId('source-name').textContent = connected ? currentConnectionName() : 'Не подключён';
   byId('agent-dot').dataset.active = String(active());
   const run = selected();
   renderProgress(run);
@@ -176,7 +180,8 @@ function renderStatus() {
   byId('start').hidden = active();
   byId<HTMLButtonElement>('stop').hidden = !active();
   byId<HTMLButtonElement>('stop').disabled = starting || cancelling;
-  modelField.disabled = !connected || active();
+  modelField.disabled = (!connected && !providerProfiles.length) || connecting || active();
+  byId<HTMLSelectElement>('catalog-model-results').disabled = modelField.disabled;
   updateKeyPicker(connected && settings.source === 'studio' && modeField.value !== 'computer', active());
   modeField.disabled = active();
   const isAgent = modeField.value === 'agent' && allowsAgentTools();
@@ -224,21 +229,140 @@ function renderProgress(run?: Run) {
   showNotice('run-warning', warning);
 }
 
+function currentConnectionName() {
+  return settings.source === 'custom' ? catalogConnectionName(settings.custom_base_url) : sources[settings.source];
+}
+
+function sameConnection(profile: ConnectionChoice) {
+  return profile.source === settings.source &&
+    (profile.source === 'custom' ? profile.endpoint === settings.custom_base_url :
+      profile.source === 'developers' ? profile.scope === settings.scope : true);
+}
+
+function profileName(profile: ConnectionChoice) {
+  if (profile.source === 'custom') return catalogConnectionName(profile.endpoint) + ' · ' + profile.endpoint;
+  if (profile.source === 'developers') return 'GigaChat Developers · ' + profile.scope;
+  return 'GigaChat AI Studio';
+}
+
 function renderModels() {
   modelField.replaceChildren();
   const list = [...new Set([settings.model, ...models].filter(Boolean))];
-  for (const model of list) {
-    const option = make('option', '', visionModels.has(model) ? model + ' · изображения' : model);
-    option.value = model;
-    modelField.append(option);
-  }
-  if (!list.length) {
-    const option = make('option', '', 'Модель');
+  if (connected && list.length) {
+    const group = make('optgroup');
+    group.label = currentConnectionName();
+    for (const model of list) {
+      const option = make('option', '', visionModels.has(model) ? model + ' · изображения' : model);
+      option.value = model;
+      option.selected = model === settings.model;
+      group.append(option);
+    }
+    modelField.append(group);
+  } else {
+    const option = make('option', '', 'Выберите подключение');
     option.value = '';
+    option.selected = true;
+    option.disabled = true;
     modelField.append(option);
   }
-  modelField.value = settings.model;
-  modelField.title = settings.model || 'Сначала подключите провайдера';
+  for (const [index, profile] of providerProfiles.entries()) {
+    if (connected && sameConnection(profile)) continue;
+    const group = make('optgroup');
+    group.label = profileName(profile);
+    for (const model of profile.models) {
+      const option = make('option', '', model);
+      option.value = model;
+      option.dataset.profileIndex = String(index);
+      group.append(option);
+    }
+    modelField.append(group);
+  }
+  if (connected) modelField.value = settings.model;
+  modelField.title = connected ? currentConnectionName() + ' / ' + settings.model : 'Сначала подключите провайдера';
+  renderModelSearch();
+}
+
+function renderModelSearch() {
+  const filter = byId<HTMLInputElement>('catalog-model-search').value.trim().toLocaleLowerCase();
+  const result = byId<HTMLSelectElement>('catalog-model-results');
+  byId('catalog-models').hidden = !connected && !providerProfiles.length;
+  result.replaceChildren();
+  const blank = make('option', '', 'Выберите модель');
+  blank.value = '';
+  blank.disabled = true;
+  blank.selected = true;
+  result.append(blank);
+  for (const group of modelField.querySelectorAll('optgroup')) {
+    const matches = [...group.querySelectorAll('option')].filter((option) =>
+      (group.label + ' ' + option.textContent).toLocaleLowerCase().includes(filter));
+    if (!matches.length) continue;
+    const clone = group.cloneNode(false) as HTMLOptGroupElement;
+    for (const option of matches) {
+      const copy = option.cloneNode(true) as HTMLOptionElement;
+      copy.selected = false;
+      clone.append(copy);
+    }
+    result.append(clone);
+  }
+}
+
+async function refreshProviderProfiles() {
+  providerProfiles = await savedProviders();
+  renderModels();
+  renderStatus();
+}
+
+type Connected = Pick<Boot, 'settings' | 'vision_models' | 'tool_models'> & { models: string[] };
+function acceptConnection(reply: Connected) {
+  models = reply.models;
+  visionModels = new Set(reply.vision_models);
+  toolModels = new Set(reply.tool_models);
+  settings = reply.settings;
+  connected = true;
+  renderModels();
+  renderStatus();
+}
+
+async function connectFromCatalog(input: CatalogInput) {
+  if (connecting || active()) {
+    showNotice('catalog-message', 'Дождитесь завершения текущей операции', true);
+    return;
+  }
+  connecting = true;
+  renderStatus();
+  showNotice('catalog-message', 'Запрашиваю каталог моделей…');
+  try {
+    acceptConnection(await invoke<Connected>('connect_catalog', { input }));
+    await refreshProviderProfiles();
+    showNotice('catalog-message', 'Подключение сохранено. Моделей: ' + format.format(models.length));
+  } catch (error) {
+    showNotice('catalog-message', describe(error).split(input.key || '\u0000').join('••••'), true);
+  } finally {
+    connecting = false;
+    renderStatus();
+  }
+}
+
+async function selectModel(option: HTMLOptionElement | undefined) {
+  if (!option?.value || active() || connecting) return;
+  const profile = providerProfiles[Number(option.dataset.profileIndex)] ??
+    (settings.source === 'custom' ? providerProfiles.find(sameConnection) : undefined);
+  connecting = true;
+  renderStatus();
+  try {
+    if (profile) {
+      const { source, endpoint, scope } = profile;
+      acceptConnection(await invoke<Connected>('select_provider_profile', {
+        selection: { source, endpoint, scope, model: option.value },
+      }));
+    } else await saveSettings({ model: option.value });
+  } catch (error) {
+    toast(describe(error), true);
+  } finally {
+    connecting = false;
+    renderModels();
+    renderStatus();
+  }
 }
 
 function renderHistory() {
@@ -272,7 +396,10 @@ function eventRow(event: RunEvent, tool?: string) {
   const dangerous = event.kind === 'error';
   const expandable = ['output', 'result'].includes(event.kind) || event.text.length > 220;
   const item = make('div', 'trace-event' + (dangerous ? ' trace-error' : '') + (event.kind === 'tool' ? ' trace-tool' : ''));
-  item.append(make('span', 'trace-node'));
+  const glyph = { tool: 'command', plan: 'map', output: 'terminal', result: 'check', error: 'close', cancelled: 'stop', paused: 'history' };
+  const badge = make('span', 'trace-node');
+  badge.append(icon(glyph[event.kind as keyof typeof glyph] ?? 'file'));
+  item.append(badge);
   const label = eventLabels[event.kind] ?? event.kind;
   if (!expandable) {
     item.append(make('span', 'event-kind', label), make('p', 'event-text', event.text));
@@ -313,7 +440,8 @@ function renderFeed() {
   const run = selected();
   byId('empty').hidden = Boolean(run);
   conversation.hidden = !run;
-  byId('run-title').textContent = run ? 'Задача' : 'Новая задача';
+  byId('run-header').hidden = !run;
+  if (!run) byId<HTMLDetailsElement>('run-progress-details').open = false;
   const pin = byId('pin-run');
   const isPinned = Boolean(run && pinned.has(run.id));
   pin.hidden = !run;
@@ -334,7 +462,9 @@ function renderFeed() {
   details.open = Boolean(traceWasOpen);
   const trace = make('div', 'trace');
   trace.append(...renderEvents(run.events, traceKinds, 100));
-  details.append(make('summary', '', 'Действия и проверки'), trace);
+  const timeline = make('div', 'run-plan');
+  timeline.replaceChildren(...renderPlan(run));
+  details.append(make('summary', '', 'Действия и проверки'), timeline, trace);
   const response = make('section', 'response');
   const label = make('h2', '', 'Ответ агента');
   const body = make('div', 'response-body', run.answer || (run.status === 'running' ? 'В работе…' : ''));
@@ -359,6 +489,20 @@ function scheduleDetails() {
     renderInspector();
     renderLog();
   }, 100);
+}
+
+function renderPlan(run: Run) {
+  if (!run.plan?.length) return [];
+  const steps = make('ol', 'plan-steps');
+  for (const step of run.plan) {
+    const item = make('li', 'plan-step');
+    item.dataset.status = step.status;
+    const badge = make('span', 'plan-icon');
+    badge.append(icon(step.status === 'done' ? 'check' : step.status === 'failed' ? 'close' : 'map'));
+    item.append(badge, make('strong', '', step.title), make('span', 'plan-status', planStatuses[step.status] ?? step.status));
+    steps.append(item);
+  }
+  return [steps];
 }
 
 function renderInspector() {
@@ -398,14 +542,7 @@ function renderInspector() {
   }
   const plan = activeInspector === 'plan';
   if (plan && run?.plan?.length) {
-    const steps = make('ol', 'plan-steps');
-    for (const step of run.plan) {
-      const item = make('li', 'plan-step');
-      item.dataset.status = step.status;
-      item.append(make('strong', '', step.title), make('span', '', planStatuses[step.status] ?? step.status));
-      steps.append(item);
-    }
-    panel.append(steps);
+    panel.append(...renderPlan(run));
     return;
   }
   const showTextPlan = !run?.structured_plan && !events.some((event) => event.kind === 'plan_snapshot');
@@ -488,7 +625,7 @@ function showSettings(section: SettingsSection) {
   if (section === 'extensions') void refreshExtensionsSection();
   if (section === 'mcp') void refreshMcpSection();
   if (!settingsDialog.open) {
-    syncProvider(settings.source === 'mock' ? 'studio' : settings.source);
+    syncProvider(settings.source === 'mock' || settings.source === 'custom' ? 'studio' : settings.source);
     syncGeneration();
     permissionProfileField.value = settings.permission_profile ?? 'workspace';
     permissionProfileField.disabled = active();
@@ -527,15 +664,9 @@ async function connect(source: Source) {
   const customCapabilities = source === 'custom' ? { tools: customToolsField.checked, vision: customVisionField.checked } : undefined;
   try {
     const reply = await invoke<Pick<Boot, 'settings' | 'vision_models' | 'tool_models'> & { models: string[] }>('connect', { source, key, scope, customBaseUrl, customModel, customCapabilities });
-    models = reply.models;
-    visionModels = new Set(reply.vision_models);
-    toolModels = new Set(reply.tool_models);
-    settings = reply.settings;
-    syncProvider(source === 'mock' ? 'studio' : source);
-    connected = true;
-    keyField.value = '';
-    renderModels();
-    renderStatus();
+    acceptConnection(reply);
+    syncProvider(source === 'mock' || source === 'custom' ? 'studio' : source);
+    await refreshProviderProfiles();
     if (source === 'studio') void refreshStudioKeys();
     showNotice('provider-message', models.length ? 'Подключено. Доступно моделей: ' + format.format(models.length) : 'Подключено');
     toast('Провайдер подключён');
@@ -795,7 +926,10 @@ function consumeEvent(id: string, event: RunEvent) {
         run.structured_plan = true;
         run.plan = items.filter((step) => typeof step?.title === 'string' && typeof step?.status === 'string');
       }
-      if (id === selectedId) scheduleDetails();
+      if (id === selectedId) {
+        conversation.querySelector('.run-plan')?.replaceChildren(...renderPlan(run));
+        scheduleDetails();
+      }
     } catch { /* Older sessions retain textual plan events. */ }
     return;
   }
@@ -905,6 +1039,7 @@ function applyLayout() {
   shell.style.setProperty('--log-height', layout.log + 'px');
   const navOpen = mobileNav.matches ? mobileNavOpen : layout.navOpen;
   shell.dataset.nav = navOpen ? 'open' : 'closed';
+  shell.querySelector<HTMLElement>('.sidebar')!.inert = !navOpen;
   byId('toggle-nav').setAttribute('aria-expanded', String(navOpen));
   shell.dataset.inspector = layout.inspectorOpen ? 'open' : 'closed';
   shell.dataset.log = layout.logOpen ? 'open' : 'closed';
@@ -1024,7 +1159,12 @@ const actionHandlers: Record<string, (control: HTMLElement) => void> = {
   },
   'open-run': (control) => setSelected(control.dataset.runId),
   'more-history': () => { historyLimit += 50; renderHistory(); },
+  'history-search': () => {
+    if (shell.dataset.nav === 'closed') actionHandlers['toggle-nav'](byId('toggle-nav'));
+    byId('history-filter').focus();
+  },
   suggest: (control) => {
+    settingsDialog.close();
     taskField.value = control.dataset.prompt ?? '';
     modeField.value = control.dataset.mode ?? 'plan';
     renderStatus();
@@ -1144,14 +1284,10 @@ providerForm.addEventListener('submit', (event) => { event.preventDefault(); voi
 providerForm.addEventListener('change', (event) => {
   if (event.target instanceof HTMLInputElement && event.target.name === 'source') syncProvider(event.target.value as Source);
 });
-modelField.addEventListener('change', async () => {
-  try {
-    await saveSettings({ model: modelField.value });
-  } catch (error) {
-    renderModels();
-    toast(describe(error), true);
-  }
-});
+modelField.addEventListener('change', () => void selectModel(modelField.selectedOptions[0]));
+byId('catalog-model-search').addEventListener('input', renderModelSearch);
+const modelSearch = byId<HTMLSelectElement>('catalog-model-results');
+modelSearch.addEventListener('change', () => void selectModel(modelSearch.selectedOptions[0]));
 generationForm.addEventListener('submit', async (event) => {
   event.preventDefault();
   const values = new FormData(generationForm);
@@ -1234,6 +1370,7 @@ permissionProfileField.addEventListener('change', async () => {
 async function init() {
   fillIcons();
   initTheme();
+  void initProviderCatalog(connectFromCatalog, () => { renderModels(); renderStatus(); });
   initExtensionsUi();
   initOrchestratorUi();
   taskField.addEventListener('input', () => scheduleSkillRoute(taskField.value, settings.workspace));
@@ -1277,6 +1414,7 @@ async function init() {
     activeId = runs.find((run) => run.status === 'running')?.id;
     renderModels();
     setSelected(activeId ?? runs.find((run) => ['paused', 'interrupted'].includes(run.status))?.id);
+    void refreshProviderProfiles();
     if (settings.source === 'studio') void refreshStudioKeys();
     if (!connected && !readLocal('onboarded', false)) onboarding.showModal();
   } catch (error) {

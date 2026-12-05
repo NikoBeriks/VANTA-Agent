@@ -1,4 +1,5 @@
-import { chromium } from '@playwright/test';
+import { verifyProviderCatalog } from './provider-catalog-acceptance.mjs';
+import { chromium, expect } from '@playwright/test';
 import { execFile, spawn } from 'node:child_process';
 import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
@@ -15,6 +16,9 @@ const phase3 = phase4 || process.argv.includes('--phase3');
 const measureFrost = process.argv.includes('--measure-frost');
 const office = process.argv.includes('--office');
 const themeGallery = process.argv.includes('--theme-gallery');
+const mainScreens = process.argv.includes('--main-screens');
+const checkCatalog = process.argv.includes('--provider-catalog');
+const nativeMeasure = process.argv.includes('--measure-redesign');
 const upgradeOption = process.argv.indexOf('--upgrade-to');
 const upgradeTo = upgradeOption < 0 ? undefined : resolve(process.argv[upgradeOption + 1]);
 const checkProviderUpgrade = process.argv.includes('--provider-upgrade');
@@ -296,7 +300,7 @@ async function sampleExistingWindow() {
   const pid = active.find(instance => instance.exitCode === null).pid;
   const { stdout } = await runFile('powershell.exe', [
     '-NoProfile', '-NonInteractive', '-File', resolve('tools/idle-measure.ps1'),
-    '-ExistingProcessId', String(pid), '-Seconds', '12', '-WarmupSeconds', '4',
+    '-ExistingProcessId', String(pid), '-Seconds', '12', '-WarmupSeconds', '4', '-GpuCounters',
   ], { windowsHide: true });
   return JSON.parse(stdout);
 }
@@ -415,7 +419,17 @@ async function captureThemeGallery(page) {
   assert.equal((await nativeWindow()).maximized, true);
   const dimensions = [];
 
-  for (const [label, preset] of [['Core', 'core'], ['Frost', 'frost'], ['Amber', 'amber'], ['Ceramic', 'ceramic']]) {
+  const presets = [['VANTA Black', 'black'], ['Core', 'core'], ['Frost', 'frost'], ['Amber', 'amber'], ['Ceramic', 'ceramic'], ['Новогодняя', 'festive']];
+  await button(page, 'Настройки').click();
+  await appearance.click();
+  const customFile = (theme) => ({
+    name:'theme.json', mimeType:'application/json', buffer:Buffer.from(JSON.stringify({version:1, theme})),
+  });
+  await page.locator('#theme-import').setInputFiles(customFile({preset:'black', accent:'#dfd9cf', logo:'#eee8d8', horizon:60}));
+  await button(page, 'Применить тему').click();
+  await closeSettings.click();
+  await page.screenshot({path:join(screenshots, 'vanta-custom.png'), animations:'disabled'});
+  for (const [label, preset] of presets) {
     await settings.click();
     await appearance.click();
     await button(page, label).click();
@@ -427,6 +441,46 @@ async function captureThemeGallery(page) {
   assert(dimensions.every((size) => JSON.stringify(size) === JSON.stringify(dimensions[0])));
   await settings.click();
   await appearance.click();
+  await button(page, 'VANTA Black').click();
+  await closeSettings.click();
+  await task.fill('');
+  await page.screenshot({path:join(screenshots, 'vanta-black-empty.png'), animations:'disabled'});
+  await button(page, 'Параметры задачи').click();
+  await page.screenshot({path:join(screenshots, 'vanta-black-settings.png'), animations:'disabled'});
+  await closeSettings.click();
+  await task.fill('GIGA_CANCEL_TEST Проверить остановку текущей задачи.');
+  await button(page, 'Запустить задачу').click();
+  const stop = button(page, 'Остановить задачу');
+  await expect(stop).toBeEnabled();
+  await expect(page.locator('#empty')).toBeHidden();
+  await page.screenshot({path:join(screenshots, 'vanta-black-running.png'), animations:'disabled'});
+  await button(page, 'Восстановить размер').click();
+  await button(page, 'Развернуть').waitFor();
+  const { hwnd, pid } = JSON.parse(await readFile(join(profile, 'desktop.owner.json'), 'utf8'));
+  assert(active.some((instance) => instance.pid === pid));
+  const sizeScript = [
+    'Add-Type -Name GigaBounds -Namespace Giga -MemberDefinition @\'',
+    '[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool SetWindowPos(System.IntPtr h, System.IntPtr z, int x, int y, int w, int height, uint flags);',
+    '[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern uint GetDpiForWindow(System.IntPtr h);',
+    '[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern System.IntPtr SetThreadDpiAwarenessContext(System.IntPtr context);',
+    '\'@',
+    '$h = [IntPtr]' + hwnd,
+    '$dpi = [Giga.GigaBounds]::GetDpiForWindow($h)',
+    '[Giga.GigaBounds]::SetThreadDpiAwarenessContext([IntPtr](-4)) | Out-Null',
+    'if (-not [Giga.GigaBounds]::SetWindowPos($h, [IntPtr]::Zero, 48, 48, [int](820*$dpi/96), [int](600*$dpi/96), 20)) { exit 1 }',
+    '$dpi',
+  ].join('\n');
+  const { stdout } = await runFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', sizeScript], { windowsHide: true });
+  await page.waitForFunction(() => innerWidth <= 840 && innerHeight <= 620, undefined, {timeout: 5000});
+  await expect(task).toBeInViewport();
+  await expect(stop).toBeInViewport();
+  await page.screenshot({path:join(screenshots, 'vanta-black-compact.png'), animations:'disabled'});
+  await stop.click();
+  await expect(stop).toBeHidden();
+  await button(page, 'Развернуть').click();
+  await settings.click();
+  await appearance.click();
+  await button(page, 'Ceramic').click();
   const input = page.locator('#theme-import');
   const themeFile = (theme) => ({
     name:'theme.json', mimeType:'application/json', buffer:Buffer.from(JSON.stringify({version:1, theme})),
@@ -435,11 +489,12 @@ async function captureThemeGallery(page) {
   await page.locator('#theme-message').getByText(/Неизвестное поле темы/).waitFor();
   assert.equal(await root.getAttribute('data-theme'), 'ceramic');
   await input.setInputFiles(themeFile({preset:'frost', accent:'#72baff'}));
+  await button(page, 'Применить тему').click();
   await page.locator('#theme-message').getByText('Тема импортирована').waitFor();
   assert.equal(await root.evaluate((element) => element.style.getPropertyValue('--accent')), '#72baff');
   await button(page, 'Сбросить').click();
   await page.locator('#theme-message').getByText('Настройки темы сброшены').waitFor();
-  assert.equal(await root.getAttribute('data-theme'), 'core');
+  assert.equal(await root.getAttribute('data-theme'), 'black');
 
   const clip = await page.evaluate(async () => {
     const canvas = document.createElement('canvas');
@@ -488,6 +543,85 @@ async function captureThemeGallery(page) {
   await page.locator('#theme-message').getByText('Настройки темы сброшены').waitFor();
   assert.equal(await page.locator('#wallpaper-video').getAttribute('src'), null);
   await closeSettings.click();
+  return { dimensions, native_dpi: Number(stdout.trim()) };
+}
+
+async function captureWorkspaceScreens(page) {
+  await button(page, 'Развернуть').click();
+  await button(page, 'Восстановить размер').waitFor();
+  assert.equal((await nativeWindow()).maximized, true);
+  const capture = (name) => page.screenshot({path:join(screenshots, 'vanta-' + name + '.png'), animations:'disabled'});
+  await button(page, 'Настройки').click();
+  await button(page, 'Оформление').click();
+  await button(page, 'VANTA Black').click();
+  await button(page, 'Закрыть настройки').click();
+  await page.locator('#workspace-button').click();
+  await page.locator('#projects-dialog').waitFor();
+  await capture('projects');
+  await page.keyboard.press('Escape');
+  await page.locator('#history [data-action="open-run"]').filter({hasText:'GIGA_FIXTURE_TEST'}).first().click();
+  await page.getByText('Действия и проверки', {exact:true}).click();
+  await expect(page.locator('.run-details .trace-tool').first()).toBeVisible();
+  await capture('activity');
+  await button(page, 'Инспектор').click();
+  await button(page, 'Инструменты').click();
+  await capture('inspector');
+  await button(page, 'Инспектор').click();
+  await button(page, 'Настройки').click();
+  const close = button(page, 'Закрыть настройки');
+  await capture('connections');
+  for (const [section, file] of [['limits','limits'], ['extensions','extensions'], ['mcp','mcp'], ['theme','appearance']]) {
+    await page.locator('button[data-settings="' + section + '"]').click();
+    await page.locator('#' + section + '-settings').waitFor();
+    await capture(file);
+  }
+  await close.click();
+}
+
+async function measureRedesign(instance) {
+  const { page, process } = instance;
+  const settings = button(page, 'Настройки');
+  const appearance = button(page, 'Оформление');
+  const root = page.locator('html');
+  await button(page, 'Развернуть').click();
+  await button(page, 'Восстановить размер').waitFor();
+  const redesigned = await page.locator('#horizon-intensity').count() > 0;
+  async function measure() {
+    const { stdout } = await runFile('powershell.exe', [
+      '-NoProfile', '-NonInteractive', '-File', resolve('tools/idle-measure.ps1'),
+      '-ExistingProcessId', String(process.pid), '-Seconds', '12', '-WarmupSeconds', '4', '-GpuCounters',
+    ], { windowsHide: true, timeout: 45_000 });
+    return JSON.parse(stdout);
+  }
+  async function setHorizon(intensity) {
+    await settings.click();
+    await appearance.click();
+    await page.locator('#horizon-intensity').fill(String(intensity));
+    await button(page, 'Закрыть настройки').click();
+  }
+  if (redesigned) {
+    await settings.click();
+    await appearance.click();
+    await button(page, 'VANTA Black').click();
+    await button(page, 'Закрыть настройки').click();
+    await setHorizon(0);
+  } else {
+    await settings.click();
+    await appearance.click();
+    await button(page, 'Core').click();
+    await button(page, 'Закрыть настройки').click();
+  }
+  const idle = await measure();
+  let horizon;
+  if (redesigned) {
+    await setHorizon(100);
+    horizon = await measure();
+  }
+  await button(page, 'Свернуть').click();
+  assert.equal((await nativeWindow()).minimized, true);
+  await expect(root).toHaveAttribute('data-window-hidden', 'true');
+  const minimized = await measure();
+  return { idle, horizon, minimized };
 }
 
 try {
@@ -556,11 +690,14 @@ try {
     assert.equal(await readFile(join(workspace, 'answer.txt'), 'utf8'), 'good\n');
     upgrade = { history_id: previousTaskId, preferences: 'retained', project_memory: 'retained', project_file: 'retained', providers: checkProviderUpgrade ? ['AI Studio', 'Developers'] : undefined };
   }
-  if (themeGallery) await captureThemeGallery(second.page);
+  if (mainScreens) await captureWorkspaceScreens(second.page);
+  const gallery = themeGallery ? await captureThemeGallery(second.page) : undefined;
+  const providerCatalog = checkCatalog ? await verifyProviderCatalog(second.page, screenshots) : undefined;
+  const performance = nativeMeasure ? await measureRedesign(second) : undefined;
   const officeResult = office ? await verifyOffice(second.page) : undefined;
   await closeByWindowButton(second);
   assert.deepEqual(errors, []);
-  console.log(JSON.stringify({ status:'passed', startup_ms:first.startupMs, restart_ms:second.startupMs, window_controls:'passed', screenshots, theme_gallery:themeGallery, phase3:phase3Result, phase4:phase4Result, office:officeResult, upgrade }));
+  console.log(JSON.stringify({ status:'passed', startup_ms:first.startupMs, restart_ms:second.startupMs, window_controls:'passed', screenshots, theme_gallery:gallery, performance, provider_catalog:providerCatalog, phase3:phase3Result, phase4:phase4Result, office:officeResult, upgrade }));
 } finally {
   for (const process of active) if (process.exitCode === null) process.kill();
   await rm(temporary, { recursive:true, force:true, maxRetries:8, retryDelay:400 });

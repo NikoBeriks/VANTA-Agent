@@ -48,10 +48,10 @@ test.describe('Giga Extensions, MCP Manager & Frost', () => {
 
   test('UI-THEME-LOGO updates top-left logo accent dynamically without restart across themes and custom colors', async ({ page }) => {
     await page.goto('/');
-    const glyphColor = () => page.locator('.topbar .brand-logo-glyph').first().evaluate((el) => getComputedStyle(el).fill);
+    const glyphColor = () => page.locator('.topbar .brand-name').evaluate((el) => getComputedStyle(el).color);
 
-    // Default Core accent (#a4ebc9 -> rgb(164, 235, 201))
-    await expect.poll(glyphColor).toBe('rgb(164, 235, 201)');
+    // New profiles use the VANTA Black wordmark.
+    await expect.poll(glyphColor).toBe('rgb(229, 229, 229)');
 
     // Switch to Frost (#8cd3ff -> rgb(140, 211, 255)) with no restart
     await page.locator('[data-action="settings"]').click();

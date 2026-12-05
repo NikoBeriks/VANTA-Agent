@@ -3,28 +3,22 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <meta name="theme-color" content="#141918">
+  <meta name="theme-color" content="#030303">
   <title>VANTA AGENT</title>
-  <link rel="icon" href="/mark.svg" type="image/svg+xml">
 </head>
 <body>
   <div id="wallpaper" aria-hidden="true"><video id="wallpaper-video" muted loop playsinline hidden></video></div>
   <div class="shell" id="app">
     <header class="topbar">
       <div class="identity" data-tauri-drag-region>
-        <span class="brand-mark">
-          <svg class="brand-logo" viewBox="0 0 128 128" width="28" height="28" aria-hidden="true">
-            <rect class="brand-logo-bg" x="4" y="4" width="120" height="120" rx="26" stroke-width="2"/>
-            <path class="brand-logo-glyph" d="M75 34H49L31 52v26l18 17h26l22-22V56H67v13h16l-14 14H54L44 73V57l10-10h21z"/>
-            <path class="brand-logo-glyph" d="M84 33h13v13H84z"/>
-          </svg>
-        </span>
-        <span class="brand-name">VANTA AGENT</span>
+        <span class="brand-name">VANTA <small>AGENT</small></span>
       </div>
       <button type="button" class="icon-button" id="toggle-nav" data-action="toggle-nav" aria-expanded="true" data-icon="left" title="Боковая панель" aria-label="Боковая панель"></button>
       <button type="button" id="workspace-button" class="workspace-button" data-action="projects" aria-haspopup="dialog"><span data-icon="folder"></span><span id="workspace-name">Рабочая папка</span><span data-icon="chevron"></span></button>
+      <label class="select-pill model-pill"><select id="model" aria-label="Подключение / модель"><option value="">Модель</option></select><span data-icon="chevron"></span></label>
       <div class="window-drag" data-tauri-drag-region aria-hidden="true"></div>
       <div class="top-actions">
+        <button type="button" class="icon-button" data-action="history-search" data-icon="search" aria-label="Поиск по истории" title="Поиск по истории"></button>
         <button type="button" id="connect-indicator" class="connection-button" data-action="provider"><span class="status-dot"></span><span>Нет подключения</span></button>
         <button type="button" id="toggle-inspector" class="icon-button" data-action="toggle-inspector" data-icon="right" title="Инспектор" aria-label="Инспектор" aria-expanded="false"></button>
       </div>
@@ -36,11 +30,10 @@
     </header>
 
     <nav class="sidebar" aria-label="Рабочее пространство">
-      <button type="button" class="new-task" data-action="new"><span data-icon="plus"></span><span>Новая задача</span><kbd>Ctrl N</kbd></button>
-      <div class="nav-group">
+      <button type="button" class="new-task" data-action="new"><span data-icon="plus"></span><span>Новый чат</span><kbd>Ctrl N</kbd></button>
+      <div class="nav-group project-group">
         <p>Проект</p>
-        <button type="button" data-action="projects" aria-haspopup="dialog"><span data-icon="folder"></span>Рабочая папка</button>
-        <button type="button" data-action="git"><span data-icon="branch"></span>Изменения Git</button>
+        <button type="button" data-action="projects" aria-haspopup="dialog"><span data-icon="folder"></span><span id="side-project-name">Рабочие папки</span><span data-icon="chevron"></span></button>
       </div>
       <div class="nav-group history-group">
         <p>История задач</p>
@@ -51,10 +44,10 @@
       <button type="button" class="side-settings" data-action="settings"><span data-icon="settings"></span>Настройки</button>
     </nav>
 
-    <div class="resizer nav-resizer" data-resize="nav" role="separator" aria-label="Ширина навигации" aria-orientation="vertical" aria-valuemin="176" aria-valuemax="345" aria-valuenow="230" tabindex="0"></div>
+    <div class="resizer nav-resizer" data-resize="nav" role="separator" aria-label="Ширина навигации" aria-orientation="vertical" aria-valuemin="176" aria-valuemax="345" aria-valuenow="286" tabindex="0"></div>
     <main>
-      <header class="surface-header">
-        <div class="surface-title"><span data-icon="command"></span><h1 id="run-title">Новая задача</h1></div>
+      <header class="surface-header" id="run-header" hidden>
+        <div class="surface-title"><span data-icon="command"></span><h1 id="run-title">Задача</h1></div>
         <div class="surface-actions">
           <button type="button" id="pin-run" class="icon-button" hidden data-action="pin" data-icon="pin" title="Закрепить задачу" aria-label="Закрепить задачу" aria-pressed="false"></button>
           <button type="button" id="resume-run" class="button subtle" hidden data-action="resume"><span data-icon="play"></span>Продолжить</button>
@@ -62,30 +55,35 @@
         </div>
       </header>
       <div id="run-progress" class="run-progress" hidden>
-        <div class="run-progress-meters">
+        <details id="run-progress-details" class="budget-details">
+          <summary>Лимиты текущей задачи</summary>
+          <div class="run-progress-meters">
           <label><span>Шаги <output id="steps-count"></output></span><progress id="steps-meter" max="1" value="0"></progress></label>
           <label><span id="tokens-label">Токены <output id="tokens-count"></output></span><progress id="tokens-meter" max="1" value="0"></progress></label>
-        </div>
+          </div>
+        </details>
         <p id="run-warning" class="run-warning" role="status" hidden></p>
       </div>
 
       <div id="feed" class="feed">
         <section id="empty" class="empty">
-          <div class="rig-art" aria-hidden="true">
-            <div class="rig-line"></div><span class="rig-node rig-a"></span><span class="rig-node rig-b"></span>
-            <span class="brand-mark brand-mark-lg">
-              <svg class="brand-logo rig-mark" viewBox="0 0 128 128" width="88" height="88" aria-hidden="true">
-                <rect class="brand-logo-bg" x="4" y="4" width="120" height="120" rx="26" stroke-width="2"/>
-                <path class="brand-logo-glyph" d="M75 34H49L31 52v26l18 17h26l22-22V56H67v13h16l-14 14H54L44 73V57l10-10h21z"/>
-                <path class="brand-logo-glyph" d="M84 33h13v13H84z"/>
-              </svg>
-            </span>
+          <div class="hero-identity">
+            <h2>VANTA</h2>
+            <p><span>Универсальная AI-платформа</span></p>
           </div>
-          <h2>Поставьте задачу агенту</h2>
-          <p>Опишите результат, который хотите получить в проекте.</p>
-          <div class="suggestions" aria-label="Примеры заданий">
-            <button type="button" data-action="suggest" data-mode="plan" data-prompt="Изучи структуру проекта и составь план его проверки."><span data-icon="map"></span>Изучить проект<span class="suggest-arrow" data-icon="corner"></span></button>
-            <button type="button" data-action="suggest" data-mode="review" data-prompt="Проверь текущие изменения в проекте и укажи на возможные ошибки."><span data-icon="git-diff"></span>Проверить изменения<span class="suggest-arrow" data-icon="corner"></span></button>
+          <div class="horizon" aria-hidden="true">
+            <svg viewBox="0 0 1200 184" preserveAspectRatio="xMidYMin meet" focusable="false">
+              <defs>
+                <linearGradient id="horizon-edge">
+                  <stop stop-color="currentColor" stop-opacity="0"/>
+                  <stop offset=".25" stop-color="currentColor" stop-opacity=".18"/>
+                  <stop offset=".5" stop-color="currentColor"/>
+                  <stop offset=".75" stop-color="currentColor" stop-opacity=".18"/>
+                  <stop offset="1" stop-color="currentColor" stop-opacity="0"/>
+                </linearGradient>
+              </defs>
+              <path d="M0 166 Q600 -138 1200 166" stroke="url(#horizon-edge)" stroke-width="1.45" fill="none"/>
+            </svg>
           </div>
         </section>
         <div id="conversation" class="conversation" hidden></div>
@@ -98,11 +96,11 @@
           <textarea id="task" name="task" aria-label="Задание" placeholder="Опишите, что должен сделать агент…" rows="3" maxlength="16000" required></textarea>
           <div class="composer-controls">
             <div class="composer-options">
-              <button type="button" class="icon-button" data-action="attach" data-icon="clip" title="Прикрепить текстовый файл" aria-label="Прикрепить текстовый файл"></button>
+              <button type="button" class="icon-button" data-action="attach" data-icon="clip" title="Прикрепить файл" aria-label="Прикрепить файл"></button>
               <input id="attachments" type="file" accept=".txt,.md,.json,.toml,.yaml,.yml,.csv,.log,.js,.ts,.rs,.py,.html,.css,image/png,image/jpeg,text/plain" multiple hidden>
               <button type="button" class="button subtle task-options" data-action="task-settings"><span data-icon="settings"></span>Параметры задачи</button>
             </div>
-            <button type="submit" class="run-button" id="start" data-icon="up" title="Запустить задачу (Ctrl+Enter)" aria-label="Запустить задачу"></button>
+            <button type="submit" class="run-button" id="start" data-icon="send" title="Запустить задачу (Ctrl+Enter)" aria-label="Запустить задачу"></button>
             <button type="button" class="run-button stop-button" hidden id="stop" data-action="stop" data-icon="stop" title="Остановить задачу" aria-label="Остановить задачу"></button>
           </div>
         </div>
@@ -122,7 +120,7 @@
       <div id="inspector-content" class="inspector-content"></div>
       <div class="inspector-context">
         <h3>Контекст задачи</h3>
-        <dl><div><dt>Провайдер</dt><dd id="source-name">–</dd></div><div><dt>Модель</dt><dd id="inspector-model">–</dd></div><div><dt>Запросы к API</dt><dd id="inspector-requests">–</dd></div><div><dt>Токены по данным API</dt><dd id="inspector-tokens">–</dd></div></dl>
+        <dl><div><dt>Провайдер</dt><dd id="source-name">–</dd></div><div><dt>Запросы к API</dt><dd id="inspector-requests">–</dd></div><div><dt>Токены по данным API</dt><dd id="inspector-tokens">–</dd></div></dl>
       </div>
     </aside>
 
@@ -136,7 +134,7 @@
       <div class="log-body" id="log-body"></div>
     </section>
     <footer class="statusbar">
-      <div><button type="button" data-action="toggle-log" id="toggle-log" aria-expanded="false"><span data-icon="terminal"></span>Журнал</button><span class="status-split"></span><span id="status-provider"></span></div>
+      <div><button type="button" data-action="toggle-log" id="toggle-log" aria-expanded="false"><span data-icon="terminal"></span>Журнал</button></div>
       <div><span class="status-dot" id="agent-dot"></span><span id="agent-status" role="status">Готов к работе</span></div>
     </footer>
   </div>
@@ -145,7 +143,7 @@
     <header class="dialog-header"><h2 id="settings-heading">Настройки</h2><button type="button" class="icon-button" data-action="close-settings" data-icon="close" title="Закрыть" aria-label="Закрыть настройки"></button></header>
     <div class="dialog-layout">
       <nav class="settings-nav" aria-label="Разделы настроек">
-        <button type="button" data-settings="provider" aria-pressed="true"><span data-icon="link"></span>Подключение</button>
+        <button type="button" data-settings="provider" aria-pressed="true"><span data-icon="link"></span>Подключения</button>
         <button type="button" data-settings="keys" aria-pressed="false"><span data-icon="key"></span>Ключи AI Studio</button>
         <button type="button" data-settings="task" aria-pressed="false"><span data-icon="command"></span>Задача</button>
         <button type="button" data-settings="limits" aria-pressed="false"><span data-icon="bolt"></span>Лимиты задач</button>
@@ -155,14 +153,40 @@
       </nav>
       <div class="settings-content">
         <section id="provider-settings">
-          <h3>Подключение провайдера</h3>
+          <h3>Подключения</h3>
+          <div id="provider-catalog" hidden>
+            <form id="catalog-form">
+              <label class="field">Сервис
+                <select id="catalog-service"><option value="">Выберите сервис</option></select>
+              </label>
+              <p id="catalog-guide" class="secondary" role="status"></p>
+              <div id="catalog-setup" hidden>
+                <label class="field" id="catalog-endpoint-wrap">Адрес API<input id="catalog-endpoint" type="url" autocomplete="off" spellcheck="false"></label>
+                <label class="checks-toggle" id="catalog-auth-wrap"><input id="catalog-auth" type="checkbox">Сервер требует ключ</label>
+                <label class="field" id="catalog-key-wrap">Ключ сервиса<input id="catalog-key" type="password" autocomplete="off" spellcheck="false"></label>
+                <details class="advanced">
+                  <summary>Модель и возможности</summary>
+                  <label class="field">ID модели вручную<input id="catalog-manual-model" maxlength="256" type="text" autocomplete="off" spellcheck="false"></label>
+                  <label class="checks-toggle"><input id="catalog-tools" type="checkbox">Модель поддерживает инструменты</label>
+                  <label class="checks-toggle"><input id="catalog-vision" type="checkbox">Модель принимает изображения</label>
+                </details>
+                <div class="form-actions"><button type="submit" class="button primary" id="catalog-connect">Подключить сервис</button><button type="button" class="button" id="catalog-refresh">Обновить модели</button></div>
+              </div>
+            </form>
+            <div class="catalog-models" id="catalog-models" hidden>
+              <label class="field">Поиск по сохранённым моделям<input type="search" id="catalog-model-search" autocomplete="off" placeholder="ID модели или название подключения"></label>
+              <label class="field">Найденные модели<select id="catalog-model-results"></select></label>
+              <p class="secondary">Доступность запуска зависит от тарифа, региона и баланса.</p>
+            </div>
+            <p class="notice" role="status" id="catalog-message" hidden></p>
+          </div>
           <p id="provider-capabilities" class="secondary" hidden></p>
           <form id="provider-form">
             <fieldset class="provider-options">
               <legend>Источник ключа</legend>
               <label><input type="radio" name="source" value="studio"><span><strong>AI Studio</strong><small>Ключ из GigaChat AI Studio</small></span></label>
               <label><input type="radio" name="source" value="developers"><span><strong>Developers</strong><small>Ключ авторизации GigaChat API</small></span></label>
-              <label><input type="radio" name="source" value="custom"><span><strong>Совместимый API</strong><small>Свой HTTPS-адрес</small></span></label>
+              <label id="legacy-custom-choice"><input type="radio" name="source" value="custom"><span><strong>Совместимый API</strong><small>Свой HTTPS-адрес</small></span></label>
             </fieldset>
             <label id="key-wrap" class="field">API-ключ<input id="api-key" name="api-key" type="password" placeholder="Оставьте пустым для сохранённого профиля" autocomplete="off" spellcheck="false"></label>
             <label id="scope-wrap" class="field" hidden>Тип доступа
@@ -215,7 +239,6 @@
               <label class="select-pill"><span data-icon="bolt"></span><select id="mode" aria-label="Режим работы">
                 <option value="agent">Агент</option><option value="chat">Чат</option><option value="plan">План</option><option value="review">Проверка</option><option value="computer">Компьютер</option>
               </select><span data-icon="chevron"></span></label>
-              <label class="select-pill model-pill"><select id="model" aria-label="Модель"><option value="">Модель</option></select><span data-icon="chevron"></span></label>
               <label class="select-pill model-pill" id="run-key-wrap" hidden><select id="run-key" aria-label="Профиль ключа AI Studio"><option value="">Автовыбор профиля</option></select><span data-icon="chevron"></span></label>
           </div>
             <div class="composer-permissions" id="composer-permissions" role="group" aria-label="Доступы для задачи">
@@ -227,6 +250,13 @@
               <label id="allow-mcp-wrap" class="checks-toggle" title="Разрешает вызовы инструментов из настроенного списка MCP"><input id="allow-mcp" type="checkbox">MCP</label>
               <label id="allow-computer-wrap" class="checks-toggle" hidden><input id="allow-computer" type="checkbox"><span id="allow-computer-label">Выбранное окно</span></label>
             </div>
+          <details class="advanced">
+            <summary>Примеры заданий</summary>
+          <div class="suggestions" aria-label="Примеры заданий">
+            <button type="button" data-action="suggest" data-mode="plan" data-prompt="Изучи структуру проекта и составь план его проверки."><span data-icon="map"></span>Изучить проект<span class="suggest-arrow" data-icon="corner"></span></button>
+            <button type="button" data-action="suggest" data-mode="review" data-prompt="Проверь текущие изменения в проекте и укажи на возможные ошибки."><span data-icon="git-diff"></span>Проверить изменения<span class="suggest-arrow" data-icon="corner"></span></button>
+          </div>
+          </details>
           <div class="form-actions"><button type="button" id="skill-router-btn" class="skill-router-pill" title="Настройка автоматического выбора навыков"><span id="skill-router-summary">Навыки: авто</span></button><button type="button" id="orchestrator-btn" class="skill-router-pill" title="Giga Orchestrator: управление субагентами и режимами">Оркестратор</button></div>
         </section>
         <section id="limits-settings" hidden>
@@ -344,6 +374,7 @@
           <p class="secondary">Изменения видны сразу и сохраняются на этом устройстве.</p>
           <div id="theme-presets" class="theme-presets" aria-label="Готовые темы"></div>
           <div id="theme-colors" class="colors"></div>
+          <label class="field">Цвет знака и названия<input type="text" id="logo-color" placeholder="Авто или #RRGGBB" spellcheck="false"></label>
           <p id="contrast-warning" class="notice error" role="status" hidden></p>
           <div class="theme-grid">
             <label class="field">Размер текста<input type="range" min="12" max="20" id="font-size" data-theme-value="size"></label>
@@ -353,8 +384,9 @@
             <label class="field">Прозрачность панелей<input type="range" min="45" max="100" id="panel-opacity" data-theme-value="opacity"></label>
             <label class="field">Свечение акцента<input type="range" min="0" max="30" id="accent-glow" data-theme-value="glow"></label>
             <label class="field">Движение (0 — выключено)<input type="range" min="0" max="160" id="motions" data-theme-value="motion"></label>
+            <label class="field">Интенсивность Horizon<input type="range" min="0" max="100" id="horizon-intensity" data-theme-value="horizon"></label>
             <label class="field">Интенсивность снегопада<input type="range" min="0" max="100" id="snow-intensity" data-theme-value="snowIntensity"></label>
-            <label class="checks-toggle"><input type="checkbox" id="festive-effects" data-theme-value="festiveEffects">Снег в теме Frost</label>
+            <label class="checks-toggle"><input type="checkbox" id="festive-effects" data-theme-value="festiveEffects">Снег в Frost и новогодней теме</label>
           </div>
           <h4>Локальный фон</h4>
           <div class="form-actions"><button type="button" class="button" data-action="wallpaper">Выбрать изображение или видео</button><button type="button" class="button subtle" data-action="wallpaper-clear">Убрать фон</button><input id="wallpaper-input" type="file" accept="image/jpeg,image/png,image/webp,video/mp4,video/webm" hidden></div>
@@ -369,6 +401,10 @@
           </div>
           <h4>Своя тема</h4>
           <div class="form-actions"><button type="button" class="button" data-action="theme-import">Импорт</button><button type="button" class="button" data-action="theme-export">Экспорт</button><button type="button" class="button subtle" data-action="theme-reset">Сбросить</button><input id="theme-import" type="file" accept="application/json,.json" hidden></div>
+          <div id="theme-preview-actions" class="form-actions" hidden>
+            <button type="button" class="button primary" data-action="theme-apply">Применить тему</button>
+            <button type="button" class="button" data-action="theme-discard">Отменить предпросмотр</button>
+          </div>
           <p id="theme-message" role="status"></p>
         </section>
       </div>
@@ -414,7 +450,6 @@
   </dialog>
   <dialog id="onboarding" aria-labelledby="onboarding-heading">
     <div class="onboarding-content">
-      <img src="/mark.svg" width="56" height="56" alt="">
       <h2 id="onboarding-heading">Настройка VANTA AGENT</h2>
       <p>Для начала подключите провайдера и укажите папку проекта. Оформление можно настроить в любой момент.</p>
       <button type="button" data-action="onboard-provider"><span data-icon="link"></span><span>Подключить GigaChat</span><span data-icon="corner"></span></button>

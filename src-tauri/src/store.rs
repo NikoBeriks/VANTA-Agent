@@ -14,6 +14,7 @@ use std::{
 };
 
 mod connections;
+pub use connections::ConnectionChoice;
 mod studio;
 pub use studio::StudioKeyProfile;
 pub(crate) use studio::{StudioAccess, StudioAttempt, MAX_QUEUE_WAIT};
@@ -565,6 +566,37 @@ pub fn workspace_lease(path: &str) -> Result<std::fs::File, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn catalog_connections_keep_distinct_credentials_and_reject_invalid_activation() {
+        let directory = tempfile::tempdir().unwrap();
+        let db_path = directory.path().join("db.sqlite3");
+        let store = Store::open(&db_path).unwrap();
+        let profile = |endpoint: &str| Settings {
+            source: Source::Custom,
+            model: "fixture-model".into(),
+            custom_base_url: Some(endpoint.into()),
+            ..Settings::default()
+        };
+        let local = profile("http://127.0.0.1:1234/v1");
+        let remote = profile("https://first.example/v1");
+        let unrelated = profile("https://second.example/v1");
+        let models = ["fixture-model".into()];
+        store.save_connection(&local, &models, Some("")).unwrap();
+        store.save_connection(&remote, &models, Some("fixture-remote-key")).unwrap();
+        assert_eq!(store.redaction_keys().unwrap(), ["fixture-remote-key"]);
+        assert!(store.validate_custom_key(&unrelated, "fixture-remote-key").is_err());
+        let invalid = Settings { model: "unknown-model".into(), ..local.clone() };
+        assert!(store.activate_saved_connection(&invalid, true).is_err());
+        assert_eq!(store.settings().unwrap().0.custom_base_url, remote.custom_base_url);
+        assert!(store.connection_key(&unrelated).is_err());
+        store.activate_saved_connection(&local, true).unwrap();
+        assert_eq!(store.key().unwrap().as_deref(), Some(""));
+        assert_eq!(store.connection_choices().unwrap().len(), 2);
+        let db_bytes = std::fs::read(&db_path).unwrap();
+        assert!(!db_bytes.windows("fixture-remote-key".len()).any(|bytes| bytes == b"fixture-remote-key"));
+    }
 
     #[cfg(windows)]
     #[test]

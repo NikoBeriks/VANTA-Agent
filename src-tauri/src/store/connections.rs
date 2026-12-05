@@ -1,4 +1,5 @@
 use super::*;
+use crate::provider::local_endpoint;
 
 struct Binding {
     source: &'static str,
@@ -30,6 +31,14 @@ impl Binding {
             Source::Studio | Source::Mock => return Ok(None),
         }))
     }
+}
+
+#[derive(Serialize)]
+pub struct ConnectionChoice {
+    pub source: Source,
+    pub endpoint: String,
+    pub scope: String,
+    pub models: Vec<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -82,6 +91,9 @@ fn primary_studio_key(db: &Connection) -> Result<Option<Vec<u8>>, String> {
 }
 
 fn decode(secret: &[u8]) -> Result<String, String> {
+    if secret.is_empty() {
+        return Ok(String::new());
+    }
     String::from_utf8(crypt(secret, false)?).map_err(local_error)
 }
 
@@ -220,7 +232,11 @@ impl Store {
                         capabilities: settings.custom_capabilities,
                     })
                     .map_err(local_error)?,
-                    crypt(key.as_bytes(), true)?
+                    if key.is_empty() && local_endpoint(&binding.endpoint) {
+                        Vec::new()
+                    } else {
+                        crypt(key.as_bytes(), true)?
+                    }
                 ],
             )
             .map_err(local_error)?;
@@ -230,6 +246,10 @@ impl Store {
     }
 
     pub fn activate_connection(&self, settings: &Settings) -> Result<Vec<String>, String> {
+        self.activate_saved_connection(settings, false)
+    }
+
+    pub fn activate_saved_connection(&self, settings: &Settings, require_model: bool) -> Result<Vec<String>, String> {
         let reconnect = "Переподключите профиль и введите API-ключ";
         let mut db = self.connection()?;
         let tx = db
@@ -274,13 +294,16 @@ impl Store {
         if models.is_empty() {
             return Err(reconnect.into());
         }
+        if require_model && !models.contains(&settings.model) {
+            return Err("Модель отсутствует в сохранённом подключении".into());
+        }
         studio::set_connection(&tx, settings, &models)?;
         tx.commit().map_err(local_error)?;
         Ok(models)
     }
 
     pub fn validate_custom_key(&self, settings: &Settings, key: &str) -> Result<(), String> {
-        if settings.source == Source::Custom {
+        if settings.source == Source::Custom && !key.is_empty() {
             if settings.model.contains(key)
                 || settings
                     .custom_base_url
@@ -296,7 +319,7 @@ impl Store {
         Ok(())
     }
 
-    pub(super) fn connection_key(&self, settings: &Settings) -> Result<Option<String>, String> {
+    pub fn connection_key(&self, settings: &Settings) -> Result<Option<String>, String> {
         let db = self.connection()?;
         let secret = match settings.source {
             Source::Studio => primary_studio_key(&db)?,
@@ -307,6 +330,42 @@ impl Store {
             }
         };
         secret.as_deref().map(decode).transpose()
+    }
+
+    pub fn connection_choices(&self) -> Result<Vec<ConnectionChoice>, String> {
+        let db = self.connection()?;
+        let mut query = db.prepare(
+            "SELECT source, endpoint, scope, models FROM provider_connections WHERE endpoint<>'' ORDER BY source, endpoint, scope",
+        ).map_err(local_error)?;
+        let rows = query.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?))
+        }).map_err(local_error)?;
+        let mut choices = Vec::new();
+        for row in rows {
+            let (source, endpoint, scope, raw) = row.map_err(local_error)?;
+            let source = match source.as_str() {
+                "custom" => Source::Custom,
+                "developers" => Source::Developers,
+                _ => continue,
+            };
+            let models = match serde_json::from_str(&raw).map_err(local_error)? {
+                StoredModels::Profile(profile) => profile.models,
+                StoredModels::Legacy(models) => models,
+            };
+            if !models.is_empty() {
+                choices.push(ConnectionChoice { source, endpoint, scope, models });
+            }
+        }
+        let studio: Option<String> = db.query_row(
+            "SELECT models FROM studio_keys WHERE is_primary=1", [], |row| row.get(0),
+        ).optional().map_err(local_error)?;
+        if let Some(studio) = studio {
+            let models: Vec<String> = serde_json::from_str(&studio).map_err(local_error)?;
+            if !models.is_empty() {
+                choices.insert(0, ConnectionChoice { source: Source::Studio, endpoint: String::new(), scope: String::new(), models });
+            }
+        }
+        Ok(choices)
     }
 
     pub fn key(&self) -> Result<Option<String>, String> {
@@ -320,6 +379,7 @@ impl Store {
 }
 
 fn prevent_custom_key_reuse(db: &Connection, binding: &Binding, key: &str) -> Result<(), String> {
+    if key.is_empty() { return Ok(()); }
     let mut statement = db.prepare(
         "SELECT secret FROM provider_connections WHERE source='custom' AND endpoint<>'' AND endpoint<>?1",
     ).map_err(local_error)?;

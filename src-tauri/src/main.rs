@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod provider_catalog_desktop;
 mod startup;
 
 use giga_harness::{
@@ -875,6 +876,10 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            provider_catalog_desktop::provider_presets,
+            provider_catalog_desktop::provider_profiles,
+            provider_catalog_desktop::connect_catalog,
+            provider_catalog_desktop::select_provider_profile,
             bootstrap,
             connect,
             model_catalog,

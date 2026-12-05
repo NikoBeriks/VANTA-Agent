@@ -2,7 +2,8 @@ param(
   [Parameter(ParameterSetName='Launch',Mandatory=$true)][string]$Executable,
   [Parameter(ParameterSetName='Existing',Mandatory=$true)][int]$ExistingProcessId,
   [ValidateRange(10,300)][int]$Seconds = 20,
-  [ValidateRange(1,60)][int]$WarmupSeconds = 8
+  [ValidateRange(1,60)][int]$WarmupSeconds = 8,
+  [switch]$GpuCounters
 )
 $ErrorActionPreference = 'Stop'
 $profile = $null
@@ -42,6 +43,7 @@ function Snapshot([int]$Root) {
     timestamp = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
     names = @($processes | Group-Object ProcessName | ForEach-Object { "$($_.Name) x$($_.Count)" })
     processes = $processes.Count
+    process_ids = $ids
     cpu_seconds = [double]$running.Sum
     working_set_mib = [math]::Round((($processes | Measure-Object WorkingSet64 -Sum).Sum / 1MB),2)
     private_bytes_mib = [math]::Round((($processes | Measure-Object PrivateMemorySize64 -Sum).Sum / 1MB),2)
@@ -51,17 +53,42 @@ function Snapshot([int]$Root) {
     } else { $null }
   }
 }
+function GpuSnapshot([int[]]$ProcessIds) {
+  $engine = @(Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUEngine -OperationTimeoutSec 5 -ErrorAction SilentlyContinue)
+  $memory = @(Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUProcessMemory -OperationTimeoutSec 5 -ErrorAction SilentlyContinue)
+  if (!$engine.Count -or !$memory.Count) { return }
+  $engines = @($engine | Where-Object { $_.Name -match '^pid_(\d+)_' -and $ProcessIds -contains [int]$Matches[1] } |
+    Group-Object { $_.Name -replace '^pid_\d+_', '' } | ForEach-Object { ($_.Group | Measure-Object UtilizationPercentage -Sum).Sum })
+  $usage = @($memory | Where-Object { $_.Name -match '^pid_(\d+)_' -and $ProcessIds -contains [int]$Matches[1] })
+  [ordered]@{
+    busiest_engine_percent = [double](($engines | Measure-Object -Maximum).Maximum)
+    dedicated_mib = [math]::Round((($usage | Measure-Object DedicatedUsage -Sum).Sum / 1MB),2)
+    shared_mib = [math]::Round((($usage | Measure-Object SharedUsage -Sum).Sum / 1MB),2)
+  }
+}
+
 try {
   Start-Sleep -Seconds $WarmupSeconds
   if ($app.HasExited) { throw "Giga Harness exited with code $($app.ExitCode)" }
   $first = Snapshot $app.Id
-  Start-Sleep -Seconds $Seconds
+  $gpu = @()
+  if ($GpuCounters) {
+    $time = [Diagnostics.Stopwatch]::StartNew()
+    while ($time.Elapsed.TotalSeconds -lt $Seconds) {
+      $snapshot = GpuSnapshot $first.process_ids
+      if ($snapshot) { $gpu += $snapshot }
+      Start-Sleep -Seconds 2
+    }
+  } else {
+    Start-Sleep -Seconds $Seconds
+  }
   $last = Snapshot $app.Id
   $duration = ($last.timestamp - $first.timestamp)/1000.0
   [ordered]@{
     warmup_seconds = $WarmupSeconds
     duration_seconds = [math]::Round($duration,2)
     average_cpu_percent_of_one_core = [math]::Round([math]::Max(0.0,100.0*($last.cpu_seconds-$first.cpu_seconds)/$duration),2)
+    gpu_samples = $gpu
     first = $first
     last = $last
   } | ConvertTo-Json -Depth 5

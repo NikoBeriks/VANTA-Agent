@@ -7,6 +7,9 @@ import { initWallpaper, resetWallpaper, updateWallpaper } from './wallpaper';
 const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
 let windowMinimized = false;
 let theme = sanitize(readLocal('theme', null));
+let preview: Theme | undefined;
+let importRevision = 0;
+const shownTheme = () => preview ?? theme;
 const wallpaperValues = ['fit', 'position', 'scale', 'blur', 'darken', 'saturation', 'visibility'] as const;
 
 function luminance(color: string) {
@@ -24,7 +27,7 @@ function contrast(first: string, second: string) {
   return Math.max(a, b) / Math.min(a, b);
 }
 
-function showContrast() {
+function showContrast(theme: Theme) {
   const warning = byId('contrast-warning');
   const ratios = [contrast(theme.text, theme.bg), contrast(theme.text, theme.panel), contrast(theme.secondary, theme.bg), contrast(theme.secondary, theme.panel)];
   warning.hidden = Math.min(...ratios) >= 4.5;
@@ -32,8 +35,9 @@ function showContrast() {
 }
 
 function applyMotion() {
+  const theme = shownTheme();
   const root = document.documentElement;
-  const festive = theme.preset === 'frost' && theme.festiveEffects && theme.motion > 0 && !reducedMotion.matches;
+  const festive = (theme.preset === 'frost' || theme.preset === 'festive') && theme.festiveEffects && theme.motion > 0 && !reducedMotion.matches;
   const hidden = document.hidden || windowMinimized;
   const animate = theme.motion > 0 && !reducedMotion.matches && !hidden;
   root.dataset.motion = String(animate);
@@ -51,20 +55,12 @@ export function setWindowMinimized(minimized: boolean) {
 }
 
 function apply() {
+  const theme = shownTheme();
   const root = document.documentElement;
   for (const key of Object.keys(colorLabels) as (keyof Colors)[]) root.style.setProperty('--' + key, theme[key]);
   root.style.setProperty('--ink', contrast('#000000', theme.accent) >= contrast('#ffffff', theme.accent) ? '#000000' : '#ffffff');
-  const darkPlate = '#121a18';
-  const lightPlate = '#f3f6f5';
-  const panelContrast = contrast(theme.accent, theme.panel);
-  const logoBg = panelContrast >= 3.2
-    ? 'color-mix(in srgb, var(--panel), var(--bg) 35%)'
-    : contrast(theme.accent, darkPlate) >= contrast(theme.accent, lightPlate)
-      ? darkPlate
-      : lightPlate;
-  root.style.setProperty('--logo-bg', logoBg);
-  root.style.setProperty('--logo-glyph', theme.accent);
-  root.style.setProperty('--logo-border', 'color-mix(in srgb, var(--border), var(--accent) 26%)');
+  root.style.setProperty('--logo-glyph', theme.logo !== 'auto' ? theme.logo : theme.preset === 'black' && theme.accent === presets.black.accent ? '#e5e5e5' : theme.accent);
+  root.style.setProperty('--horizon-strength', String(theme.horizon / 100));
   root.style.setProperty('--surface-opacity', String(theme.opacity) + '%');
   root.style.setProperty('--accent-glow', String(theme.glow) + 'px');
   root.style.setProperty('--text-size', String(theme.size) + 'px');
@@ -75,10 +71,14 @@ function apply() {
   root.dataset.scheme = luminance(theme.panel) > .42 ? 'light' : 'dark';
   root.dataset.theme = theme.preset;
   applyMotion();
-  showContrast();
+  showContrast(theme);
 }
 
 function syncControls() {
+  const theme = shownTheme();
+  const logo = byId<HTMLInputElement>('logo-color');
+  logo.value = theme.logo === 'auto' ? '' : theme.logo;
+  logo.setCustomValidity('');
   document.querySelectorAll<HTMLInputElement | HTMLSelectElement>('[data-theme-value]').forEach((control) => {
     const key = control.dataset.themeValue as keyof Theme;
     if (control instanceof HTMLInputElement && control.type === 'checkbox') {
@@ -97,10 +97,23 @@ function syncControls() {
 }
 
 function update(next: Theme, sync = true) {
+  importRevision++;
+  if (preview) {
+    setPreview(undefined, '');
+    sync = true;
+  }
   writeLocal('theme', next);
   theme = next;
   apply();
   if (sync) syncControls();
+}
+
+function setPreview(next: Theme | undefined, message: string) {
+  preview = next;
+  byId('theme-preview-actions').hidden = !preview;
+  byId('theme-message').textContent = message;
+  apply();
+  syncControls();
 }
 
 export function initTheme() {
@@ -110,6 +123,7 @@ export function initTheme() {
     button.type = 'button';
     button.dataset.preset = id;
     button.style.setProperty('--preview', preset.accent);
+    button.style.setProperty('--preview-surface', preset.panel);
     button.addEventListener('click', () => {
       const presetTheme = defaults(id as keyof typeof presets);
       update({ ...presetTheme, ...Object.fromEntries(wallpaperValues.map((key) => [key, theme[key]])),
@@ -158,18 +172,34 @@ export function initTheme() {
     });
   });
 
+  const logo = byId<HTMLInputElement>('logo-color');
+  logo.addEventListener('input', () => logo.setCustomValidity(''));
+  logo.addEventListener('change', () => {
+    const value = logo.value.trim();
+    const color = !value || value.toLowerCase() === 'auto' ? 'auto' : normalizeColor(value);
+    if (color) update({ ...theme, logo: color });
+    else {
+      logo.setCustomValidity('Введите HEX, RGB или оставьте поле пустым');
+      logo.reportValidity();
+    }
+  });
+
+  byId('settings-dialog').addEventListener('close', () => {
+    importRevision++;
+    if (preview) setPreview(undefined, '');
+  });
   const importInput = byId<HTMLInputElement>('theme-import');
   importInput.addEventListener('change', async () => {
     const file = importInput.files?.[0];
     importInput.value = '';
     if (!file) return;
-    const message = byId('theme-message');
+    const revision = ++importRevision;
     try {
       if (file.size > 16000) throw new Error('Размер файла темы превышает 16 КБ');
-      update(importTheme(JSON.parse(await file.text())));
-      message.textContent = 'Тема импортирована';
+      const candidate = importTheme(JSON.parse(await file.text()));
+      if (revision === importRevision) setPreview(candidate, 'Предпросмотр. Примените тему, чтобы сохранить её.');
     } catch (error) {
-      message.textContent = error instanceof Error ? error.message : String(error);
+      if (revision === importRevision) setPreview(undefined, error instanceof Error ? error.message : String(error));
     }
   });
 
@@ -185,6 +215,16 @@ export function themeAction(action: string) {
     case 'wallpaper': byId<HTMLInputElement>('wallpaper-input').click(); return true;
     case 'wallpaper-clear': void resetWallpaper(); return true;
     case 'theme-import': byId<HTMLInputElement>('theme-import').click(); return true;
+    case 'theme-discard':
+      importRevision++;
+      setPreview(undefined, 'Предпросмотр отменён');
+      return true;
+    case 'theme-apply':
+      if (preview) {
+        update(preview);
+        byId('theme-message').textContent = 'Тема импортирована';
+      }
+      return true;
     case 'theme-reset': void resetWallpaper(() => update(defaults())); return true;
     case 'theme-export': {
       const anchor = make('a');
