@@ -407,7 +407,9 @@ async function selectModel(option: HTMLOptionElement | undefined) {
 
 function renderHistory() {
   const filter = byId<HTMLInputElement>('history-filter').value.trim().toLocaleLowerCase('ru');
-  const list = runs.filter((run) => run.task.toLocaleLowerCase('ru').includes(filter));
+  const includes = (text: string) => text.toLocaleLowerCase('ru').includes(filter);
+  const list = runs.filter((run) => !filter || includes(run.task) || includes(run.answer) ||
+    run.events.some((event) => includes(event.text)));
   list.sort((a, b) => Number(pinned.has(b.id)) - Number(pinned.has(a.id)));
   const history = byId('history');
   history.replaceChildren();

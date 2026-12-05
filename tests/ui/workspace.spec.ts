@@ -535,3 +535,13 @@ test('all six themes preserve primary control positions and their actions', asyn
     await page.locator('#toggle-inspector').click();
   }
 });
+
+test('history finds a saved turn by text in its answer regardless of case', async ({ page }) => {
+  await page.goto('/?scenario=artifacts');
+  const entry = page.getByRole('button', { name: 'Создать отчёт' });
+  await expect(entry).toBeVisible();
+  await page.locator('#history-filter').fill('ГОТОВО');
+  await expect(entry).toBeVisible();
+  await entry.click();
+  await expect(page.locator('#response-body')).toHaveText('Готово');
+});
