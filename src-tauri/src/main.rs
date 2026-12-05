@@ -169,6 +169,7 @@ async fn connect(
             )?
             .with_custom_capabilities(settings.custom_capabilities);
             let models = if source == Source::Custom {
+                settings.validate_generation_cost()?;
                 client.validate_custom_model(&settings.model).await?;
                 vec![settings.model.clone()]
             } else {
@@ -365,7 +366,7 @@ fn save_settings(mut settings: Settings, state: State<'_, Desktop>) -> Result<()
         return Err("Подключение ещё выполняется".into());
     }
     let (old, models, connected) = state.store.settings()?;
-    if settings.project_memory_enabled != old.project_memory_enabled
+    if (settings.project_memory_enabled != old.project_memory_enabled || settings.free_first != old.free_first)
         && (session.active.is_some() || session.orch_cancel.is_some() || session.wf_cancel.is_some())
     {
         return Err("Дождитесь завершения активной задачи".into());
@@ -427,6 +428,7 @@ fn start_task(
     app: tauri::AppHandle,
     window: tauri::WebviewWindow,
     task: String,
+    attachment_context: Option<String>,
     mode: Mode,
     allow_checks: bool,
     resume_id: Option<String>,
@@ -459,6 +461,7 @@ fn start_task(
         }
         let _consent = ConnectionChange::begin(&state)?;
         let (settings, models, connected) = store.settings()?;
+        settings.validate_generation_cost()?;
         validate_image_model(&settings, &models, connected)?;
         let images = Images::prepare(input)?;
         let provider = settings
@@ -487,6 +490,7 @@ fn start_task(
     if !connected {
         return Err("Подключите провайдер и модель в настройках".into());
     }
+    settings.validate_generation_cost()?;
     if mode == Mode::Worker {
         return Err("Используйте giga-worker.exe для внешних задач".into());
     }
@@ -494,6 +498,9 @@ fn start_task(
         return Err("Откройте панель управления Windows".into());
     }
     let resuming = resume_id.is_some();
+    if !resuming {
+        agent::validate_task(&task)?;
+    }
     if resuming && studio_key_id.is_some() {
         return Err("При продолжении используется профиль исходной задачи".into());
     }
@@ -504,8 +511,13 @@ fn start_task(
     let previous = resume_id.as_deref().map(|id| store.get_run(id)).transpose()?;
     let execution_mode = match previous.as_ref() {
         Some(previous) => previous.execution_mode(),
-        None if mode == Mode::Auto => agent::automatic_mode(&settings, has_external_tools),
+        None if mode == Mode::Auto => agent::automatic_mode(&settings, &task, has_external_tools)?,
         None => mode,
+    };
+    let chat_parent = if mode == Mode::Auto && execution_mode == Mode::Agent && !resuming {
+        None
+    } else {
+        chat_parent
     };
     if chat_parent.is_some() && (execution_mode != Mode::Chat || resuming) {
         return Err("Предыдущий ответ относится только к новому сообщению в чате".into());
@@ -542,6 +554,10 @@ fn start_task(
         }
         previous
     } else {
+        let task = match attachment_context {
+            Some(context) if !context.is_empty() => format!("{task}\n\n--- Контекст из приложенных файлов ---\n{context}"),
+            _ => task,
+        };
         agent::validate_task(&task)?;
         let keys = store.redaction_keys()?;
         let mut run = Run::new(
@@ -703,6 +719,17 @@ fn start_task(
     let cancel = CancellationToken::new();
     session.active = Some((id.clone(), cancel.clone()));
     tauri::async_runtime::spawn(async move {
+        if run.mode == Mode::Auto {
+            let _ = app.emit("giga:event", store::Event {
+                id: run.id.clone(),
+                kind: "task_policy".into(),
+                text: serde_json::json!({
+                    "execution_mode": execution_mode,
+                    "managed_workspace": run.managed_workspace,
+                    "chat_parent": run.chat_parent,
+                }).to_string(),
+            });
+        }
         let mut terminal_event = None;
         {
             let _managed = managed;
@@ -1115,6 +1142,7 @@ async fn computer_analyze_snapshot(
 ) -> Result<String, String> {
     let _change = ConnectionChange::begin(&state)?;
     let (settings, models, connected) = state.store.settings()?;
+    settings.validate_generation_cost()?;
     validate_image_model(&settings, &models, connected)?;
     let question = question.trim();
     if question.is_empty() || question.len() > 2048 {
@@ -1476,19 +1504,7 @@ fn orch_list_workflows(state: State<'_, Desktop>) -> Result<Vec<WorkflowDefiniti
 }
 
 fn resolve_desktop_provider(desktop: &Desktop, settings: &Settings) -> Result<Provider, String> {
-    if settings.source == Source::Studio {
-        desktop.store.configured_provider(settings, None)
-    } else {
-        let mut guard = desktop.session.lock().map_err(|_| "Session lock poisoned")?;
-        match guard.provider.clone() {
-            Some(p) => Ok(p),
-            None => {
-                let client = desktop.store.configured_provider(settings, None)?;
-                guard.provider = Some(client.clone());
-                Ok(client)
-            }
-        }
-    }
+    desktop.store.configured_provider(settings, None)
 }
 
 struct SessionSlotClear {
@@ -1518,13 +1534,6 @@ async fn orch_start_session(
     state: State<'_, Desktop>,
 ) -> Result<OrchestratorSession, String> {
     agent::validate_task(&task)?;
-    let (settings, _, connected) = state.store.settings()?;
-    if !connected {
-        return Err("Подключите провайдер и модель в настройках".into());
-    }
-    Workspace::new(&settings.workspace)?;
-    let _lease = store::workspace_lease(&settings.workspace)?;
-    let provider = resolve_desktop_provider(&state, &settings)?;
     let orch = GigaOrchestrator::new(state.store.clone())?;
     let cancel = CancellationToken::new();
     {
@@ -1543,6 +1552,18 @@ async fn orch_start_session(
         session: state.session.clone(),
         is_workflow: false,
     };
+    let (settings, _, connected) = state.store.settings()?;
+    if !connected {
+        return Err("Подключите провайдер и модель в настройках".into());
+    }
+    settings.validate_generation_cost()?;
+    let _lease = if settings.workspace.is_empty() {
+        None
+    } else {
+        Workspace::new(&settings.workspace)?;
+        Some(store::workspace_lease(&settings.workspace)?)
+    };
+    let provider = resolve_desktop_provider(&state, &settings)?;
     let checks_ok = allow_checks.unwrap_or(false)
         && settings.permission_profile != PermissionProfile::ReadOnly;
     let exec = agent::Execution::current_process(checks_ok)?;

@@ -50,6 +50,7 @@ pub struct Settings {
     pub extra_dirs: Vec<String>,
     pub instructions: String,
     pub project_memory_enabled: bool,
+    pub free_first: bool,
     pub custom_base_url: Option<String>,
     pub custom_profile: String,
     pub custom_capabilities: CustomCapabilities,
@@ -75,6 +76,7 @@ impl Default for Settings {
             extra_dirs: Vec::new(),
             instructions: String::new(),
             project_memory_enabled: true,
+            free_first: false,
             custom_base_url: None,
             custom_profile: String::new(),
             custom_capabilities: CustomCapabilities::default(),
@@ -86,6 +88,24 @@ impl Default for Settings {
 }
 
 impl Settings {
+    pub fn validate_generation_cost(&self) -> Result<(), String> {
+        if !self.free_first || self.source == Source::Mock || self.is_openrouter_free_model(&self.model) {
+            return Ok(());
+        }
+        Err("Free First: стоимость запроса не подтверждена. Выберите бесплатный вариант OpenRouter или измените режим расходов в настройках.".into())
+    }
+
+    pub fn is_openrouter_free_model(&self, id: &str) -> bool {
+        // OpenRouter reserves the :free suffix for its free variants. Other endpoints can reuse those IDs.
+        self.source == Source::Custom
+            && self.custom_base_url.as_deref() == Some("https://openrouter.ai/api/v1")
+            && id.strip_suffix(":free").and_then(|id| id.split_once('/')).is_some_and(|(publisher, model)| {
+                [publisher, model].into_iter().all(|part| {
+                    !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+                })
+            })
+    }
+
     pub fn model_info(&self, id: &str) -> ModelInfo {
         if self.source == Source::Custom && self.custom_base_url.as_deref() == Some(crate::provider::gemini::BASE) {
             if let Some(model) = crate::provider::gemini::model_info(id, false) {

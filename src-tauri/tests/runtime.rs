@@ -13,6 +13,38 @@ fn fixture_execution() -> agent::Execution {
 }
 
 #[tokio::test]
+async fn free_first_blocks_unverified_model_before_any_generation() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::open(temp.path().join("db")).unwrap();
+    let provider = Provider::new(Source::Mock, String::new(), None).unwrap();
+    let mut settings = Settings {
+        source: Source::Custom,
+        custom_base_url: Some("https://openrouter.ai/api/v1".into()),
+        model: "example/model".into(),
+        free_first: true,
+        ..Settings::default()
+    };
+    let run = agent::execute(
+        &store,
+        Run::new("Synthetic chat".into(), Mode::Chat, String::new()),
+        &settings,
+        provider,
+        fixture_execution(),
+        CancellationToken::new(),
+        &mut |_| {},
+    )
+    .await;
+    assert_eq!(run.status, "error", "{:?}", run.events);
+    assert_eq!(run.api_requests, 0);
+    assert!(run.events.iter().any(|e| e.kind == "error" && e.text.contains("Free First")));
+
+    settings.model = "example/model:free".into();
+    assert!(settings.validate_generation_cost().is_ok());
+    settings.custom_base_url = Some("https://example.test/api/v1".into());
+    assert!(settings.validate_generation_cost().is_err());
+}
+
+#[tokio::test]
 async fn fixture_repairs_file_and_runs_a_real_check() {
     let dir = tempfile::tempdir().unwrap();
     let work = dir.path().join("workspace");

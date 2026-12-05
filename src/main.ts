@@ -31,6 +31,7 @@ type Settings = {
   extra_dirs?: string[];
   instructions?: string;
   project_memory_enabled?: boolean;
+  free_first?: boolean;
   custom_base_url?: string;
   custom_profile?: string;
   custom_capabilities?: CustomCapabilities;
@@ -691,6 +692,7 @@ function showSettings(section: SettingsSection) {
     permissionProfileField.disabled = active();
     maxStepsField.value = String(settings.max_steps ?? 40);
     tokenLimitField.value = String(settings.token_limit ?? 200_000);
+    byId<HTMLInputElement>('free-first').checked = settings.free_first ?? false;
     instructionsField.value = settings.instructions ?? '';
     byId<HTMLInputElement>('project-memory-enabled').checked = settings.project_memory_enabled ?? true;
     byId<HTMLButtonElement>('delete-project-memory').disabled = !settings.workspace || active();
@@ -910,10 +912,8 @@ async function startRun(resumeId?: string, continuation: Continuation = {}) {
   const useComputer = externalTools && Boolean(computerTarget()) && (resumeId ? resumeComputer.checked : allowComputer.checked);
   const useBrowser = externalTools && (resumeId ? resumeBrowser.checked : allowBrowser.checked);
   const useMcp = externalTools && (resumeId ? resumeMcp.checked : allowMcp.checked);
-  const hasToolTarget = Boolean(settings.workspace || useComputer || useBrowser || useMcp);
-  const automaticMode = allowsAgentTools() && hasToolTarget ? 'agent' : 'chat';
-  const executionMode = previous?.execution_mode ?? (mode === 'auto' ? automaticMode : mode);
-  const chatParent = !resumeId && executionMode === 'chat' && selectedChat && (selectedChat.execution_mode ?? selectedChat.mode) === 'chat' && completed.has(selectedChat.status) ? selectedChat.id : undefined;
+  const executionMode = previous?.execution_mode ?? (mode === 'auto' ? undefined : mode);
+  const chatParent = !resumeId && (mode === 'chat' || mode === 'auto') && selectedChat && (selectedChat.execution_mode ?? selectedChat.mode) === 'chat' && completed.has(selectedChat.status) ? selectedChat.id : undefined;
   const managedWorkspace = previous?.managed_workspace ?? (executionMode !== 'chat' && !settings.workspace);
   const selectedOrigin = (resumeId ? resumeOrigin : browserOrigin).value.trim();
   const access = {
@@ -927,7 +927,8 @@ async function startRun(resumeId?: string, continuation: Continuation = {}) {
   renderStatus();
   try {
     const id = await invoke<string>('start_task', {
-      task,
+      task: input,
+      ...(attachedText.length ? { attachmentContext: attachedText.join('\n\n') } : {}),
       mode,
       ...access,
       allowComputer: useComputer,
@@ -946,7 +947,7 @@ async function startRun(resumeId?: string, continuation: Continuation = {}) {
       ...previous, id, task, mode, status: 'running', answer: '', events: [...previous?.events ?? []],
       execution_mode: executionMode,
       managed_workspace: managedWorkspace,
-      chat_parent: previous?.chat_parent ?? chatParent,
+      chat_parent: previous?.chat_parent ?? (mode === 'chat' ? chatParent : undefined),
       studio_key_id: previous?.studio_key_id ?? studioKeyId,
       allow_checks: access.allowChecks, allow_commands: access.allowCommands, allow_git_write: access.allowGitWrite,
     };
@@ -989,6 +990,18 @@ function consumeEvent(id: string, event: RunEvent) {
       if (pending.length < 500) pending.push(event);
       pendingEvents.set(id, pending);
     }
+    return;
+  }
+  if (event.kind === 'task_policy' && run.mode === 'auto') {
+    try {
+      const policy = JSON.parse(event.text) as Pick<Run, 'execution_mode' | 'managed_workspace' | 'chat_parent'>;
+      if (policy.execution_mode === 'agent' || policy.execution_mode === 'chat') {
+        run.execution_mode = policy.execution_mode;
+        run.managed_workspace = policy.managed_workspace;
+        run.chat_parent = policy.chat_parent;
+        if (id === selectedId) renderFeed();
+      }
+    } catch { /* The persisted result supplies the policy if an event is missing. */ }
     return;
   }
   if (event.kind === 'progress') {
@@ -1083,6 +1096,8 @@ async function refreshStoredRun(run: Run) {
     run.changed_files = persisted.changed_files;
     run.studio_key_id = persisted.studio_key_id;
     run.execution_mode = persisted.execution_mode ?? run.execution_mode;
+    run.managed_workspace = persisted.managed_workspace;
+    run.chat_parent = persisted.chat_parent;
     run.artifacts = persisted.artifacts;
     if (selectedId !== run.id) return;
     if (run.artifacts?.length || run.mode === 'auto') renderFeed();
@@ -1347,7 +1362,11 @@ limitsForm.addEventListener('submit', async (event) => {
   const submit = limitsForm.querySelector<HTMLButtonElement>('[type=submit]')!;
   submit.disabled = true;
   try {
-    await saveSettings({ max_steps: maxStepsField.valueAsNumber, token_limit: tokenLimitField.valueAsNumber });
+    await saveSettings({
+      max_steps: maxStepsField.valueAsNumber,
+      token_limit: tokenLimitField.valueAsNumber,
+      free_first: byId<HTMLInputElement>('free-first').checked,
+    });
     showNotice('limits-message', 'Лимиты сохранены');
   } catch (error) {
     showNotice('limits-message', describe(error), true);

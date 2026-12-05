@@ -1312,9 +1312,12 @@ async fn mock_complete(
         });
     let first_task = requests.next().unwrap_or_default();
     let task = first_task.trim_start();
-    let text = if let Some(format) = task.split_whitespace().next().and_then(|task| task.strip_prefix("GIGA_OFFICE_FIXTURE_")) {
+    let office_format = task.split_whitespace().next()
+        .and_then(|word| word.strip_prefix("GIGA_OFFICE_FIXTURE_"))
+        .or_else(|| task.rsplit_once(" [GIGA_OFFICE_FIXTURE_").and_then(|(_, tail)| tail.strip_suffix(']')));
+    let text = if let Some(format) = office_format {
         office_fixture(format, requests.count())
-    } else if task.starts_with("GIGA_FIXTURE_TEST") {
+    } else if task.starts_with("GIGA_FIXTURE_TEST") || task.ends_with("[GIGA_FIXTURE_TEST]") {
         match requests.count() {
             0 => r#"{"tool":"read","path":"answer.txt"}"#.into(),
             1 => r#"{"tool":"replace","path":"answer.txt","old":"bad","new":"good"}"#.into(),
@@ -1329,7 +1332,7 @@ async fn mock_complete(
             _ => r#"{"final":"В журнале доступны исходная ошибка и результат повторной проверки"}"#
                 .into(),
         }
-    } else if task.starts_with("GIGA_PHASE3_FIXTURE") {
+    } else if task.starts_with("GIGA_PHASE3_FIXTURE") || task.ends_with("[GIGA_PHASE3_FIXTURE]") {
         match requests.count() {
             0 => r#"{"tool":"plan","title":"Проверить и исправить данные","status":"in_progress"}"#.into(),
             1 | 4 => r#"{"tool":"check","name":"python_test"}"#.into(),

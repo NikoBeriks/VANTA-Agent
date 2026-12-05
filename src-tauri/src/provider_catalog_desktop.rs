@@ -96,6 +96,15 @@ pub async fn connect_catalog(
     }
     settings.model = if let Some(model) = manual_model {
         model.into()
+    } else if settings.free_first {
+        let previous_free = settings.is_openrouter_free_model(&previous_model) && models.contains(&previous_model);
+        if previous_free {
+            previous_model
+        } else {
+            models.iter().find(|id| settings.is_openrouter_free_model(id))
+                .or_else(|| models.iter().find(|id| *id == &previous_model))
+                .unwrap_or(&models[0]).clone()
+        }
     } else if models.contains(&previous_model) {
         previous_model
     } else {

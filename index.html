@@ -269,6 +269,8 @@
               <label class="field">Максимум шагов<input id="limit-steps" type="number" min="1" max="200" required></label>
               <label class="field">Бюджет токенов<input id="limit-tokens" type="number" min="1000" max="500000" required></label>
             </div>
+            <label class="checks-toggle"><input id="free-first" type="checkbox" aria-describedby="free-first-help">Free First</label>
+            <p id="free-first-help" class="secondary">Разрешает бесплатные варианты OpenRouter. При неизвестной стоимости запрос блокируется.</p>
             <div class="form-actions"><button type="submit" class="button primary">Сохранить лимиты</button></div>
             <p id="limits-message" class="notice" role="status" hidden></p>
           </form>

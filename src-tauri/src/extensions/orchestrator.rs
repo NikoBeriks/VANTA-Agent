@@ -70,6 +70,8 @@ pub struct OrchestratorNode {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct OrchestratorSession {
     pub session_id: String,
+    #[serde(default)]
+    pub managed_workspace: bool,
     pub task: String,
     pub mode: OrchestrationMode,
     pub status: String,
@@ -454,8 +456,31 @@ impl GigaOrchestrator {
         provider: Provider,
         cancel: CancellationToken,
     ) -> Result<OrchestratorSession, String> {
-        let session_id = format!("orch-{}", Uuid::new_v4());
+        let workspace_id = Uuid::new_v4().to_string();
+        let session_id = format!("orch-{workspace_id}");
         let now = now_epoch();
+        let mut settings = settings.clone();
+        let mut scoped_execution = execution.clone();
+        let managed = if settings.workspace.is_empty() {
+            let area = self.store.managed_workspace(&workspace_id, true)?;
+            settings.workspace = area.path.clone();
+            settings.extra_dirs.clear();
+            settings.project_memory_enabled = false;
+            scoped_execution.allow_checks = false;
+            scoped_execution.allow_commands = false;
+            scoped_execution.allow_git_write = false;
+            scoped_execution.hooks = None;
+            scoped_execution.plugin_runtime = None;
+            scoped_execution.computer = None;
+            scoped_execution.browser = None;
+            scoped_execution.mcp = None;
+            let lease = crate::store::workspace_lease(&area.path)?;
+            Some((area, lease))
+        } else {
+            None
+        };
+        let managed_workspace = managed.is_some();
+        let execution = &scoped_execution;
 
         // SingleAgent fast-path: zero extra subagent overhead, with shared budget/hooks/plugins
         if config.mode == OrchestrationMode::SingleAgent {
@@ -469,14 +494,18 @@ impl GigaOrchestrator {
             if exec.api_budget.is_none() {
                 exec.api_budget = Some((budget_mgr.clone(), "main".into()));
             }
-            if exec.hooks.is_none() {
+            if !managed_workspace && exec.hooks.is_none() {
                 exec.hooks = Some(Arc::new(self.hooks.clone()));
             }
-            if exec.plugin_runtime.is_none() {
+            if !managed_workspace && exec.plugin_runtime.is_none() {
                 exec.plugin_runtime = Some(Arc::new(self.plugins.clone()));
             }
 
             let mut run = Run::new(task.to_string(), settings.mode_or_agent(), settings.workspace.clone());
+            if managed_workspace {
+                run.id = workspace_id;
+                run.managed_workspace = true;
+            }
             run.max_steps = settings.max_steps;
             run.token_limit = config.total_token_budget.min(settings.token_limit);
             run.allow_checks = exec.allow_checks;
@@ -486,7 +515,7 @@ impl GigaOrchestrator {
             let finished = agent::execute(
                 &self.store,
                 run,
-                settings,
+                &settings,
                 provider,
                 exec,
                 cancel.clone(),
@@ -498,6 +527,7 @@ impl GigaOrchestrator {
 
             let session = OrchestratorSession {
                 session_id: session_id.clone(),
+                managed_workspace,
                 task: task.to_string(),
                 mode: OrchestrationMode::SingleAgent,
                 status: finished.status.clone(),
@@ -554,6 +584,7 @@ impl GigaOrchestrator {
 
         let mut session = OrchestratorSession {
             session_id: session_id.clone(),
+            managed_workspace,
             task: task.to_string(),
             mode: config.mode,
             status: "running".into(),
@@ -653,8 +684,8 @@ impl GigaOrchestrator {
                 }
 
                 let sub_rt = self.subagents.clone();
-                let hooks = self.hooks.clone();
-                let plugins = self.plugins.clone();
+                let hooks = (!managed_workspace).then(|| self.hooks.clone());
+                let plugins = (!managed_workspace).then(|| self.plugins.clone());
                 let mgr = budget_mgr.clone();
                 let locks = self.locks.clone();
                 let sess_id = session_id.clone();
@@ -668,37 +699,42 @@ impl GigaOrchestrator {
                         return (idx, Ok(Err(e)));
                     }
 
-                    let hook_out = hooks
-                        .dispatch(
-                            HookEvent::SubagentStart,
-                            &HookDispatchInput {
-                                run_id: sess_id.clone(),
-                                agent_role: Some(node.profile_id.clone()),
-                                payload: node.prompt.clone(),
-                                permission_profile: s_clone.permission_profile,
-                                ..HookDispatchInput::default()
-                            },
-                        )
-                        .await;
-                    match hook_out {
-                        Ok(out) => {
-                            if out.blocked {
-                                let reason = out
-                                    .block_reason
-                                    .unwrap_or_else(|| "Запуск субагента заблокирован hook".into());
-                                return (idx, Ok(Err(reason)));
+                    if let Some(hooks) = &hooks {
+                        let hook_out = hooks
+                            .dispatch(
+                                HookEvent::SubagentStart,
+                                &HookDispatchInput {
+                                    run_id: sess_id.clone(),
+                                    agent_role: Some(node.profile_id.clone()),
+                                    payload: node.prompt.clone(),
+                                    permission_profile: s_clone.permission_profile,
+                                    ..HookDispatchInput::default()
+                                },
+                            )
+                            .await;
+                        match hook_out {
+                            Ok(out) => {
+                                if out.blocked {
+                                    let reason = out.block_reason.unwrap_or_else(|| {
+                                        "Запуск субагента заблокирован hook".into()
+                                    });
+                                    return (idx, Ok(Err(reason)));
+                                }
+                                for ctx in out.injected_contexts {
+                                    dep_context.push_str(&format!("[Hook]: {ctx}\n"));
+                                }
                             }
-                            for ctx in out.injected_contexts {
-                                dep_context.push_str(&format!("[Hook]: {ctx}\n"));
-                            }
+                            Err(e) => return (idx, Ok(Err(e))),
                         }
-                        Err(e) => return (idx, Ok(Err(e))),
                     }
 
-                    let profile = sub_rt
-                        .resolve_profile(&node.profile_id)
-                        .or_else(|| get_builtin_profile("senior_developer"))
-                        .unwrap();
+                    let profile = if managed_workspace {
+                        get_builtin_profile(&node.profile_id)
+                    } else {
+                        sub_rt.resolve_profile(&node.profile_id)
+                    }
+                    .or_else(|| get_builtin_profile("senior_developer"))
+                    .unwrap();
                     let effective_profile =
                         min_profile(profile.permission_profile, s_clone.permission_profile);
                     let needs_isolation = matches!(profile.mode, Mode::Agent | Mode::Worker)
@@ -738,25 +774,27 @@ impl GigaOrchestrator {
                             p_clone,
                             SubagentServices {
                                 api_budget: Some((mgr, node.id.clone())),
-                                hooks: Some(Arc::new(hooks.clone())),
-                                plugin_runtime: Some(Arc::new(plugins)),
+                                hooks: hooks.clone().map(Arc::new),
+                                plugin_runtime: plugins.map(Arc::new),
                             },
                             c_clone.clone(),
                         )
                         .await;
 
-                    let _ = hooks
-                        .dispatch(
-                            HookEvent::SubagentStop,
-                            &HookDispatchInput {
-                                run_id: sess_id,
-                                agent_role: Some(node.profile_id.clone()),
-                                payload: node.id.clone(),
-                                permission_profile: s_clone.permission_profile,
-                                ..HookDispatchInput::default()
-                            },
-                        )
-                        .await;
+                    if let Some(hooks) = hooks {
+                        let _ = hooks
+                            .dispatch(
+                                HookEvent::SubagentStop,
+                                &HookDispatchInput {
+                                    run_id: sess_id,
+                                    agent_role: Some(node.profile_id.clone()),
+                                    payload: node.id.clone(),
+                                    permission_profile: s_clone.permission_profile,
+                                    ..HookDispatchInput::default()
+                                },
+                            )
+                            .await;
+                    }
 
                     // Merge isolated workspace changes safely with lock & baseline hash check
                     if let (Some(mut iso_ws), Ok(ref sub_res)) = (iso, &res) {

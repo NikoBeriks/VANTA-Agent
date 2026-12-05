@@ -451,13 +451,30 @@ pub fn validate_mode(mode: Mode, workspace: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub fn automatic_mode(settings: &Settings, has_external_tools: bool) -> Mode {
+pub fn automatic_mode(settings: &Settings, task: &str, has_external_tools: bool) -> Result<Mode, String> {
     let supports_tools = settings.source != Source::Custom || settings.model_info(&settings.model).supports_tools;
-    if supports_tools && (!settings.workspace.is_empty() || has_external_tools) {
-        Mode::Agent
-    } else {
-        Mode::Chat
+    let task = task.to_lowercase();
+    let mut words = task.split(|ch: char| !ch.is_alphanumeric()).filter(|word| !word.is_empty());
+    let Some(action) = words.find(|word| !matches!(*word, "please" | "пожалуйста" | "можешь" | "можете" | "can" | "could" | "would" | "you" | "мне")) else {
+        return Ok(if has_external_tools && supports_tools { Mode::Agent } else { Mode::Chat });
+    };
+    let writes = matches!(action,
+        "create" | "make" | "build" | "write" | "generate" | "prepare" | "save" | "export" | "develop" | "implement"
+        | "создай" | "создайте" | "создать" | "сделай" | "сделайте" | "сделать"
+        | "сгенерируй" | "сгенерировать" | "напиши" | "напишите" | "написать"
+        | "подготовь" | "подготовьте" | "подготовить" | "разработай" | "разработать"
+        | "реализуй" | "реализовать" | "сохрани" | "сохранить" | "экспортируй" | "экспортировать"
+        | "собери" | "собрать");
+    let artifact = writes && words.take(32).any(|word| {
+        matches!(word, "file" | "files" | "document" | "presentation" | "slides" | "program" | "script" | "spreadsheet" | "workbook" | "report" | "website" | "app" | "application" | "artifact" | "archive" | "docx" | "xlsx" | "pptx" | "pdf" | "csv" | "html" | "zip")
+            || ["файл", "документ", "презентац", "слайд", "программ", "скрипт", "таблиц", "отчёт", "отчет", "сайт", "приложени", "артефакт", "архив"].iter().any(|stem| word.starts_with(stem))
+    });
+    let project_work = !settings.workspace.is_empty() && matches!(action,
+        "edit" | "fix" | "review" | "inspect" | "update" | "refactor" | "check" | "test" | "implement" | "исправь" | "измени" | "проверь" | "обнови" | "отредактируй" | "протестируй" | "реализуй");
+    if artifact && (!supports_tools || settings.permission_profile == PermissionProfile::ReadOnly) {
+        return Err("Для создания файла выберите модель с инструментами и профиль с доступом на запись".into());
     }
+    Ok(if supports_tools && (artifact || project_work || has_external_tools) { Mode::Agent } else { Mode::Chat })
 }
 
 fn clip(text: &str, limit: usize) -> &str {
@@ -702,7 +719,7 @@ pub async fn execute(
         }
     };
     let keys = keys.as_slice();
-    let outcome = match prepare_run(&mut run, settings, &execution) {
+    let outcome = match settings.validate_generation_cost().and_then(|()| prepare_run(&mut run, settings, &execution)) {
         Ok(()) => {
             if let Some(note) = execution
                 .continuation_note
@@ -2117,14 +2134,22 @@ mod tests {
     use super::*;
     use crate::provider::Source;
     #[test]
-    fn auto_uses_chat_until_the_model_has_an_authorized_tool_target() {
+    fn auto_routes_explicit_work_and_conversation_with_or_without_a_workspace() {
         let mut settings = Settings { source: Source::Mock, ..Settings::default() };
-        assert_eq!(automatic_mode(&settings, false), Mode::Chat);
-        assert_eq!(automatic_mode(&settings, true), Mode::Agent);
+        for task in ["Создай документ", "Можешь подготовить презентацию?", "Please create a spreadsheet", "Write a Python program", "сохрани отчёт в PDF"] {
+            assert_eq!(automatic_mode(&settings, task, false).unwrap(), Mode::Agent, "{task}");
+        }
+        for task in ["Как создать документ?", "Explain spreadsheets", "Hello", "Write a poem"] {
+            assert_eq!(automatic_mode(&settings, task, false).unwrap(), Mode::Chat, "{task}");
+        }
+        assert_eq!(automatic_mode(&settings, "Привет", true).unwrap(), Mode::Agent);
         settings.workspace = "C:/project".into();
-        assert_eq!(automatic_mode(&settings, false), Mode::Agent);
+        assert_eq!(automatic_mode(&settings, "Привет", false).unwrap(), Mode::Chat);
+        assert_eq!(automatic_mode(&settings, "Write a poem", false).unwrap(), Mode::Chat);
+        assert_eq!(automatic_mode(&settings, "Исправь ошибки", false).unwrap(), Mode::Agent);
         settings.source = Source::Custom;
-        assert_eq!(automatic_mode(&settings, true), Mode::Chat);
+        assert_eq!(automatic_mode(&settings, "Привет", true).unwrap(), Mode::Chat);
+        assert!(automatic_mode(&settings, "Create a program", false).is_err());
     }
 
     #[test]
