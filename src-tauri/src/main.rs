@@ -366,7 +366,8 @@ fn save_settings(mut settings: Settings, state: State<'_, Desktop>) -> Result<()
         return Err("Подключение ещё выполняется".into());
     }
     let (old, models, connected) = state.store.settings()?;
-    if (settings.project_memory_enabled != old.project_memory_enabled || settings.free_first != old.free_first)
+    if (settings.project_memory_enabled != old.project_memory_enabled || settings.free_first != old.free_first
+        || settings.free_only != old.free_only)
         && (session.active.is_some() || session.orch_cancel.is_some() || session.wf_cancel.is_some())
     {
         return Err("Дождитесь завершения активной задачи".into());

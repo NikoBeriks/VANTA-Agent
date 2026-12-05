@@ -35,6 +35,7 @@ type Settings = {
   instructions?: string;
   project_memory_enabled?: boolean;
   free_first?: boolean;
+  free_only?: boolean;
   custom_base_url?: string;
   custom_profile?: string;
   custom_capabilities?: CustomCapabilities;
@@ -745,7 +746,7 @@ function showSettings(section: SettingsSection) {
     permissionProfileField.disabled = active();
     maxStepsField.value = String(settings.max_steps ?? 40);
     tokenLimitField.value = String(settings.token_limit ?? 200_000);
-    byId<HTMLInputElement>('free-first').checked = settings.free_first ?? false;
+    byId<HTMLSelectElement>('cost-policy').value = settings.free_only ? 'free-only' : settings.free_first ? 'free-first' : 'standard';
     instructionsField.value = settings.instructions ?? '';
     byId<HTMLInputElement>('project-memory-enabled').checked = settings.project_memory_enabled ?? true;
     byId<HTMLButtonElement>('delete-project-memory').disabled = !settings.workspace || active();
@@ -1493,7 +1494,8 @@ limitsForm.addEventListener('submit', async (event) => {
     await saveSettings({
       max_steps: maxStepsField.valueAsNumber,
       token_limit: tokenLimitField.valueAsNumber,
-      free_first: byId<HTMLInputElement>('free-first').checked,
+      free_first: byId<HTMLSelectElement>('cost-policy').value === 'free-first',
+      free_only: byId<HTMLSelectElement>('cost-policy').value === 'free-only',
     });
     showNotice('limits-message', 'Лимиты сохранены');
   } catch (error) {

@@ -51,6 +51,7 @@ pub struct Settings {
     pub instructions: String,
     pub project_memory_enabled: bool,
     pub free_first: bool,
+    pub free_only: bool,
     pub custom_base_url: Option<String>,
     pub custom_profile: String,
     pub custom_capabilities: CustomCapabilities,
@@ -77,6 +78,7 @@ impl Default for Settings {
             instructions: String::new(),
             project_memory_enabled: true,
             free_first: false,
+            free_only: false,
             custom_base_url: None,
             custom_profile: String::new(),
             custom_capabilities: CustomCapabilities::default(),
@@ -89,10 +91,11 @@ impl Default for Settings {
 
 impl Settings {
     pub fn validate_generation_cost(&self) -> Result<(), String> {
-        if !self.free_first || self.source == Source::Mock || self.is_openrouter_free_model(&self.model) {
+        if !(self.free_first || self.free_only) || self.source == Source::Mock || self.is_openrouter_free_model(&self.model) {
             return Ok(());
         }
-        Err("Free First: стоимость запроса не подтверждена. Выберите бесплатный вариант OpenRouter или измените режим расходов в настройках.".into())
+        let policy = if self.free_only { "Free Only" } else { "Free First" };
+        Err(format!("{policy}: выберите бесплатный вариант OpenRouter или тестовый провайдер."))
     }
 
     pub fn is_openrouter_free_model(&self, id: &str) -> bool {
@@ -687,6 +690,25 @@ pub fn workspace_lease(path: &str) -> Result<std::fs::File, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn free_only_requires_a_verified_free_generation_route() {
+        let legacy = serde_json::from_str::<Settings>(r#"{"free_first":true}"#).unwrap();
+        assert!(legacy.validate_generation_cost().is_err());
+        let ordinary = serde_json::from_str::<Settings>("{}").unwrap();
+        assert!(ordinary.validate_generation_cost().is_ok());
+
+        let mut settings = serde_json::from_str::<Settings>(
+            r#"{"free_only":true,"source":"custom","model":"author/model:free","custom_base_url":"https://example.com/v1"}"#,
+        ).unwrap();
+        assert!(settings.validate_generation_cost().is_err());
+        settings.custom_base_url = Some("https://openrouter.ai/api/v1".into());
+        assert!(settings.validate_generation_cost().is_ok());
+        settings.model = "author/model".into();
+        assert!(settings.validate_generation_cost().is_err());
+        settings.source = Source::Mock;
+        assert!(settings.validate_generation_cost().is_ok());
+    }
 
     #[cfg(windows)]
     #[test]
