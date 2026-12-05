@@ -453,8 +453,27 @@ pub fn validate_mode(mode: Mode, workspace: &str) -> Result<(), String> {
 
 pub fn automatic_mode(settings: &Settings, task: &str, has_external_tools: bool) -> Result<Mode, String> {
     let supports_tools = settings.source != Source::Custom || settings.model_info(&settings.model).supports_tools;
-    let task = task.to_lowercase();
-    let mut words = task.split(|ch: char| !ch.is_alphanumeric()).filter(|word| !word.is_empty());
+    let task = task.trim_start().to_lowercase();
+    let project_prefixes = [
+        "в текущем проекте",
+        "в этом проекте",
+        "в этом репозитории",
+        "in the current project",
+        "in this project",
+        "in this repository",
+    ];
+    let instruction = if settings.workspace.is_empty() {
+        task.as_str()
+    } else {
+        project_prefixes
+            .iter()
+            .find_map(|prefix| {
+                let remainder = task.strip_prefix(prefix)?;
+                remainder.starts_with(|ch: char| ch.is_whitespace() || ch == ',').then_some(remainder)
+            })
+            .unwrap_or(&task)
+    };
+    let mut words = instruction.split(|ch: char| !ch.is_alphanumeric()).filter(|word| !word.is_empty());
     let Some(action) = words.find(|word| !matches!(*word, "please" | "пожалуйста" | "можешь" | "можете" | "can" | "could" | "would" | "you" | "мне")) else {
         return Ok(if has_external_tools && supports_tools { Mode::Agent } else { Mode::Chat });
     };
@@ -2133,6 +2152,17 @@ fn run_memory_tool(
 mod tests {
     use super::*;
     use crate::provider::Source;
+    #[test]
+    fn auto_recognizes_a_project_qualified_request() {
+        let settings = Settings { workspace: "fixture".into(), ..Settings::default() };
+        for task in ["В текущем проекте исправь ошибки сборки", "In this repository, update the tests"] {
+            assert_eq!(automatic_mode(&settings, task, false).unwrap(), Mode::Agent, "{task}");
+        }
+        for task in ["В текущем проекте как исправить ошибки сборки?", "In this repository, explain how to update the tests"] {
+            assert_eq!(automatic_mode(&settings, task, false).unwrap(), Mode::Chat, "{task}");
+        }
+    }
+
     #[test]
     fn auto_routes_explicit_work_and_conversation_with_or_without_a_workspace() {
         let mut settings = Settings { source: Source::Mock, ..Settings::default() };
