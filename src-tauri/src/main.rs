@@ -1704,6 +1704,17 @@ fn wf_approve_step(
     WorkflowEngine::new(state.store.clone())?.approve_step(&instance_id, &step_id)
 }
 
+fn reserve_workflow(desktop: &Desktop, engine: &WorkflowEngine) -> Result<(CancellationToken, SessionSlotClear), String> {
+    let mut guard = desktop.session.lock().map_err(|_| "Session lock poisoned")?;
+    if guard.connecting || guard.active.is_some() || guard.orch_cancel.is_some() || guard.wf_cancel.is_some() {
+        return Err("Дождитесь завершения текущей операции".into());
+    }
+    let cancel = CancellationToken::new();
+    guard.wf_cancel = Some(cancel.clone());
+    guard.wf_instance = Some(engine.clone());
+    Ok((cancel, SessionSlotClear { session: desktop.session.clone(), is_workflow: true }))
+}
+
 #[tauri::command]
 async fn wf_start_run(
     workflow_id: String,
@@ -1713,34 +1724,18 @@ async fn wf_start_run(
     state: State<'_, Desktop>,
 ) -> Result<WorkflowRunState, String> {
     agent::validate_task(&task)?;
+    let engine = WorkflowEngine::new(state.store.clone())?;
+    let (cancel, _clear) = reserve_workflow(&state, &engine)?;
     let (settings, _, connected) = state.store.settings()?;
     if !connected {
         return Err("Подключите провайдер и модель в настройках".into());
     }
     Workspace::new(&settings.workspace)?;
     let _lease = store::workspace_lease(&settings.workspace)?;
-    let engine = WorkflowEngine::new(state.store.clone())?;
     let def = engine
         .resolve_definition(&workflow_id)
         .ok_or_else(|| format!("Workflow '{workflow_id}' не найден"))?;
     let provider = resolve_desktop_provider(&state, &settings)?;
-    let cancel = CancellationToken::new();
-    {
-        let mut guard = state.session.lock().map_err(|_| "Session lock poisoned")?;
-        if guard.connecting
-            || guard.active.is_some()
-            || guard.orch_cancel.is_some()
-            || guard.wf_cancel.is_some()
-        {
-            return Err("Дождитесь завершения текущей операции".into());
-        }
-        guard.wf_cancel = Some(cancel.clone());
-        guard.wf_instance = Some(engine.clone());
-    }
-    let _clear = SessionSlotClear {
-        session: state.session.clone(),
-        is_workflow: true,
-    };
     let checks_ok = allow_checks.unwrap_or(false)
         && settings.permission_profile != PermissionProfile::ReadOnly;
     let exec = agent::Execution::current_process(checks_ok)?;
@@ -1756,34 +1751,18 @@ async fn wf_resume_run(
     allow_checks: Option<bool>,
     state: State<'_, Desktop>,
 ) -> Result<WorkflowRunState, String> {
+    let engine = WorkflowEngine::new(state.store.clone())?;
+    let (cancel, _clear) = reserve_workflow(&state, &engine)?;
     let (settings, _, connected) = state.store.settings()?;
     if !connected {
         return Err("Подключите провайдер и модель в настройках".into());
     }
     Workspace::new(&settings.workspace)?;
     let _lease = store::workspace_lease(&settings.workspace)?;
-    let engine = WorkflowEngine::new(state.store.clone())?;
     let (def, run_state) = engine
         .load_run(&instance_id)?
         .ok_or("Запуск workflow не найден")?;
     let provider = resolve_desktop_provider(&state, &settings)?;
-    let cancel = CancellationToken::new();
-    {
-        let mut guard = state.session.lock().map_err(|_| "Session lock poisoned")?;
-        if guard.connecting
-            || guard.active.is_some()
-            || guard.orch_cancel.is_some()
-            || guard.wf_cancel.is_some()
-        {
-            return Err("Дождитесь завершения текущей операции".into());
-        }
-        guard.wf_cancel = Some(cancel.clone());
-        guard.wf_instance = Some(engine.clone());
-    }
-    let _clear = SessionSlotClear {
-        session: state.session.clone(),
-        is_workflow: true,
-    };
     let checks_ok = allow_checks.unwrap_or(false)
         && settings.permission_profile != PermissionProfile::ReadOnly;
     let exec = agent::Execution::current_process(checks_ok)?;

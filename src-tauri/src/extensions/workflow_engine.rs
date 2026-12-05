@@ -11,12 +11,14 @@ use crate::{
             SubagentTaskRequest,
         },
     },
-    provider::Provider,
+    provider::{Provider, Source},
     store::{PermissionProfile, Settings, Store},
 };
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     future::Future,
@@ -127,6 +129,8 @@ pub struct WorkflowRunState {
     pub tokens_used: u64,
     pub max_tokens: u64,
     pub checkpoints: BTreeMap<String, StepCheckpoint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    context_binding: Option<String>,
     #[serde(default)]
     pub approved_steps: BTreeSet<String>,
     pub created_at: i64,
@@ -921,8 +925,21 @@ impl WorkflowEngine {
         def: &WorkflowDefinition,
         task: &str,
     ) -> Result<WorkflowRunState, String> {
+        self.start_or_resume_bound(instance_id, def, task, None)
+    }
+
+    fn start_or_resume_bound(
+        &self,
+        instance_id: &str,
+        def: &WorkflowDefinition,
+        task: &str,
+        context_binding: Option<String>,
+    ) -> Result<WorkflowRunState, String> {
         validate_workflow_dag(def)?;
         if let Some((_existing_def, mut existing_state)) = self.load_run(instance_id)? {
+            if existing_state.context_binding != context_binding {
+                return Err("Подключение, модель или проект workflow изменились либо отсутствуют в контрольной точке. Продолжите с исходными настройками или начните новый запуск.".into());
+            }
             if existing_state.checkpoints.values().any(|cp| cp.status == StepStatus::Running) {
                 return Err("У незавершённых шагов нет контрольной точки. Сверьте изменения в рабочей папке перед новым запуском.".into());
             }
@@ -957,6 +974,7 @@ impl WorkflowEngine {
             tokens_used: 0,
             max_tokens: def.max_tokens,
             checkpoints,
+            context_binding,
             approved_steps: BTreeSet::new(),
             created_at: now,
             updated_at: now,
@@ -975,7 +993,20 @@ impl WorkflowEngine {
         approval: Option<ApprovalCallback>,
         cancel: CancellationToken,
     ) -> Result<WorkflowRunState, String> {
-        let mut state = self.start_or_resume(instance_id, def, task)?;
+        let state = self.start_or_resume(instance_id, def, task)?;
+        self.drive(state, def, executor, approval, cancel).await
+    }
+
+    async fn drive(
+        &self,
+        mut state: WorkflowRunState,
+        def: &WorkflowDefinition,
+        executor: StepExecutor,
+        approval: Option<ApprovalCallback>,
+        cancel: CancellationToken,
+    ) -> Result<WorkflowRunState, String> {
+        let instance_id = state.instance_id.clone();
+        let instance_id = instance_id.as_str();
         let step_map: BTreeMap<String, WorkflowStep> =
             def.steps.iter().map(|s| (s.id.clone(), s.clone())).collect();
         let max_parallel = def.max_parallel.clamp(1, 8);
@@ -1119,7 +1150,7 @@ impl WorkflowEngine {
                 let input = StepExecutionInput {
                     instance_id: instance_id.to_string(),
                     workflow_id: def.id.clone(),
-                    task: task.to_string(),
+                    task: state.task.clone(),
                     step: step.clone(),
                     dependency_outputs: dep_outputs,
                     remaining_tokens: step_budget,
@@ -1239,6 +1270,14 @@ impl WorkflowEngine {
         approval: Option<ApprovalCallback>,
         cancel: CancellationToken,
     ) -> Result<WorkflowRunState, String> {
+        settings.validate_generation_cost()?;
+        let key_id = (settings.source == Source::Studio)
+            .then(|| self.store.studio_primary_key_id())
+            .transpose()?;
+        let scope = serde_json::to_vec(&(
+            settings.provider_identity(), &settings.model, &settings.workspace, key_id,
+        )).map_err(|error| error.to_string())?;
+        let binding = STANDARD.encode(Sha256::digest(scope));
         let subagents = Arc::new(SubagentRuntime::new(self.store.clone())?);
         let hooks = Arc::new(HooksEngine::new(self.store.clone())?);
         let plugins = Arc::new(PluginRuntime::new(self.store.clone())?);
@@ -1362,8 +1401,8 @@ impl WorkflowEngine {
             })
         });
 
-        self.run(instance_id, def, task, executor, approval, cancel)
-            .await
+        let state = self.start_or_resume_bound(instance_id, def, task, Some(binding))?;
+        self.drive(state, def, executor, approval, cancel).await
     }
 }
 
@@ -1379,6 +1418,41 @@ mod tests {
         for wf in &builtins {
             validate_workflow_dag(wf).unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn workflow_resume_rejects_context_with_no_matching_provider_binding() {
+        use crate::provider::Source;
+
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::open(temp.path().join("giga.db")).unwrap();
+        let engine = WorkflowEngine::new(store).unwrap();
+        let mut def = builtin_workflows().remove(0);
+        def.steps.truncate(1);
+        let settings = Settings {
+            source: Source::Mock,
+            model: "giga-harness-mock".into(),
+            workspace: temp.path().display().to_string(),
+            ..Settings::default()
+        };
+        let exec = Execution::current_process(false).unwrap();
+        let mock = Provider::new(Source::Mock, String::new(), None).unwrap();
+        engine.start_or_resume("legacy", &def, "Synthetic legacy checkpoint").unwrap();
+        let result = engine.run_with_subagents("legacy", &def, "ignored", &settings, &exec,
+            mock.clone(), None, CancellationToken::new()).await;
+        assert!(result.is_err());
+
+        let mut settings = settings;
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        engine.run_with_subagents("bound", &def, "Synthetic checkpoint", &settings, &exec,
+            mock.clone(), None, cancel).await.unwrap();
+        settings.source = Source::Custom;
+        settings.custom_base_url = Some("https://example.test/v1".into());
+        let result = engine.run_with_subagents("bound", &def, "ignored", &settings, &exec,
+            mock, None, CancellationToken::new()).await;
+        assert!(result.is_err());
+        assert_eq!(engine.load_run("bound").unwrap().unwrap().1.status, WorkflowStatus::Cancelled);
     }
 
     #[tokio::test]

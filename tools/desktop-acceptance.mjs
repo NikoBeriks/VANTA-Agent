@@ -103,6 +103,7 @@ const button = (page, name) => page.getByRole('button', { name, exact: true });
 async function ensureMaximized(page) {
   if (!(await nativeWindow()).maximized) await button(page, 'Развернуть').click();
   await button(page, 'Восстановить размер').waitFor();
+  await expectNativeWindow('maximized', true);
 }
 
 async function openTaskSettings(page) {
@@ -128,15 +129,22 @@ async function nativeWindow() {
   return JSON.parse(stdout);
 }
 
+async function expectNativeWindow(property, value) {
+  await expect.poll(async () => (await nativeWindow())[property], {
+    message: `Ожидаемое состояние HWND: ${property} = ${value}`,
+    timeout: 10_000,
+  }).toBe(value);
+}
+
 async function verifyWindowControls(page) {
   await button(page, 'Развернуть').click();
   await button(page, 'Восстановить размер').waitFor();
-  assert.equal((await nativeWindow()).maximized, true, 'Развёртывание должно изменить HWND');
+  await expectNativeWindow('maximized', true);
   await button(page, 'Восстановить размер').click();
   await button(page, 'Развернуть').waitFor();
-  assert.equal((await nativeWindow()).maximized, false, 'Восстановление должно изменить HWND');
+  await expectNativeWindow('maximized', false);
   await button(page, 'Свернуть').click();
-  assert.equal((await nativeWindow()).minimized, true, 'Сворачивание должно изменить HWND');
+  await expectNativeWindow('minimized', true);
   const duplicate = spawn(exe, [], {
     env: { ...process.env, GIGA_HARNESS_PROFILE: profile, GIGA_HARNESS_NO_DIALOG: '1' },
     stdio: 'ignore',
@@ -147,7 +155,7 @@ async function verifyWindowControls(page) {
     duplicate.once('error', reject);
   });
   assert.equal(await Promise.race([exit, pause(10_000)]), 0, 'Повторный запуск должен восстановить свёрнутое окно');
-  assert.equal((await nativeWindow()).minimized, false);
+  await expectNativeWindow('minimized', false);
 }
 
 async function closeByWindowButton(instance) {
