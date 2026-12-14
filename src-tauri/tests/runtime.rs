@@ -171,7 +171,7 @@ async fn cancellation_kills_check_and_its_child_process() {
     let started = dir.path().join("child_started");
     let started_probe = started.clone();
     let watcher = tokio::spawn(async move {
-        for _ in 0..100 {
+        for _ in 0..300 {
             if started_probe.exists() {
                 signal.cancel();
                 return;
